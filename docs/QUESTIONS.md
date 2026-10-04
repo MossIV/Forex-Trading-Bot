@@ -241,7 +241,11 @@ Full arithmetic in `DECISIONS.md` D-002. Minimum capital for the model to work:
 My recommendation: **(a) + (b) together** — run Phases 1–6 in paper mode now, and set the
 live-capital target at ~NZD 3,400 so Phase 7 is actually viable.
 
-**Answer:**
+**Answer:** Increase capital to 3,400 (live target); **paper trade at 1,700**.
+→ **RESOLVED as D-013.** Verified: NZD 1,700 supports **H4 only** (0.50–0.60% per trade);
+NZD 3,400 supports **both H4 and D1**. Phase 6 paper trading will therefore validate H4
+strategies only, and the risk manager must *refuse* a D1 signal at paper size rather than
+oversize it.
 
 ---
 
@@ -252,7 +256,9 @@ EURUSD position is ~USD 1,080 notional, i.e. **~3.7:1** against a USD 292 accoun
 confirm the intent is **"keep leverage conservative, well inside 30:1"** rather than a
 literal 1:1 constraint.
 
-**Answer:**
+**Answer:** Yes — keep it conservative.
+→ **RESOLVED as D-014.** Conservative leverage, no assumption above 30:1, margin usage ≤ 25%
+of equity, expected notional leverage ~3–5:1 in practice.
 
 ---
 

@@ -1,10 +1,14 @@
 # SPECIFICATIONS — Forex Trading Bot
 
-**Status:** DRAFT — awaiting user review (v0.1)
+**Status:** v0.2 — **Phase 0 complete.** Decisions D-001…D-014 incorporated.
 **Repo:** `D:\github\Forex-Trading-Bot` (fresh build, see `DECISIONS.md` D-001)
 **Date:** 2026-10-04
 **Owner:** Solo retail operator (New Zealand)
 **Evidence base:** `docs/research/01` … `06` (22,300 words, ~240 citations)
+
+> **Construction parameters (locked):** Pepperstone via cTrader Open API · paper at
+> **NZD 1,700**, live at **NZD 3,400** · 6–8 majors/crosses on **H4 + D1** · 0.5% risk per
+> trade · strict validation gates · Oracle Always Free, $0/month · bare-metal `systemd`.
 
 > This document is the source of truth for **what the bot must do and why**, not how the
 > code is organised. It is deliberately a *requirements* spec: every requirement traces to
@@ -280,8 +284,13 @@ cluster approaching a third of the drawdown halt in one bad move. [D — changed
 **R-10.7** Daily loss limit: **2.5%**, rolling at the exchange-timezone boundary
 (America/New_York), persisted so it survives restarts. [D]
 
-**R-10.8** Drawdown circuit breaker MUST be **graduated**: 15% soft (halve size) → 20% hard
-(halt new entries; existing positions still managed). Trip state persisted. [D]
+**R-10.8** Drawdown circuit breaker MUST be **graduated**: **10% soft (halve size) → 15% hard**
+(halt new entries; existing positions still managed). Trip state persisted.
+
+> Tightened from the original 15%/20% by **D-010** to match the user's stated 15% tolerance.
+> Note this makes the halt *reachable*: at the forced 3–9× oversizing of D-002, the expected
+> max drawdown would have exceeded a 15% hard halt in normal operation. Correct sizing (D-013)
+> is what makes this threshold survivable. [D]
 
 **R-10.9** Sizing MUST scale **down** after drawdown (recovery-mode multiplier ~0.5× while
 below prior peak equity), not merely halt. [D]
@@ -298,6 +307,20 @@ stop-out to protect the account. [D]
 
 ⚠️ **R-10.13** Percentage config MUST NOT be divided twice. (Carried-forward bug: config
 `0.5` meaning 0.5% was divided by 100 a second time.) [U]
+
+**R-10.14** The risk manager MUST compute and log **notional exposure and effective leverage**
+per position and for the whole book, and reject any order that would push book-wide effective
+leverage above the configured ceiling. (Added by D-014; expected notional leverage is ~3–5:1
+because stops are wide.) [D]
+
+⚠️ **R-10.15** If the required stop distance **cannot be expressed** at the broker's minimum
+lot size within the permitted risk band, the risk manager MUST **reject the signal**, never
+round up into an oversized position. It MUST log the reason and the minimum equity that would
+have made the trade valid.
+
+> This is the rule that D-002/D-013 turn on: at NZD 1,700 a D1 signal against a 105-pip stop
+> needs 1.06% risk at the 0.01-lot minimum — 2× budget — so it must be refused, not traded.
+> Phase 6 paper trading therefore validates **H4 strategies only**. [D]
 
 ### 5.4 Validation and anti-overfitting
 
@@ -415,7 +438,8 @@ restores the off-box DB backup, and starts in **paper mode to reconcile before r
 **R-15.1** The spec MUST NOT hard-code a leverage assumption above **30:1**. The FMA has
 consulted on a 30:1 majors / 20:1 minors cap (proposed standard condition 14); it is **not
 in force** as of research date, but NZ currently has no statutory cap and this is expected
-to change. [D]
+to change. [D] *(Confirmed by D-014: leverage stays conservative — margin usage ≤ 25% of
+equity, expected notional leverage ~3–5:1.)*
 
 **R-15.2** The account MUST remain **single-owner, own-money**. Handling others' money or
 selling signals crosses into DI/FAP licensing. [D]
@@ -444,7 +468,7 @@ it was good — but every phase now has a **gate**.
 
 | Phase | Deliverable | Gate |
 |---|---|---|
-| **0. Spec lock** | This document reviewed; OD-1…OD-8 resolved | **G-0** all OD resolved, D-002+ recorded |
+| **0. Spec lock** | This document reviewed; all decisions resolved | **G-0** ✅ **PASSED** — OD-1…OD-8 resolved as D-002…D-014 |
 | **1. Foundations** | Broker adapter ABC + one adapter; data layer with incremental cache; core data contracts | **G-1** live + historical data pulled reliably from the chosen broker; universe correlation matrix measured |
 | **2. Strategy + signals** | Strategy ABC, registry, 2 reference strategies; signal logging only | **G-2** strategies run over history and emit SL/TP-carrying signals; zero signals-without-SL/TP |
 | **3. Cost model + backtester** | Backtester replaying the same Strategy classes; spread/commission/swap model | **G-3** backtest P&L reconciles against a hand-computed trade; swap modelled incl. triple-Wednesday |
@@ -487,9 +511,27 @@ calibrated against §3's honest expectations.
 
 ---
 
-## 8. Open decisions requiring user input
+## 8. Decisions
 
-These block Phase 0. Each has a recommendation; the user decides.
+> **All decisions are RESOLVED** — recorded in `DECISIONS.md` as D-002…D-014. The options and
+> reasoning below are retained as rationale. **Where the prose below contradicts this table,
+> the table wins.**
+
+| OD | Question | Resolution | Decision |
+|---|---|---|---|
+| **OD-1** | Which broker first? | **Pepperstone (ASIC)** — cTrader Open API is cross-platform (no Windows VPS), no minimum deposit, algos permitted. IB disqualified: its 20,000-unit minimum order is ~68× this account's total notional capacity. | D-003 |
+| **OD-2** | Validation posture | **Strict** — all gates G-A…G-L, time-boxed 3 months. | D-004 |
+| **OD-3** | Capital | **Paper at NZD 1,700; live at NZD 3,400.** Verified: 1,700 supports H4 only; 3,400 supports H4 + D1. | D-002, D-013 |
+| **OD-4** | Universe + timeframe | **6–8 liquid majors/crosses, H4 + D1**, pruned by measured correlation. No metals/oil/indices. | D-005 |
+| **OD-5** | NZ tax classification | **Outstanding** — no accountant ruling yet. Required before live (Phase 6/7); not blocking the build. | D-012.1 |
+| **OD-6** | Oracle free vs paid | **Stay on Always Free.** $0/month cost ceiling. | D-007 |
+| **OD-7** | Dashboard in v1 | **Deferred.** State store designed to bolt on. | D-009 |
+| **OD-8** | Containerised vs bare-metal | **Bare-metal `systemd` + venv.** | D-008 |
+
+**Additional locked decisions:** scope is **forex-only, own-account, personal** (D-006);
+drawdown halts tightened to **10% soft / 15% hard** (D-010); session policy **conservative
+first** — London/NY overlap, avoid rollover and weekly open (D-011); leverage **conservative,
+never assuming above 30:1** (D-014).
 
 ---
 

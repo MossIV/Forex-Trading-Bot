@@ -5,8 +5,8 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** Phase 0 (Spec lock) — **decisions recorded; ONE blocker outstanding**
-**Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · 3 commits pushed
+**Current phase:** **Phase 0 COMPLETE (G-0 passed).** Ready for Phase 1 — Foundations.
+**Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
 
@@ -58,6 +58,8 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-010** | Drawdown tolerance **15%** → halts tightened to **10% soft / 15% hard**. | 2026-10-04 |
 | **D-011** | Session policy: **conservative first** — London/NY overlap, avoid rollover and weekly open. | 2026-10-04 |
 | **D-012** | Open items: tax ruling outstanding; leverage semantics; IBKR margin answer now moot. | 2026-10-04 |
+| **D-013** | ✅ **Capital plan: paper at NZD 1,700, live at NZD 3,400** — resolves the D-002 blocker. | 2026-10-04 |
+| **D-014** | Leverage: **conservative, never assuming above 30:1**; margin ≤ 25% of equity. | 2026-10-04 |
 
 ---
 
@@ -66,14 +68,15 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 Gates are defined in `SPECIFICATIONS.md` §6/§7. **Do not start a phase before the previous
 gate passes.**
 
-- [ ] **Phase 0 — Spec lock**
+- [x] **Phase 0 — Spec lock** ✅ **G-0 PASSED**
   - [x] Research complete (6 docs verified, spot-checks passed)
   - [x] Draft spec written (v0.1)
   - [x] Spec reviewed by user
   - [x] All 18 onboarding questions answered
   - [x] Answers recorded as D-002…D-012
-  - [ ] **Q19 resolved (capital)** ← the only item left
-  - **Gate G-0:** Q19 resolved; spec amended to fold in D-002…D-012; Phase 0 closed.
+  - [x] Q19 resolved (capital) → D-013
+  - [x] Q20 resolved (leverage) → D-014
+  - [x] `SPECIFICATIONS.md` amended to v0.2 with D-001…D-014
 - [ ] **Phase 1 — Foundations**: cTrader Open API adapter + `BrokerAdapter` ABC; data layer
   with incremental cache; core data contracts; instrument correlation matrix measured.
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
@@ -97,32 +100,33 @@ gate passes.**
 
 ---
 
-## 5. Blocked on: capital
+## 5. Blocked on: nothing
 
-The OD-1…OD-8 table is now **resolved** — see §3 and `DECISIONS.md` D-002…D-012. Exactly one
-new blocker replaced it.
+**No blockers.** Phase 0 closed; Phase 1 can begin.
 
-**Q19 — how do we resolve the 500 NZD / minimum-lot conflict?** Full arithmetic in
-`DECISIONS.md` D-002. Summary: at Pepperstone's 0.01-lot minimum, the smallest legal position
-risks **1.5%–4.6%** per trade (H4–D1) against an intended **0.5%** — a 3×–9× oversize — because
-the required stop distance (1.5 × ATR) is far wider than a 0.5% risk budget can fund.
-Minimum capital for the model to work: **~NZD 1,700 (H4)** or **~NZD 3,400 (incl. D1)**.
+**Resolved:** Q19 (capital) → **D-013**; Q20 (leverage) → **D-014**.
 
-| Path | What it means | Cost |
-|---|---|---|
-| **A. Increase capital** to ~NZD 1,700–3,400 | The 0.5% rule becomes expressible at 0.01 lots | Needs the money |
-| **B. Paper-only at 500 NZD** until capital grows | Full pipeline validated for free; no live money | Delays Phase 7 |
-| **C. Nano-lot broker** (0.001 lots) accepting NZ | Risk model works at 500 NZD | Loses Pepperstone regulation/execution; new broker search |
+- **Paper at NZD 1,700** — verified to support **H4 strategies only** (0.50–0.60% risk per
+  trade at the 0.01-lot minimum). A D1 signal at this size needs 1.06% risk, so the risk
+  manager must **refuse it** (new rule **R-10.15**) rather than oversize.
+- **Live at NZD 3,400** — supports **both H4 and D1**.
 
-**Recommendation: A + B.** Run Phases 1–6 at 500 NZD in paper mode (capital is irrelevant to
-paper validation and it costs nothing), and set the live-capital target at ~NZD 3,400 so
-Phase 7 is actually viable. Revisit C only if funding is off the table long-term.
+**Outstanding but non-blocking:** the NZ tax ruling (D-012.1) is needed before live money,
+and Pepperstone onboarding (V2) is needed before Phase 1's broker adapter can be tested
+against a real account. Phase 1's data layer uses free Yahoo data and needs neither.
 
-**Q20 — leverage semantics.** "No leverage" is not literally achievable: a 0.01-lot EURUSD
-position is ~USD 1,080 notional, i.e. **~3.7:1** against a USD 292 account. Confirm the intent
-is "keep leverage conservative, well inside 30:1".
+---
 
-Neither blocks Phases 1–6.
+## 5b. Phase 1 preconditions
+
+Before writing the cTrader adapter, confirm:
+
+- [ ] A **Pepperstone demo account** exists (cTrader demo) — the adapter needs real endpoint
+      credentials to be integration-tested (G-1). A demo is free and needs no funding.
+- [ ] The **Python interpreter** is settled (see §6) — `python3` is not on PATH.
+- [ ] cTrader Open API **app credentials** (client id/secret) registered.
+
+None of these block the `BrokerAdapter` ABC, the data contracts, or the data layer.
 
 ---
 
@@ -134,6 +138,7 @@ Neither blocks Phases 1–6.
   (Oracle halved it from 4/24 on 15 Jun 2026, enforced 18 Aug 2026). Idle instances may be
   reclaimed — see R-14.2.
 - **Broker:** Pepperstone (chosen per D-003). Not yet opened.
+- **Capital:** paper **NZD 1,700**, live target **NZD 3,400** (D-013). NZD/USD ≈ 0.5842.
 - **Other accounts held:** Interactive Brokers (paper applied), MetaTrader 5 demo.
 - **Locale:** New Zealand. OANDA unavailable. NZD is the reporting currency.
 - **Python:** 3.11+ intended. `python3` is not on PATH; `python` → 3.14.7. **Confirm the
@@ -187,12 +192,15 @@ Forex-Trading-Bot/
 
 ## 9. Next actions
 
-1. **User answers Q19** (capital) — the only Phase 0 blocker. Q20 too if quick.
-2. **Amend `SPECIFICATIONS.md`** to fold in D-002…D-012: R-10.8 halts → 10%/15%; broker
-   section → Pepperstone + cTrader; leverage ceiling; universe; scope constraints.
-3. **Close Phase 0** (G-0) once Q19 is resolved.
-4. **Begin Phase 1**: scaffold, verify the Python interpreter, `BrokerAdapter` ABC +
-   cTrader adapter, data layer.
+1. **Begin Phase 1 (Foundations).** Credential-free work can start immediately:
+   repo scaffold, core data contracts (`Candle`, `Tick`, `Signal`, `OrderIntent`,
+   `OrderResult`, `Position`, `AccountState`), the `BrokerAdapter` ABC, and the data layer
+   with an incremental cache + integrity checks.
+2. **Open a Pepperstone cTrader demo** (free, unfunded) and register cTrader Open API app
+   credentials — needed before the adapter can be integration-tested against G-1.
+3. **Confirm the Python interpreter** and create the `.venv`.
+4. **Measure the instrument correlation matrix** (G-1) to prune the 6–8 pair universe.
+5. **Book the NZ tax ruling** (D-012.1) — needed before live money, not before the build.
 
 ---
 
@@ -208,16 +216,22 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | Committed in 3 logical commits; set repo-local noreply git identity; pushed to `origin/main`; verified the remote ref. |
 | 2026-10-04 | User | Answered all 18 onboarding questions. |
 | 2026-10-04 | Agent | Recorded D-002…D-012. Verified Pepperstone facts (no minimum deposit, 0.01-lot minimum, cTrader Open API, NZ accepted). Discovered and documented the capital/minimum-lot conflict. Opened Q19 (capital) and Q20 (leverage semantics). |
+| 2026-10-04 | User | Answered Q19 (capital → 3,400 live / 1,700 paper) and Q20 (conservative leverage). |
+| 2026-10-04 | Agent | Recorded D-013, D-014. Verified which timeframes each account size actually supports. Amended `SPECIFICATIONS.md` to **v0.2** (resolution table, halts 10%/15%, new rules R-10.14/R-10.15, leverage clause). **Phase 0 closed — G-0 passed.** No blockers remain. |
 
 ---
 
 ## 11. Review checklist (for the user)
 
-- [ ] **Q19 (capital)** — the one real blocker. Path A+B recommended.
-- [ ] **D-002 honesty check** — is 500 NZD a deliberate "test with real money" stake, or the
-      whole intended bankroll? That distinction changes whether Phase 7 happens at all.
-- [ ] **D-010** — halts tightened to 10%/15% on a stated 15% tolerance. Confirm.
-- [ ] **D-003** — accepting no NZ ombudsman recourse in exchange for the cTrader API. Confirm.
-- [ ] **Spec §5.8 compliance** — research, not advice. The tax ruling (D-012.1) is still
-      outstanding and needed before live.
-- [ ] **Anything that reads as over-specified** for a solo project — call it out and I'll cut it.
+Phase 0 is closed, so this is now a **Phase 1 kickoff** checklist rather than a spec review.
+
+- [ ] **Skim the v0.2 spec** for anything that now reads wrong after the decisions landed —
+      especially §8 (the prose under the resolution table is retained as rationale and may
+      still argue for options you rejected) and §5.3 (risk manager).
+- [ ] **D-013 interpretation** — confirm "paper at 1,700" means the *paper account is sized at
+      NZD 1,700* (so H4-only validation), not that you have already funded 1,700.
+- [ ] **Phase 1 go/no-go** — see §9.
+- [ ] **Open the Pepperstone cTrader demo** — free and unfunded; unblocks the adapter's G-1
+      integration test.
+- [ ] **Tax ruling (D-012.1)** — needed before live money only.
+- [ ] **Anything over-specified** for a solo project — call it out and I'll cut it.

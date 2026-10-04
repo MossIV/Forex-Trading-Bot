@@ -245,3 +245,68 @@ minutes of the weekly open, per **R-4.4**. Revisit after Phase 6.
    D-003 selects **Pepperstone**. The answer is moot unless the broker decision changes.
 4. **Pepperstone entity/onboarding:** still to verify which legal entity holds the NZ client
    account (V2).
+
+---
+
+## D-013 — Capital plan: **paper at NZD 1,700, live at NZD 3,400** — ✅ RESOLVES the D-002 blocker
+
+**Date:** 2026-10-04
+**Status:** Accepted. Supersedes the "blocker" status of D-002 (the conflict is now resolved,
+not merely flagged).
+
+### Decision
+
+- **Live capital target: NZD 3,400** (~USD 1,986 at NZD/USD 0.5842)
+- **Paper-trading account size: NZD 1,700** (~USD 993)
+
+### What each size actually supports (verified arithmetic)
+
+**At NZD 1,700 (paper) — H4 only:**
+
+| Timeframe | Min stop (1.5×ATR) | Risk @ 0.01 lot | Verdict |
+|---|---|---|---|
+| H4 | 45–60 pips | **0.50%–0.60%** | ✅ expressible — matches the 0.5% rule |
+| D1 | 105–135 pips | **1.06%–1.36%** | ❌ **not expressible** — 2–3× over budget |
+
+**At NZD 3,400 (live) — H4 and D1 both work:**
+
+| Timeframe | Min stop | Expressing ~0.5% | Verdict |
+|---|---|---|---|
+| H4 | 50 pips | 0.02 lots → **0.50%** | ✅ exact |
+| D1 | 105 pips | 0.01 lots → **0.53%** | ✅ within the 0.25–1.0% band |
+
+### Consequences
+
+- **Paper trading (Phase 6) validates H4 strategies only.** A D1 strategy cannot be honestly
+  paper-traded at NZD 1,700 — the risk manager must refuse it, not oversize it.
+- **D1 becomes available at the live size (NZD 3,400).**
+- Lot-size granularity is coarse at these sizes: the 0.01-lot step means risk lands in
+  discrete increments. The risk manager MUST round **down** and report the realised risk %,
+  not silently round up into an oversized position.
+- If live funding is delayed, the paper phase can proceed indefinitely at NZD 1,700 at zero
+  cost. There is no dependency the other way.
+
+---
+
+## D-014 — Leverage: conservative, well inside 30:1
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+Answer to Q20. The intent behind "no leverage" is **conservative leverage**, not a literal
+1:1 constraint (which is unachievable in retail FX: a 0.01-lot EURUSD position is ~USD 1,080
+notional ≈ 3.7:1 against the NZD 1,700 paper account).
+
+Binding rules:
+
+- **R-10.10 stands**: margin usage capped at **≤ 25% of equity**, monitored continuously.
+- **No assumption above 30:1** anywhere in the code or config (R-15.1) — the FMA has consulted
+  on a 30:1 majors / 20:1 minors condition and, although not in force, the spec must not be
+  built on higher leverage being permanently available.
+- Notional leverage is expected to stay in the **~3–5:1** range in practice because stops are
+  wide (1.5–2× ATR) and risk is fixed-fractional — the binding constraint is stop distance,
+  not the broker's margin limit.
+
+> **New requirement (from this decision):** the risk manager MUST compute and log **notional
+> exposure and effective leverage per position and for the whole book**, and reject any order
+> that would push book-wide effective leverage above the configured ceiling. See R-10.14.
