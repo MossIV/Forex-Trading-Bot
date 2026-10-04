@@ -1,6 +1,6 @@
 # Universe Correlation Report
 
-Generated: 2026-10-04 08:42 UTC  
+Generated: 2026-10-04 08:54 UTC  
 Source: Yahoo Finance (free tier, D-007)  
 Timeframe: D1  |  Requested period: 5y  
 Threshold flagged: |rho| >= 0.7 (R-10.6)
@@ -13,10 +13,8 @@ Threshold flagged: |rho| >= 0.7 (R-10.6)
 | GBPUSD | 1272 | 2021-10-03 | 2026-10-01 | 31 | 242 | 0 | **ISSUES** |
 | USDJPY | 1231 | 2021-10-03 | 2026-10-03 | 71 | 230 | 0 | **ISSUES** |
 | AUDUSD | 1250 | 2021-10-03 | 2026-10-03 | 55 | 235 | 0 | **ISSUES** |
-| NZDUSD | 1239 | 2021-10-03 | 2026-10-03 | 64 | 234 | 0 | **ISSUES** |
 | USDCAD | 1271 | 2021-10-03 | 2026-10-03 | 33 | 246 | 0 | **ISSUES** |
 | EURJPY | 1235 | 2021-10-03 | 2026-10-03 | 69 | 238 | 0 | **ISSUES** |
-| GBPJPY | 1242 | 2021-10-03 | 2026-10-03 | 62 | 233 | 0 | **ISSUES** |
 
 ### Unexpected gaps (detail)
 
@@ -214,70 +212,6 @@ Threshold flagged: |rho| >= 0.7 (R-10.6)
 - **AUDUSD** `2026-07-22T23:00:00+00:00` -> `2026-07-26T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
 - **AUDUSD** `2026-08-13T23:00:00+00:00` -> `2026-08-17T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
 - **AUDUSD** `2026-08-19T23:00:00+00:00` -> `2026-08-23T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2021-10-17T23:00:00+00:00` -> `2021-10-19T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2021-12-02T00:00:00+00:00` -> `2021-12-06T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2022-02-02T00:00:00+00:00` -> `2022-02-04T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2022-04-26T23:00:00+00:00` -> `2022-04-28T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2022-06-20T23:00:00+00:00` -> `2022-06-22T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2022-07-07T23:00:00+00:00` -> `2022-07-11T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2022-07-28T23:00:00+00:00` -> `2022-08-01T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2022-09-28T23:00:00+00:00` -> `2022-10-02T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2022-11-18T00:00:00+00:00` -> `2022-11-22T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2022-12-30T00:00:00+00:00` -> `2023-01-03T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2023-02-14T00:00:00+00:00` -> `2023-02-16T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-03-01T00:00:00+00:00` -> `2023-03-03T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-04-19T23:00:00+00:00` -> `2023-04-23T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2023-04-30T23:00:00+00:00` -> `2023-05-02T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-05-23T23:00:00+00:00` -> `2023-05-25T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-06-06T23:00:00+00:00` -> `2023-06-08T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-07-31T23:00:00+00:00` -> `2023-08-02T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-09-26T23:00:00+00:00` -> `2023-09-28T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-10-01T23:00:00+00:00` -> `2023-10-03T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-10-18T23:00:00+00:00` -> `2023-10-22T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2023-11-22T00:00:00+00:00` -> `2023-11-24T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2023-12-18T00:00:00+00:00` -> `2023-12-20T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-01-12T00:00:00+00:00` -> `2024-01-17T00:00:00+00:00` (4 bar(s) missing, span 5 days, 0:00:00)
-- **NZDUSD** `2024-03-14T00:00:00+00:00` -> `2024-03-18T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2024-03-18T00:00:00+00:00` -> `2024-03-20T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-04-07T23:00:00+00:00` -> `2024-04-09T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-04-15T23:00:00+00:00` -> `2024-04-17T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-06-18T23:00:00+00:00` -> `2024-06-20T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-07-03T23:00:00+00:00` -> `2024-07-07T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2024-07-14T23:00:00+00:00` -> `2024-07-16T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-07-17T23:00:00+00:00` -> `2024-07-22T23:00:00+00:00` (4 bar(s) missing, span 5 days, 0:00:00)
-- **NZDUSD** `2024-07-23T23:00:00+00:00` -> `2024-07-25T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-08-14T23:00:00+00:00` -> `2024-08-18T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2024-08-27T23:00:00+00:00` -> `2024-08-29T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-10-01T23:00:00+00:00` -> `2024-10-03T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-12-09T00:00:00+00:00` -> `2024-12-11T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2024-12-31T00:00:00+00:00` -> `2025-01-02T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-01-02T00:00:00+00:00` -> `2025-01-06T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2025-01-17T00:00:00+00:00` -> `2025-01-21T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2025-02-17T00:00:00+00:00` -> `2025-02-19T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-03-19T00:00:00+00:00` -> `2025-03-21T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-04-16T23:00:00+00:00` -> `2025-04-21T23:00:00+00:00` (4 bar(s) missing, span 5 days, 0:00:00)
-- **NZDUSD** `2025-04-21T23:00:00+00:00` -> `2025-04-23T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-05-29T23:00:00+00:00` -> `2025-06-02T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2025-07-15T23:00:00+00:00` -> `2025-07-17T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-09-03T23:00:00+00:00` -> `2025-09-07T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2025-11-03T00:00:00+00:00` -> `2025-11-05T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-12-04T00:00:00+00:00` -> `2025-12-08T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2025-12-19T00:00:00+00:00` -> `2025-12-23T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2025-12-24T00:00:00+00:00` -> `2025-12-26T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2025-12-31T00:00:00+00:00` -> `2026-01-02T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2026-01-08T00:00:00+00:00` -> `2026-01-12T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-02-20T00:00:00+00:00` -> `2026-02-24T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-03-06T00:00:00+00:00` -> `2026-03-10T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-04-02T23:00:00+00:00` -> `2026-04-06T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-04-20T23:00:00+00:00` -> `2026-04-22T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2026-05-10T23:00:00+00:00` -> `2026-05-12T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2026-05-24T23:00:00+00:00` -> `2026-05-26T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2026-06-21T23:00:00+00:00` -> `2026-06-23T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2026-07-02T23:00:00+00:00` -> `2026-07-06T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-07-07T23:00:00+00:00` -> `2026-07-09T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **NZDUSD** `2026-08-13T23:00:00+00:00` -> `2026-08-17T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-09-10T23:00:00+00:00` -> `2026-09-14T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **NZDUSD** `2026-09-21T23:00:00+00:00` -> `2026-09-23T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
 - **USDCAD** `2021-12-21T00:00:00+00:00` -> `2021-12-23T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
 - **USDCAD** `2022-01-06T00:00:00+00:00` -> `2022-01-10T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
 - **USDCAD** `2022-07-07T23:00:00+00:00` -> `2022-07-11T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
@@ -380,112 +314,42 @@ Threshold flagged: |rho| >= 0.7 (R-10.6)
 - **EURJPY** `2026-08-16T23:00:00+00:00` -> `2026-08-18T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
 - **EURJPY** `2026-09-13T23:00:00+00:00` -> `2026-09-15T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
 - **EURJPY** `2026-09-16T23:00:00+00:00` -> `2026-09-20T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2021-10-07T23:00:00+00:00` -> `2021-10-11T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2021-10-13T23:00:00+00:00` -> `2021-10-18T23:00:00+00:00` (4 bar(s) missing, span 5 days, 0:00:00)
-- **GBPJPY** `2021-11-04T00:00:00+00:00` -> `2021-11-08T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2021-11-11T00:00:00+00:00` -> `2021-11-15T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2021-11-15T00:00:00+00:00` -> `2021-11-17T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-01-20T00:00:00+00:00` -> `2022-01-24T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2022-02-07T00:00:00+00:00` -> `2022-02-09T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-02-11T00:00:00+00:00` -> `2022-02-15T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2022-03-08T00:00:00+00:00` -> `2022-03-10T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-03-17T00:00:00+00:00` -> `2022-03-21T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2022-03-24T00:00:00+00:00` -> `2022-03-27T23:00:00+00:00` (3 bar(s) missing, span 3 days, 23:00:00)
-- **GBPJPY** `2022-03-28T23:00:00+00:00` -> `2022-03-30T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-04-17T23:00:00+00:00` -> `2022-04-19T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-05-17T23:00:00+00:00` -> `2022-05-19T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-06-08T23:00:00+00:00` -> `2022-06-12T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2022-07-11T23:00:00+00:00` -> `2022-07-13T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-07-28T23:00:00+00:00` -> `2022-08-01T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2022-10-25T23:00:00+00:00` -> `2022-10-27T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2022-11-02T00:00:00+00:00` -> `2022-11-04T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2023-05-10T23:00:00+00:00` -> `2023-05-14T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2023-05-25T23:00:00+00:00` -> `2023-05-29T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2023-06-07T23:00:00+00:00` -> `2023-06-11T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2023-06-13T23:00:00+00:00` -> `2023-06-15T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2023-07-10T23:00:00+00:00` -> `2023-07-12T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2023-11-10T00:00:00+00:00` -> `2023-11-14T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2023-12-06T00:00:00+00:00` -> `2023-12-08T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-01-09T00:00:00+00:00` -> `2024-01-11T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-01-29T00:00:00+00:00` -> `2024-01-31T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-02-26T00:00:00+00:00` -> `2024-02-28T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-04-23T23:00:00+00:00` -> `2024-04-25T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-07-02T23:00:00+00:00` -> `2024-07-04T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-10-03T23:00:00+00:00` -> `2024-10-07T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2024-11-18T00:00:00+00:00` -> `2024-11-20T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2024-12-31T00:00:00+00:00` -> `2025-01-02T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-01-03T00:00:00+00:00` -> `2025-01-07T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-01-14T00:00:00+00:00` -> `2025-01-16T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-01-29T00:00:00+00:00` -> `2025-01-31T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-02-11T00:00:00+00:00` -> `2025-02-13T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-03-19T00:00:00+00:00` -> `2025-03-21T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-04-16T23:00:00+00:00` -> `2025-04-21T23:00:00+00:00` (4 bar(s) missing, span 5 days, 0:00:00)
-- **GBPJPY** `2025-05-14T23:00:00+00:00` -> `2025-05-18T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-06-12T23:00:00+00:00` -> `2025-06-16T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-06-22T23:00:00+00:00` -> `2025-06-24T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-08-10T23:00:00+00:00` -> `2025-08-12T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-09-18T23:00:00+00:00` -> `2025-09-22T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-09-25T23:00:00+00:00` -> `2025-09-29T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-10-01T23:00:00+00:00` -> `2025-10-05T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-10-21T23:00:00+00:00` -> `2025-10-23T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-11-28T00:00:00+00:00` -> `2025-12-02T00:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2025-12-24T00:00:00+00:00` -> `2025-12-26T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2025-12-31T00:00:00+00:00` -> `2026-01-02T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-01-12T00:00:00+00:00` -> `2026-01-14T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-02-02T00:00:00+00:00` -> `2026-02-04T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-02-16T00:00:00+00:00` -> `2026-02-18T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-03-03T00:00:00+00:00` -> `2026-03-05T00:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-05-07T23:00:00+00:00` -> `2026-05-11T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2026-06-18T23:00:00+00:00` -> `2026-06-22T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2026-07-02T23:00:00+00:00` -> `2026-07-06T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2026-08-17T23:00:00+00:00` -> `2026-08-19T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-08-27T23:00:00+00:00` -> `2026-08-31T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
-- **GBPJPY** `2026-09-13T23:00:00+00:00` -> `2026-09-15T23:00:00+00:00` (1 bar(s) missing, span 2 days, 0:00:00)
-- **GBPJPY** `2026-09-16T23:00:00+00:00` -> `2026-09-20T23:00:00+00:00` (3 bar(s) missing, span 4 days, 0:00:00)
 
 ## 2. Daily-return correlation
 
-Aligned observations: **1044** daily returns (2021-10-04 .. 2026-10-01).
+Aligned observations: **1092** daily returns (2021-10-04 .. 2026-10-01).
 
-| | **EURUSD** | **GBPUSD** | **USDJPY** | **AUDUSD** | **NZDUSD** | **USDCAD** | **EURJPY** | **GBPJPY** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **EURUSD** | +1.00 | +0.80 | -0.50 | +0.65 | +0.67 | -0.62 | +0.29 | +0.19 |
-| **GBPUSD** | +0.80 | +1.00 | -0.47 | +0.69 | +0.71 | -0.63 | +0.16 | +0.40 |
-| **USDJPY** | -0.50 | -0.47 | +1.00 | -0.39 | -0.46 | +0.35 | +0.68 | +0.62 |
-| **AUDUSD** | +0.65 | +0.69 | -0.39 | +1.00 | +0.89 | -0.76 | +0.11 | +0.21 |
-| **NZDUSD** | +0.67 | +0.71 | -0.46 | +0.89 | +1.00 | -0.72 | +0.06 | +0.15 |
-| **USDCAD** | -0.62 | -0.63 | +0.35 | -0.76 | -0.72 | +1.00 | -0.14 | -0.20 |
-| **EURJPY** | +0.29 | +0.16 | +0.68 | +0.11 | +0.06 | -0.14 | +1.00 | +0.84 |
-| **GBPJPY** | +0.19 | +0.40 | +0.62 | +0.21 | +0.15 | -0.20 | +0.84 | +1.00 |
+| | **EURUSD** | **GBPUSD** | **USDJPY** | **AUDUSD** | **USDCAD** | **EURJPY** |
+|---|---:|---:|---:|---:|---:|---:|
+| **EURUSD** | +1.00 | +0.80 | -0.50 | +0.65 | -0.61 | +0.30 |
+| **GBPUSD** | +0.80 | +1.00 | -0.47 | +0.70 | -0.64 | +0.16 |
+| **USDJPY** | -0.50 | -0.47 | +1.00 | -0.39 | +0.34 | +0.67 |
+| **AUDUSD** | +0.65 | +0.70 | -0.39 | +1.00 | -0.75 | +0.12 |
+| **USDCAD** | -0.61 | -0.64 | +0.34 | -0.75 | +1.00 | -0.15 |
+| **EURJPY** | +0.30 | +0.16 | +0.67 | +0.12 | -0.15 | +1.00 |
 
 ## 3. Redundant pairs (|rho| >= threshold)
 
 | Pair A | Pair B | rho | Reading |
 |---|---|---:|---|
-| AUDUSD | NZDUSD | +0.89 | same-direction cluster |
-| EURJPY | GBPJPY | +0.84 | same-direction cluster |
 | EURUSD | GBPUSD | +0.80 | same-direction cluster |
-| AUDUSD | USDCAD | -0.76 | inverse cluster |
-| NZDUSD | USDCAD | -0.72 | inverse cluster |
-| GBPUSD | NZDUSD | +0.71 | same-direction cluster |
+| AUDUSD | USDCAD | -0.75 | inverse cluster |
 
 ### Mean |rho| per pair (redundancy ranking)
 
 | Pair | Mean abs correlation |
 |---|---:|
+| EURUSD | 0.57 |
 | GBPUSD | 0.55 |
-| EURUSD | 0.53 |
-| AUDUSD | 0.53 |
-| NZDUSD | 0.53 |
-| USDJPY | 0.50 |
-| USDCAD | 0.49 |
-| GBPJPY | 0.37 |
-| EURJPY | 0.33 |
+| AUDUSD | 0.52 |
+| USDCAD | 0.50 |
+| USDJPY | 0.48 |
+| EURJPY | 0.28 |
 
 ## 4. Recommendation
 
-- Most redundant pair in the universe: **GBPUSD** (mean |rho| 0.55). It is candidacy for removal if the universe needs shrinking for R-10.5 portfolio heat.
-- 6 pair(s) breach the R-10.6 clustering threshold and must be treated as ONE risk unit by the correlation guard, not as independent positions.
+- Most redundant pair in the universe: **EURUSD** (mean |rho| 0.57). It is candidacy for removal if the universe needs shrinking for R-10.5 portfolio heat.
+- 2 pair(s) breach the R-10.6 clustering threshold and must be treated as ONE risk unit by the correlation guard, not as independent positions.
 - Note the structural caveat: several pairs share USD as the base or quote leg, so a USD-wide move correlates the book even when the pairs look diverse. The correlation guard (R-10.6) is what converts this observation into an enforced limit.
 
 ---

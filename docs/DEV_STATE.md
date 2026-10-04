@@ -49,7 +49,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 |---|---|---|
 | **D-001** | `Forex-Trading-Bot` is a **fresh build**, not a migration. `Trading_Bot` is reference material only. | 2026-10-04 |
 | **D-002** | Capital **500 NZD** — ⚠️ **accepted as stated, but flagged unworkable for the risk model.** | 2026-10-04 |
-| **D-003** | Broker: **Pepperstone (ASIC)** — accepts NZ, no minimum deposit, cTrader Open API, cross-platform. | 2026-10-04 |
+| **D-003** | ~~Broker: Pepperstone~~ — **VOID, superseded by D-017.** Pepperstone does not accept NZ retail clients. | 2026-10-04 |
 | **D-004** | Validation posture: **strict** (all gates), time-boxed 3 months. | 2026-10-04 |
 | **D-005** | Universe: 6–8 majors/crosses, **H4 + D1**, pruned by measured correlation. No metals/oil/indices. | 2026-10-04 |
 | **D-006** | Scope: **forex only**, **own account only**, **personal** structure. | 2026-10-04 |
@@ -62,7 +62,9 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-013** | ✅ **Capital plan: paper at NZD 1,700, live at NZD 3,400** — resolves the D-002 blocker. | 2026-10-04 |
 | **D-014** | Leverage: **conservative, never assuming above 30:1**; margin ≤ 25% of equity. | 2026-10-04 |
 | **D-015** | **Free-data quality:** ~6–14 missing weekdays/pair/year; Yen pairs ~2× worse. Backtester must define an explicit missing-bar policy. (Also fixed a DST gap-classification bug in our own checker.) | 2026-10-04 |
-| **D-016** | **Universe correlation measured:** 8 candidates → ~5 independent units. Recommended prune to 6 (drop NZDUSD, GBPJPY). *Awaiting user confirmation.* | 2026-10-04 |
+| **D-016** | **Universe pruned to 6 pairs** (EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, EURJPY) — NZDUSD and GBPJPY dropped by measured correlation. **User-confirmed.** | 2026-10-04 |
+| **D-017** | ✅ **Broker: BlackBull Markets** (FMA FSP403326, ACTIVE) — NZ-based, cTrader Open API, $0 min deposit. **Supersedes D-003** (Pepperstone refuses NZ). | 2026-10-04 |
+| **D-018** | **Verification discipline:** broker availability/licence claims need the regulator's register or the broker's own restricted-country page — never an aggregator or SEO snippet. | 2026-10-04 |
 
 ---
 
@@ -88,8 +90,9 @@ gate passes.**
   - [x] Data layer: incremental SQLite cache, integrity checks, feed abstraction
         (Yahoo + synthetic), H4 resampling
   - [x] Test suite — **96 tests passing**
-  - [x] Universe correlation matrix measured (G-1 partial) → D-016
-  - [ ] cTrader Open API adapter *(needs a Pepperstone demo account)*
+  - [x] Universe correlation matrix measured → D-016; **pruned to 6 pairs** (user-confirmed)
+  - [ ] **BlackBull account opened + V7–V11 verified** *(blocks Phase 1b)*
+  - [ ] cTrader Open API adapter
   - [ ] Live-data pull from the broker, end-to-end *(G-1 blocker)*
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
     *Historical + correlation: ✅ done. Live broker pull: ⬜ pending.*
@@ -132,15 +135,25 @@ against a real account. Phase 1's data layer uses free Yahoo data and needs neit
 
 ## 5b. Phase 1 preconditions
 
-Phase 1a (credential-free) is **complete**. Remaining preconditions are for Phase 1b only:
+Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adapter).
 
 - [x] Python interpreter settled — **3.11.15** via uv-managed CPython, `.venv` at repo root.
 - [x] Data layer working against free Yahoo data (10,005 bars cached, 8 pairs × 5y).
-- [ ] A **Pepperstone cTrader demo account** — required to integration-test the adapter (G-1).
-      Free, needs no funding.
-- [ ] cTrader Open API **app credentials** (client id/secret) registered.
+- [x] Broker chosen: **BlackBull Markets** (D-017).
+- [ ] A **BlackBull Markets account** (demo is fine, $0 minimum deposit).
+- [ ] cTrader Open API **app credentials** (client id/secret) registered with Spotware.
 
-Everything except the broker adapter is done and tested.
+### ⚠️ Verify at account opening — do NOT assume (D-018)
+
+| # | Item | Why it matters |
+|---|---|---|
+| **V7** | **Minimum lot size** (is it 0.01?) | The whole D-013 capital plan rests on 0.01 lots. A larger minimum breaks it again. |
+| **V8** | Is the **cTrader Open API** enabled for retail clients? | "VPS-free algo trading" means cloud **cBots** — that is *not* an external API connection. If the Open API is blocked, the whole architecture changes. |
+| **V9** | Which entity holds the NZ account | FMA FSP403326 vs the Seychelles FSA arm — different protections. |
+| **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). |
+| **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before entering any credentials. |
+
+**V8 is the critical one.** Everything from Phase 3 onward assumes programmatic order submission.
 
 ---
 
@@ -151,7 +164,7 @@ Everything except the broker adapter is done and tested.
 - **VPS:** Oracle Cloud ARM64, 2 vCPU / 12GB RAM. **At the exact Always-Free ceiling**
   (Oracle halved it from 4/24 on 15 Jun 2026, enforced 18 Aug 2026). Idle instances may be
   reclaimed — see R-14.2.
-- **Broker:** Pepperstone (chosen per D-003). Not yet opened.
+- **Broker:** **BlackBull Markets** (D-017; FMA FSP403326, ACTIVE). Not yet opened.
 - **Capital:** paper **NZD 1,700**, live target **NZD 3,400** (D-013). NZD/USD ≈ 0.5842.
 - **Other accounts held:** Interactive Brokers (paper applied), MetaTrader 5 demo.
 - **Locale:** New Zealand. OANDA unavailable. NZD is the reporting currency.
@@ -206,15 +219,18 @@ Forex-Trading-Bot/
 
 ## 9. Next actions
 
-1. **Begin Phase 1 (Foundations).** Credential-free work can start immediately:
-   repo scaffold, core data contracts (`Candle`, `Tick`, `Signal`, `OrderIntent`,
-   `OrderResult`, `Position`, `AccountState`), the `BrokerAdapter` ABC, and the data layer
-   with an incremental cache + integrity checks.
-2. **Open a Pepperstone cTrader demo** (free, unfunded) and register cTrader Open API app
-   credentials — needed before the adapter can be integration-tested against G-1.
-3. **Confirm the Python interpreter** and create the `.venv`.
-4. **Measure the instrument correlation matrix** (G-1) to prune the 6–8 pair universe.
+1. **Open a BlackBull Markets account** and verify **V7–V11** (§5b). **V8** — whether the
+   cTrader Open API is actually enabled for retail clients — is the critical one; if it is
+   blocked, the architecture needs rethinking before any more code is written.
+2. **Register cTrader Open API app credentials** with Spotware.
+3. **Then Phase 1b:** write the cTrader adapter against `BrokerAdapter`, and pull live data
+   end-to-end to close **G-1**.
+4. **Update `scripts/universe_report.py`'s universe** to the confirmed 6 pairs (drop NZDUSD,
+   GBPJPY) so future runs match D-016.
 5. **Book the NZ tax ruling** (D-012.1) — needed before live money, not before the build.
+
+**Can proceed without the broker** (no credentials needed): Phase 2 (Strategy ABC + registry +
+reference strategies, signal-logging only) and Phase 3's cost model scaffolding.
 
 ---
 
@@ -235,20 +251,26 @@ Forex-Trading-Bot/
 | 2026-10-04 | User | Confirmed "paper at 1,700" means the paper account is *sized* at 1,700, not already funded. Approved starting Phase 1. |
 | 2026-10-04 | Agent | **Phase 1a built:** repo scaffold on Python 3.11.15; `core/contracts.py` (9 contracts); `broker/base_adapter.py` ABC; data layer (SQLite cache, integrity checks, Yahoo/synthetic feeds, H4 resampling); **96 tests passing**. |
 | 2026-10-04 | Agent | Pulled 8 pairs × 5y of real D1 (10,005 bars), cached, validated. Found and fixed a **DST gap-classification bug** in the integrity checker (5 false faults per pair per 5y). Recorded **D-015** (free-data quality: 31–71 missing weekdays per pair; Yen pairs ~2× worse) and **D-016** (correlation: 8 candidates → ~5 independent units; recommend pruning to 6). |
+| 2026-10-04 | User | Confirmed the D-016 prune. **Reported that Pepperstone refuses NZ clients** — D-003 was wrong. |
+| 2026-10-04 | Agent | Verified Pepperstone's NZ exclusion; recorded **D-017** (broker → **BlackBull Markets**, FMA **FSP403326** ACTIVE, NZ-based, cTrader Open API, $0 min deposit — a *better* fit than Pepperstone: NZ-regulated with FSCL recourse). Recorded **D-018** (verification discipline: broker claims need the regulator's register, not an aggregator). Opened verification items **V7–V11**, deliberately unasserted. |
+
+> **Root cause of D-003's error:** the availability claim was sourced from a broker-review
+> aggregator instead of the FMA register or Pepperstone's own restricted-country page. The spec's
+> own task **V2** existed to catch exactly this; it was listed but not executed before the
+> decision was recorded as verified. D-018 makes that a rule.
 
 ---
 
 ## 11. Review checklist (for the user)
 
-Phase 0 is closed, so this is now a **Phase 1 kickoff** checklist rather than a spec review.
+Phase 1a is built and tested; the blocker is now the broker, not the code.
 
-- [ ] **Skim the v0.2 spec** for anything that now reads wrong after the decisions landed —
-      especially §8 (the prose under the resolution table is retained as rationale and may
-      still argue for options you rejected) and §5.3 (risk manager).
-- [ ] **D-013 interpretation** — confirm "paper at 1,700" means the *paper account is sized at
-      NZD 1,700* (so H4-only validation), not that you have already funded 1,700.
-- [ ] **Phase 1 go/no-go** — see §9.
-- [ ] **Open the Pepperstone cTrader demo** — free and unfunded; unblocks the adapter's G-1
-      integration test.
+- [ ] **Open the BlackBull account and verify V7–V11** (§5b). **V8 (cTrader Open API enabled for
+      retail)** is the one that can change the architecture. Do not build Phase 1b until it is
+      answered.
+- [ ] **Min lot size (V7)** — if BlackBull's minimum is not 0.01, D-013's capital plan needs
+      recomputing before Phase 7.
+- [ ] **V11** — confirm `blackbull.com` + **FSP403326** before entering any credentials; the FMA
+      lists `BlackBull FX` among fake platforms.
 - [ ] **Tax ruling (D-012.1)** — needed before live money only.
 - [ ] **Anything over-specified** for a solo project — call it out and I'll cut it.

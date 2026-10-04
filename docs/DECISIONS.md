@@ -407,5 +407,109 @@ requiring a zero-correlation universe.
 measurement. Nothing downstream is blocked either way; the correlation guard handles whichever
 set is chosen.
 
+> **✅ CONFIRMED (2026-10-04):** the user approved the prune. Universe is now
+> **EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, EURJPY** (6 pairs). NZDUSD and GBPJPY dropped.
+
 > Full report: `docs/analysis/universe-correlation.md` (regenerate with
 > `scripts/universe_report.py`).
+
+---
+
+## D-017 — Broker changed: **BlackBull Markets** (supersedes D-003)
+
+**Date:** 2026-10-04
+**Status:** Accepted. Supersedes **D-003** (Pepperstone), which was **wrong**.
+
+### What went wrong with D-003
+
+The user attempted to open a Pepperstone account and was refused: **Pepperstone does not accept
+New Zealand retail clients.** Confirmed against secondary sources — Pepperstone routes most
+non-UK/EU/AU clients to its **SCB Bahamas** entity, and NZ retail is on its exclusion list
+(alongside the US, Canada, Japan, Israel, Belgium).
+
+**My error:** D-003 was recorded as "verified" on the strength of a broker-review aggregator
+snippet rather than Pepperstone's own restricted-country list or a regulator's register. This is
+exactly the failure the spec's own verification task **V2** existed to prevent. See **D-018**.
+
+### New broker: BlackBull Markets
+
+Verified from primary sources:
+
+| Fact | Value | Source |
+|---|---|---|
+| Legal entity | **Black Bull Group Limited** | FMA licensed-providers register |
+| FSP number | **FSP403326** | FMA |
+| Licence category | **Derivatives Issuer** | FMA |
+| Licence granted | 12/08/2020 | FMA |
+| Licence status | **ACTIVE** | FMA |
+| Trading name | Blackbull Markets | FMA |
+| HQ | **New Zealand (Auckland)**, founded 2014 | FMA / broker |
+| Platform | **cTrader** → cTrader Open API | Spotware's cTrader NZ broker list |
+| Min deposit | **$0** | Spotware NZ list + broker account docs |
+| Account types | ECN Standard ($0 commission, ~1.3 pip) · **ECN Prime (US$3.00/lot/side, raw ~0.46 pip)** · Prime+ | broker account docs |
+
+**Why this is a better fit than Pepperstone was:**
+
+1. **NZ-regulated, not offshore.** FMA Derivatives Issuer licence, so **FSCL dispute resolution**
+   is available — Pepperstone's cross-border ASIC route offered no NZ ombudsman recourse. This
+   removes a trade-off D-003 had explicitly accepted.
+2. **cTrader → the cTrader Open API plan is unchanged.** Still cross-platform, still no Windows
+   VPS, still $0 hosting (D-007 preserved).
+3. **$0 minimum deposit** — works unchanged with the D-013 capital plan (NZD 1,700 / 3,400).
+4. Domestic NZD funding.
+
+### ⚠️ NOT yet verified — do not treat as settled
+
+I am deliberately not repeating the D-003 mistake. These require confirmation **at account
+opening**, not from marketing copy:
+
+- **V7 — minimum lot size.** The whole R-10.15 / D-013 sizing model assumes **0.01 lots**.
+  Unconfirmed for BlackBull. If the minimum is larger, the capital plan breaks again.
+- **V8 — is cTrader Open API actually enabled** for BlackBull retail clients? Some brokers permit
+  in-platform cBots while restricting external API connections. "VPS-free algo trading" in their
+  copy refers to cloud cBots, which is **not** the same thing.
+- **V9 — which entity holds the NZ account** (FMA FSP403326 vs the Seychelles FSA arm).
+- **V10 — swap/rollover tables** per pair.
+- **V11 — clone warning.** The FMA has published `BlackBull FX` among fake-investment-platform
+  names. Only `blackbull.com` and FSP403326 are legitimate; verify the FSP number on any page
+  before entering credentials.
+
+### Backups (from Spotware's NZ cTrader list), if BlackBull fails verification
+
+| Broker | Min deposit | EUR/USD | Commission | Max leverage |
+|---|---:|---|---|---|
+| FP Markets | $100 | 0.7 pips | $3/side | 1:500 |
+| GO Markets | $0 | — | — | 1:500 |
+| FxPro | $100 | 0.5 pips | $3.5/side | 1:30 |
+
+### Consequences
+
+- **D-003's broker is void.** Nothing in the codebase is broker-specific yet, so no rework —
+  Phase 1a's `BrokerAdapter` ABC is precisely what made this a config change rather than a
+  rewrite. That is the `BrokerAdapter` abstraction paying for itself before a single broker was
+  written.
+- **Phase 1b** (the cTrader adapter) is unaffected technically: it targets cTrader, not
+  Pepperstone.
+- All "Pepperstone" references in the spec must be updated to BlackBull.
+
+---
+
+## D-018 — Verification discipline: broker availability needs a primary source
+
+**Date:** 2026-10-04
+**Status:** Accepted (process lesson).
+
+**Rule:** a broker's availability to a given country, its licence status, and its instrument
+specifications must be verified against **either the regulator's register or the broker's own
+restricted-country page** — never a broker-review aggregator, comparison site or SEO snippet.
+
+**Why:** D-003 recorded "Pepperstone accepts NZ" as *verified* on the strength of an aggregator
+snippet. It was false. The error survived three document revisions and was only caught when the
+user tried to actually open an account. Aggregators lag and generalise; regulators do not.
+
+**Applying it:** the checks that passed this bar were the FMA licensed-providers register
+(BlackBull, ACTIVE, FSP403326) and Spotware's own cTrader country list. The checks that did not:
+broker review sites, "best brokers" roundups, and marketing copy about "algo trading".
+
+**Corollary:** where a claim cannot be sourced to a primary reference, mark it **unverified**
+and add it to the verification list rather than stating it as fact. D-017 applies this to V7–V11.

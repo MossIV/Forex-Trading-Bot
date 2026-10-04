@@ -6,9 +6,10 @@
 **Owner:** Solo retail operator (New Zealand)
 **Evidence base:** `docs/research/01` … `06` (22,300 words, ~240 citations)
 
-> **Construction parameters (locked):** Pepperstone via cTrader Open API · paper at
-> **NZD 1,700**, live at **NZD 3,400** · 6–8 majors/crosses on **H4 + D1** · 0.5% risk per
-> trade · strict validation gates · Oracle Always Free, $0/month · bare-metal `systemd`.
+> **Construction parameters (locked):** **BlackBull Markets** (FMA FSP403326) via cTrader Open
+> API · paper at **NZD 1,700**, live at **NZD 3,400** · **6 pairs** (EURUSD, GBPUSD, USDJPY,
+> AUDUSD, USDCAD, EURJPY) on **H4 + D1** · 0.5% risk per trade · strict validation gates ·
+> Oracle Always Free, $0/month · bare-metal `systemd`.
 
 > This document is the source of truth for **what the bot must do and why**, not how the
 > code is organised. It is deliberately a *requirements* spec: every requirement traces to
@@ -321,6 +322,10 @@ have made the trade valid.
 > This is the rule that D-002/D-013 turn on: at NZD 1,700 a D1 signal against a 105-pip stop
 > needs 1.06% risk at the 0.01-lot minimum — 2× budget — so it must be refused, not traded.
 > Phase 6 paper trading therefore validates **H4 strategies only**. [D]
+>
+> ⚠️ **The 0.01-lot figure is verified for Pepperstone and is NOT yet verified for BlackBull
+> (V7).** If BlackBull's minimum lot is larger, D-013's capital plan must be recomputed before
+> Phase 7. R-10.15 is the rule that will surface this automatically rather than oversizing.
 
 ### 5.4 Validation and anti-overfitting
 
@@ -519,10 +524,10 @@ calibrated against §3's honest expectations.
 
 | OD | Question | Resolution | Decision |
 |---|---|---|---|
-| **OD-1** | Which broker first? | **Pepperstone (ASIC)** — cTrader Open API is cross-platform (no Windows VPS), no minimum deposit, algos permitted. IB disqualified: its 20,000-unit minimum order is ~68× this account's total notional capacity. | D-003 |
+| **OD-1** | Which broker first? | **BlackBull Markets** — FMA Derivatives Issuer (**FSP403326**, ACTIVE), NZ-based, cTrader Open API (cross-platform, no Windows VPS), **$0 minimum deposit**. Supersedes Pepperstone (D-003), which **does not accept NZ retail clients**. IB disqualified: its 20,000-unit minimum order is ~68× this account's total notional capacity. | **D-017** (was D-003) |
 | **OD-2** | Validation posture | **Strict** — all gates G-A…G-L, time-boxed 3 months. | D-004 |
 | **OD-3** | Capital | **Paper at NZD 1,700; live at NZD 3,400.** Verified: 1,700 supports H4 only; 3,400 supports H4 + D1. | D-002, D-013 |
-| **OD-4** | Universe + timeframe | **6–8 liquid majors/crosses, H4 + D1**, pruned by measured correlation. No metals/oil/indices. | D-005 |
+| **OD-4** | Universe + timeframe | **6 pairs — EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, EURJPY** — on **H4 + D1**. Pruned from 8 by measured correlation (D-016): NZDUSD and GBPJPY dropped. No metals/oil/indices. | D-005, **D-016** |
 | **OD-5** | NZ tax classification | **Outstanding** — no accountant ruling yet. Required before live (Phase 6/7); not blocking the build. | D-012.1 |
 | **OD-6** | Oracle free vs paid | **Stay on Always Free.** $0/month cost ceiling. | D-007 |
 | **OD-7** | Dashboard in v1 | **Deferred.** State store designed to bolt on. | D-009 |
@@ -531,7 +536,14 @@ calibrated against §3's honest expectations.
 **Additional locked decisions:** scope is **forex-only, own-account, personal** (D-006);
 drawdown halts tightened to **10% soft / 15% hard** (D-010); session policy **conservative
 first** — London/NY overlap, avoid rollover and weekly open (D-011); leverage **conservative,
-never assuming above 30:1** (D-014).
+never assuming above 30:1** (D-014); universe pruned to **6 pairs** by measured correlation
+(D-016); broker is **BlackBull Markets**, superseding Pepperstone (D-017); broker availability
+claims require a **primary source** (D-018).
+
+> ⚠️ **Open verification items (D-017 / V7–V11) — do not treat as settled:** BlackBull's
+> **minimum lot size** (the entire D-013 sizing model assumes 0.01 lots), whether the
+> **cTrader Open API is enabled** for retail clients (cloud cBots are *not* the same thing),
+> which entity holds the account, swap tables, and the FMA clone warning for "BlackBull FX".
 
 ---
 

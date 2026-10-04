@@ -28,9 +28,11 @@ from data.cache import OHLCVCache  # noqa: E402
 from data.feed import YahooFeed  # noqa: E402
 from data.integrity import check_series  # noqa: E402
 
-#: Candidate universe from D-005 / OD-4: liquid majors and crosses, deliberately
-#: spanning more than one currency bloc so positions do not all load on USD.
-UNIVERSE = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "NZDUSD", "USDCAD", "EURJPY", "GBPJPY"]
+#: Confirmed universe (D-016, user-approved). Pruned from 8 to 6 by measured
+#: correlation: NZDUSD (0.89 with AUDUSD) and GBPJPY (0.84 with EURJPY) were dropped
+#: as near-duplicates. Deliberately spans more than one currency bloc so positions
+#: do not all load on the USD leg.
+UNIVERSE = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "EURJPY"]
 
 PERIOD = "5y"
 TIMEFRAME = Timeframe.D1
