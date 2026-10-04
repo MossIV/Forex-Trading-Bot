@@ -310,3 +310,102 @@ Binding rules:
 > **New requirement (from this decision):** the risk manager MUST compute and log **notional
 > exposure and effective leverage per position and for the whole book**, and reject any order
 > that would push book-wide effective leverage above the configured ceiling. See R-10.14.
+
+---
+
+## D-015 — Free-data quality: ~7 missing weekdays/year, and Yen pairs are twice as bad
+
+**Date:** 2026-10-04
+**Status:** Accepted (finding). Produces a new Phase 3 requirement.
+
+### Evidence
+
+Phase 1 pulled **8 pairs × 5 years of D1 (10,005 bars)** from the free Yahoo feed and ran the
+R-9.2 integrity checks. Result — unexpected (non-weekend) gaps per pair:
+
+| Pair | Unexpected gaps | Weekend gaps | Bars |
+|---|---:|---:|---:|
+| USDJPY | **71** | 230 | 1231 |
+| EURJPY | **69** | 238 | 1235 |
+| NZDUSD | 64 | 234 | 1239 |
+| GBPJPY | 62 | 233 | 1242 |
+| AUDUSD | 55 | 235 | 1250 |
+| EURUSD | 37 | 245 | 1265 |
+| USDCAD | 33 | 246 | 1271 |
+| GBPUSD | **31** | 242 | 1272 |
+
+**~31–71 missing weekdays per pair per 5 years (≈6–14/year).** The gaps are **systemic** —
+the same dates recur across pairs — so this is a property of the Yahoo FX series, not of any
+one instrument. Some are genuine market holidays (US Thanksgiving is visible); the majority
+are data holes.
+
+### Bug found and fixed in the process
+
+Five of EURUSD's 42 apparent faults were a **defect in our own checker**, not the data: the
+normal weekly gap becomes **3 days + 1 hour** across a DST transition (because bars are
+stamped in exchange-local time), which a hard 3-day cap misclassified as data loss. Recurred
+every late October (`2021-10-28`, `2022-10-27`, `2023-10-26`, `2024-10-24`, `2025-10-23`).
+`MAX_WEEKEND_GAP` is now 3 days + 6 hours, with regression tests on both sides of the boundary.
+
+### Consequences
+
+- **New Phase 3 requirement:** the backtester MUST define an explicit missing-bar policy
+  (skip / forward-fill / no-bar). Silently closing gaps would corrupt indicator warmup and
+  ATR, which feed position sizing — so the choice must be deliberate and documented.
+- **Free data is adequate for strategy research, not for final validation.** This reinforces
+  R-9.4 and is an argument for validating the surviving strategy against a second source
+  before live money.
+- **A data-quality gate should exist:** no series is backtestable until it passes
+  `check_series`, and the missing-day rate must be reported alongside any performance figure.
+- **Yen pairs carry roughly double the gap rate.** Relevant because JPY crosses are in the
+  candidate universe (D-005) — and it is a reason to be cautious about over-weighting them.
+
+---
+
+## D-016 — Universe correlation measured: 8 candidates collapse to ~5 independent units
+
+**Date:** 2026-10-04
+**Status:** Finding recorded; **universe pruning recommended, awaiting user confirmation.**
+
+### Evidence
+
+Daily-return correlation over **1,044 aligned observations** (2021-10-04 .. 2026-10-01):
+
+| | EURUSD | GBPUSD | USDJPY | AUDUSD | NZDUSD | USDCAD | EURJPY | GBPJPY |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **EURUSD** | +1.00 | +0.80 | −0.50 | +0.65 | +0.67 | −0.62 | +0.29 | +0.19 |
+| **GBPUSD** | +0.80 | +1.00 | −0.47 | +0.69 | +0.71 | −0.63 | +0.16 | +0.40 |
+| **USDJPY** | −0.50 | −0.47 | +1.00 | −0.39 | −0.46 | +0.35 | +0.68 | +0.62 |
+| **AUDUSD** | +0.65 | +0.69 | −0.39 | +1.00 | **+0.89** | −0.76 | +0.11 | +0.21 |
+| **NZDUSD** | +0.67 | +0.71 | −0.46 | **+0.89** | +1.00 | −0.72 | +0.06 | +0.15 |
+| **USDCAD** | −0.62 | −0.63 | +0.35 | −0.76 | −0.72 | +1.00 | −0.14 | −0.20 |
+| **EURJPY** | +0.29 | +0.16 | +0.68 | +0.11 | +0.06 | −0.14 | +1.00 | **+0.84** |
+| **GBPJPY** | +0.19 | +0.40 | +0.62 | +0.21 | +0.15 | −0.20 | **+0.84** | +1.00 |
+
+**Six pair-pairs breach the R-10.6 threshold (|rho| ≥ 0.70).** This is the structural
+expectation, not noise: pairs share base or quote legs.
+
+### Interpretation
+
+The universe is **not 8 independent bets**. AUDUSD/NZDUSD at +0.89 and EURJPY/GBPJPY at +0.84
+are close to the same instrument. A book of "8 positions" could be carrying ~5 units of real
+risk — which is exactly the failure mode R-10.5/R-10.6 exist to prevent.
+
+### Recommendation
+
+Prune to **6 pairs** by dropping the two most redundant:
+
+- **Drop NZDUSD** (0.89 with AUDUSD, 0.72 with USDCAD, 0.71 with GBPUSD — the single most
+  redundant member).
+- **Drop GBPJPY** (0.84 with EURJPY).
+
+This leaves **EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, EURJPY**. EURUSD/GBPUSD remains at +0.80,
+but that is acceptable: the correlation guard treats them as one risk unit rather than
+requiring a zero-correlation universe.
+
+**Awaiting user confirmation** — D-005 delegated pruning to measurement, so this is the
+measurement. Nothing downstream is blocked either way; the correlation guard handles whichever
+set is chosen.
+
+> Full report: `docs/analysis/universe-correlation.md` (regenerate with
+> `scripts/universe_report.py`).

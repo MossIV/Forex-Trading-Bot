@@ -5,7 +5,8 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 0 COMPLETE (G-0 passed).** Ready for Phase 1 — Foundations.
+**Current phase:** **Phase 1 — Foundations, in progress.** Core built and tested (96 passing);
+cTrader adapter outstanding (needs a Pepperstone demo account).
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -60,6 +61,8 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-012** | Open items: tax ruling outstanding; leverage semantics; IBKR margin answer now moot. | 2026-10-04 |
 | **D-013** | ✅ **Capital plan: paper at NZD 1,700, live at NZD 3,400** — resolves the D-002 blocker. | 2026-10-04 |
 | **D-014** | Leverage: **conservative, never assuming above 30:1**; margin ≤ 25% of equity. | 2026-10-04 |
+| **D-015** | **Free-data quality:** ~6–14 missing weekdays/pair/year; Yen pairs ~2× worse. Backtester must define an explicit missing-bar policy. (Also fixed a DST gap-classification bug in our own checker.) | 2026-10-04 |
+| **D-016** | **Universe correlation measured:** 8 candidates → ~5 independent units. Recommended prune to 6 (drop NZDUSD, GBPJPY). *Awaiting user confirmation.* | 2026-10-04 |
 
 ---
 
@@ -77,9 +80,19 @@ gate passes.**
   - [x] Q19 resolved (capital) → D-013
   - [x] Q20 resolved (leverage) → D-014
   - [x] `SPECIFICATIONS.md` amended to v0.2 with D-001…D-014
-- [ ] **Phase 1 — Foundations**: cTrader Open API adapter + `BrokerAdapter` ABC; data layer
-  with incremental cache; core data contracts; instrument correlation matrix measured.
+- [ ] **Phase 1 — Foundations** *(in progress — Phase 1a done, 1b pending)*
+  - [x] Repo scaffold, `pyproject.toml`, `.venv` on **Python 3.11.15**
+  - [x] Core data contracts (`core/contracts.py`: Candle, Tick, Signal, OrderIntent,
+        OrderResult, Position, AccountState, SymbolInfo, BrokerHealth)
+  - [x] `BrokerAdapter` ABC (`broker/base_adapter.py`) with reconciliation helper
+  - [x] Data layer: incremental SQLite cache, integrity checks, feed abstraction
+        (Yahoo + synthetic), H4 resampling
+  - [x] Test suite — **96 tests passing**
+  - [x] Universe correlation matrix measured (G-1 partial) → D-016
+  - [ ] cTrader Open API adapter *(needs a Pepperstone demo account)*
+  - [ ] Live-data pull from the broker, end-to-end *(G-1 blocker)*
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
+    *Historical + correlation: ✅ done. Live broker pull: ⬜ pending.*
 - [ ] **Phase 2 — Strategy + signals**: `Strategy` ABC, registry, 2 reference strategies,
   signal logging only (no execution).
   - **Gate G-2:** zero signals emitted without SL/TP.
@@ -119,14 +132,15 @@ against a real account. Phase 1's data layer uses free Yahoo data and needs neit
 
 ## 5b. Phase 1 preconditions
 
-Before writing the cTrader adapter, confirm:
+Phase 1a (credential-free) is **complete**. Remaining preconditions are for Phase 1b only:
 
-- [ ] A **Pepperstone demo account** exists (cTrader demo) — the adapter needs real endpoint
-      credentials to be integration-tested (G-1). A demo is free and needs no funding.
-- [ ] The **Python interpreter** is settled (see §6) — `python3` is not on PATH.
+- [x] Python interpreter settled — **3.11.15** via uv-managed CPython, `.venv` at repo root.
+- [x] Data layer working against free Yahoo data (10,005 bars cached, 8 pairs × 5y).
+- [ ] A **Pepperstone cTrader demo account** — required to integration-test the adapter (G-1).
+      Free, needs no funding.
 - [ ] cTrader Open API **app credentials** (client id/secret) registered.
 
-None of these block the `BrokerAdapter` ABC, the data contracts, or the data layer.
+Everything except the broker adapter is done and tested.
 
 ---
 
@@ -218,6 +232,9 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | Recorded D-002…D-012. Verified Pepperstone facts (no minimum deposit, 0.01-lot minimum, cTrader Open API, NZ accepted). Discovered and documented the capital/minimum-lot conflict. Opened Q19 (capital) and Q20 (leverage semantics). |
 | 2026-10-04 | User | Answered Q19 (capital → 3,400 live / 1,700 paper) and Q20 (conservative leverage). |
 | 2026-10-04 | Agent | Recorded D-013, D-014. Verified which timeframes each account size actually supports. Amended `SPECIFICATIONS.md` to **v0.2** (resolution table, halts 10%/15%, new rules R-10.14/R-10.15, leverage clause). **Phase 0 closed — G-0 passed.** No blockers remain. |
+| 2026-10-04 | User | Confirmed "paper at 1,700" means the paper account is *sized* at 1,700, not already funded. Approved starting Phase 1. |
+| 2026-10-04 | Agent | **Phase 1a built:** repo scaffold on Python 3.11.15; `core/contracts.py` (9 contracts); `broker/base_adapter.py` ABC; data layer (SQLite cache, integrity checks, Yahoo/synthetic feeds, H4 resampling); **96 tests passing**. |
+| 2026-10-04 | Agent | Pulled 8 pairs × 5y of real D1 (10,005 bars), cached, validated. Found and fixed a **DST gap-classification bug** in the integrity checker (5 false faults per pair per 5y). Recorded **D-015** (free-data quality: 31–71 missing weekdays per pair; Yen pairs ~2× worse) and **D-016** (correlation: 8 candidates → ~5 independent units; recommend pruning to 6). |
 
 ---
 
