@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Secrets & local config -- NEVER commit
+.env
+.env.*
+!.env.example
+config/config.yaml
+config/local.yaml
+config/secrets.yaml
+*.pem
+*.key
+*vault*.json
+credentials*.json
+
+# Runtime state & data artifacts
+state/*.db
+state/*.sqlite
+state/*.sqlite3
+state/backups/
+data/*.csv
+data/*.parquet
+data/cache/
+logs/
+*.log
+*.jsonl
+
+# Backtest / optimisation output
+reports/
+backtest_results/
+*.png
+!docs/**/*.png
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
