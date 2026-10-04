@@ -21,7 +21,7 @@ notional). Below roughly USD 10k, expressing a 0.5% risk unit with a sane stop i
 awkward-to-impossible there.
 
 **Answer:**
-
+500 nzd
 ---
 
 ### Q2. Given Q1, which broker do you want to target first?
@@ -37,7 +37,7 @@ awkward-to-impossible there.
 My recommendation: **(a) if Q1 supports it, otherwise (b), then (c).**
 
 **Answer:**
-
+b
 ---
 
 ### Q3. Validation posture: strict or pragmatic?
@@ -51,7 +51,7 @@ My recommendation: **(a), time-boxed to 3 months.** If nothing passes, that's in
 about the search space, not the gates. Loosening later is safe; tightening later is not.
 
 **Answer:**
-
+a
 ---
 
 ### Q4. Which instruments, and what timeframe?
@@ -62,7 +62,7 @@ the *cost floor*, not a target (~16% of an M15 ATR goes to round-trip cost vs ~1
 Do you want specific pairs excluded, or gold/oil/indices in scope?
 
 **Answer:**
-
+No, no pairs need to be excluded and we'll keep the others out of scope
 ---
 
 ### Q5. Is this trading activity going to be treated as a business or as investing?
@@ -75,7 +75,7 @@ Have you had an NZ accountant rule on this? If not, are you willing to before li
 (Phase 6)?
 
 **Answer:**
-
+I have not had an accountant rule on this.
 ---
 
 ### Q6. Stay on Oracle Always Free, or move to paid?
@@ -87,7 +87,7 @@ My recommendation: **stay free through Phases 1–5** (development, where an out
 harmless), and revisit before Phase 6's continuous soak test.
 
 **Answer:**
-
+Yes, i will stay on oracle's always free
 ---
 
 ## TIER 2 — Needed during Phase 1–4, not blocking Phase 0.
@@ -100,7 +100,7 @@ low-hundreds USD/month and are probably unnecessary for a solo bot.
 My recommendation: **free tier only for v1.**
 
 **Answer:**
-
+free tier only
 ---
 
 ### Q8. Do you want an equities/ETF capability later, or strictly forex?
@@ -109,7 +109,7 @@ rules out of the picture entirely. Adding offshore equities/ETFs above NZ$50k co
 FIF complexity in (proposed NZ$100k de minimis from 1 Apr 2026, subject to legislation).
 
 **Answer:**
-
+strictly forex capabilities only
 ---
 
 ### Q9. Is there any chance this later trades other people's money or sells signals?
@@ -117,7 +117,7 @@ This is a hard line. Trading **your own account** requires no FMA licence. Handl
 money or offering a service crosses into Derivatives Issuer / FAP territory.
 
 **Answer:**
-
+No, this is trading my own account only
 ---
 
 ### Q10. What account structure — personal, company, or a trading entity?
@@ -125,7 +125,7 @@ Company tax is 28% but traps losses; personal uses marginal rates and can offset
 an accountant call, but it changes what the bot reports.
 
 **Answer:**
-
+personal
 ---
 
 ### Q11. Do you want a dashboard in v1?
@@ -133,7 +133,7 @@ My recommendation: **defer.** Use the Telegram digest for Phase 6 visibility, an
 the state store so a dashboard bolts on later.
 
 **Answer:**
-
+defer
 ---
 
 ### Q12. Bare-metal or containerised deployment?
@@ -141,7 +141,7 @@ My recommendation: **bare-metal `systemd` + venv for v1** — fewer moving parts
 debug. Containerise once the pipeline is proven.
 
 **Answer:**
-
+yes, lets go with your recommendation
 ---
 
 ### Q13. Do you want a Value (PPP/REER) strategy leg?
@@ -153,7 +153,7 @@ have yet.
 My recommendation: **not in v1.** Revisit once the harness exists.
 
 **Answer:**
-
+defer
 ---
 
 ## TIER 3 — Must answer before live money (Phase 6/7).
@@ -166,7 +166,7 @@ The spec assumes **no more than 30:1**. If the strategy only works above that, i
 strategy red flag — tell me now rather than after Phase 4.
 
 **Answer:**
-
+no leverage
 ---
 
 ### Q15. Which IBKR entity and margin model will apply?
@@ -175,7 +175,7 @@ margin call**) behave very differently, and entity (IBKR LLC US vs Ireland vs Au
 changes the margin and protection story.
 
 **Answer:**
-
+portfolio margin
 ---
 
 ### Q16. What is your drawdown tolerance, honestly?
@@ -184,7 +184,7 @@ periods. A 15–20% drawdown is *normal*, not a malfunction. If you'd disable th
 15%, we should size for a 10% cap from the start and accept lower returns.
 
 **Answer:**
-
+probably comfortable with a 15 percent drawdown percentage
 ---
 
 ### Q17. What's the monthly running-cost ceiling once live?
@@ -193,7 +193,7 @@ Minimal viable deployment is roughly **$0–10/mo** on IB + your existing Oracle
 recurring fee not in that estimate.
 
 **Answer:**
-
+0
 ---
 
 ### Q18. Do you want the bot to run 24/5, or only during specific sessions?
@@ -201,7 +201,7 @@ Session restriction (e.g. London/NY overlap only) would cut spread cost material
 reduce exposure to rollover and thin-liquidity windows — but reduces trade count.
 
 **Answer:**
-
+lets keep it safe for now but be open to modifications once confidence increases.
 ---
 
 ## VERIFICATION TASKS — no answer needed, just say go
@@ -222,7 +222,42 @@ These I can check myself:
 
 ---
 
+## NEWLY OPENED — after your answers
+
+### Q19. How do we resolve the 500 NZD / minimum-lot conflict? ⚠️ THE BLOCKER
+
+Your answer (Q1 = 500 NZD) conflicts with the risk model. At Pepperstone's **0.01-lot
+minimum**, the smallest position the broker will accept already risks **1.5%–4.6%** per
+trade (H4 to D1) against the spec's intended **0.5%** — a 3×–9× oversize — because the
+required stop distance (1.5 × ATR) is far wider than a 0.5% budget can fund on this equity.
+
+Full arithmetic in `DECISIONS.md` D-002. Minimum capital for the model to work:
+**~NZD 1,700** (H4 only) or **~NZD 3,400** (including D1).
+
+- **(a) Increase capital to ~NZD 1,700–3,400** — the 0.5% rule becomes expressible.
+- **(b) Paper-only at 500 NZD** until capital grows — full pipeline validated, free, no live money.
+- **(c) Switch to a nano-lot broker** (0.001 lots) that accepts NZ — Pepperstone does not offer nano lots.
+
+My recommendation: **(a) + (b) together** — run Phases 1–6 in paper mode now, and set the
+live-capital target at ~NZD 3,400 so Phase 7 is actually viable.
+
+**Answer:**
+
+---
+
+### Q20. Confirm the leverage intent
+
+Q14 was answered "no leverage". That is not literally achievable in retail FX: a 0.01-lot
+EURUSD position is ~USD 1,080 notional, i.e. **~3.7:1** against a USD 292 account. Please
+confirm the intent is **"keep leverage conservative, well inside 30:1"** rather than a
+literal 1:1 constraint.
+
+**Answer:**
+
+---
+
 ## MINIMUM TO UNBLOCK
 
-If you want to move fast, answer **Q1 and Q2 only** and I can start Phase 1. Everything else
-can follow while the foundations are being built.
+Q1–Q18 are answered. **Q19 is now the only Phase 0 blocker** — and it blocks Phase 7 (live
+money), not Phases 1–6, which can start immediately. Phases 1–6 are broker-connected but
+capital-independent, and D-003's Pepperstone/cTrader choice already unblocks the build.

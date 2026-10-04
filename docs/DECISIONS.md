@@ -61,3 +61,187 @@ The two obvious paths were:
 - Whether any module is ported wholesale later (each port gets its own decision entry).
 - Which broker is targeted first (research doc 02 / 05 feed this).
 - Whether the old repo is archived, kept as reference, or deleted (user's call, later).
+
+---
+
+## D-002 — Trading capital: **500 NZD** — ⚠️ ACCEPTED WITH BLOCKER
+
+**Date:** 2026-10-04
+**Status:** Accepted as stated, **but it cannot support the specified risk model.** See D-003.
+
+### Decision
+
+Starting capital is **500 NZD** (~USD 292 at NZD/USD 0.5842).
+
+### Why this is flagged, with the arithmetic
+
+Pepperstone's minimum trade size is **0.01 lots** (1,000 units, pip value ≈ USD 0.10).
+Spec **R-10.3** targets 0.5% risk per trade, and **R-10.2** requires
+SL ≥ 1.5 × ATR. Those two rules are incompatible at this account size:
+
+| Timeframe | ATR(14) | Min stop (1.5×ATR) | Loss @ 0.01 lot | % of account | Intended × |
+|---|---|---|---|---|---|
+| H4 | 30 pips | 45 pips | USD 4.50 | **1.54%** | 3.1× |
+| H4 (wide) | 40 pips | 60 pips | USD 6.00 | **2.05%** | 4.1× |
+| D1 | 70 pips | 105 pips | USD 10.50 | **3.59%** | 7.2× |
+| D1 (wide) | 90 pips | 135 pips | USD 13.50 | **4.62%** | 9.2× |
+
+The account's *target* 0.5% risk is USD 1.46, which at 0.01 lots implies a **14.6-pip stop** —
+further below the required minimum than the model permits. The smallest position the broker
+will accept already risks **3.1×–9.2×** the intended per-trade risk.
+
+**Minimum capital for the 0.5% rule to be expressible:**
+
+- H4 only (50-pip stop): **NZD ~1,700**
+- Including D1 (100-pip stop): **NZD ~3,400**
+
+**Drawdown consequence of the forced risk level** (45% win rate, 1,000 trades, expected
+longest losing streak 11.6 losses):
+
+| Risk/trade | Expected max drawdown | vs user's stated 15% tolerance |
+|---|---|---|
+| 0.50% (intended) | 5.6% | comfortable |
+| 1.71% (forced, H4) | **18.1%** | **exceeds** |
+| 3.42% (forced, D1) | **33.1%** | **far exceeds** |
+
+### Resolution required
+
+See **Q19** in `QUESTIONS.md`. The three viable paths are: increase capital to ~NZD 1,700–3,400;
+run **paper-only** at 500 NZD until capital grows; or switch to a nano-lot broker
+(0.001 lots) that accepts NZ clients — note Pepperstone does **not** offer nano lots.
+
+### Consequences
+
+- Phase 1–6 can proceed regardless — they are broker-connected but not capital-dependent.
+- **Phase 7 (live money) cannot start at 500 NZD without either more capital, a nano-lot
+  venue, or an explicit decision to run the bot at 3–9× its intended risk.**
+- The risk manager should hard-fail rather than silently oversize if the required stop
+  distance cannot be expressed at the minimum lot size.
+
+---
+
+## D-003 — Broker: **Pepperstone (ASIC)**
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+Chosen over Interactive Brokers (which is disqualified by D-002: IDEALPRO's 20,000-unit
+minimum order is ~68× this account's entire notional capacity) and over FMA-licensed NZ
+brokers (which would force a paid Windows VPS, conflicting with D-009's $0 budget).
+
+Verified: Pepperstone accepts NZ clients, sets **no minimum deposit**, permits algorithmic
+trading, and exposes the **cTrader Open API** — genuinely cross-platform, so it does not
+require Windows and runs on the existing Oracle ARM VPS.
+
+Trade-offs accepted: cross-border ASIC entity, so **no NZ ombudsman recourse**; and no
+nano lots (constrains D-002's resolution).
+
+---
+
+## D-004 — Validation posture: **strict**
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+All gates G-A…G-L apply. Time-boxed to 3 months; if nothing passes in that window, revisit
+the search space before relaxing the gates.
+
+---
+
+## D-005 — Instruments and timeframe
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+6–8 liquid majors/crosses on **H4 + D1**, pruned by measured correlation (R-2.2). No pairs
+excluded by preference; **metals, oil and indices are out of scope**. M15 remains the cost
+floor, not a target.
+
+---
+
+## D-006 — Scope constraints
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+- **Forex only** (no equities/ETFs → FIF rules stay out of scope; R-15.4).
+- **Own account only** — no third-party money, no signals (stays clear of FMA DI/FAP
+  licensing; R-15.2).
+- **Personal account structure** (not a company).
+
+---
+
+## D-007 — Hosting, data and budget
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+- Stay on **Oracle Cloud Always Free** (2 OCPU / 12GB ceiling; idle-reclaim risk stands, so
+  R-14.2's external heartbeat is mandatory).
+- **Free data tier only** (Yahoo + Dukascopy ticks for spread calibration).
+- **Monthly running-cost ceiling: $0.** A Windows VPS for MT5 is therefore excluded, which
+  is consistent with D-003.
+
+---
+
+## D-008 — Deployment: bare-metal `systemd`
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+Bare-metal Python venv + `systemd` for v1, not containerised. Revisit after the pipeline is
+proven.
+
+---
+
+## D-009 — Deferred items
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+- **Dashboard: deferred.** State store designed so it can be bolted on (R-13).
+- **Value (PPP/REER) strategy leg: deferred.** Not in v1; revisit once the validation
+  harness exists.
+
+---
+
+## D-010 — Drawdown tolerance: **15%** → halt thresholds tightened
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+User tolerance is 15%. Spec **R-10.8** is therefore amended: **soft halt 10%** (halve size),
+**hard halt 15%** (stop new entries), replacing the earlier 15%/20%.
+
+⚠️ Note the tension with D-002: at 500 NZD the *forced* risk level produces an expected max
+drawdown of 18–33%, which would trip the hard halt in normal operation. This is a further
+argument for resolving Q19 before any live trading.
+
+---
+
+## D-011 — Session policy: conservative first
+
+**Date:** 2026-10-04
+**Status:** Accepted
+
+Trade conservatively at first and stay open to widening once confidence increases. Concretely:
+start with the London/NY overlap and avoid rollover (21:50–22:10 GMT) and the first 30
+minutes of the weekly open, per **R-4.4**. Revisit after Phase 6.
+
+---
+
+## D-012 — Open items carried forward from the answers
+
+**Date:** 2026-10-04
+**Status:** Open
+
+1. **Tax classification (Q5):** no accountant ruling yet. Required before live trading
+   (Phase 6/7), not blocking earlier phases. The R-15.3 export gets built regardless.
+2. **Leverage (Q14):** answered "no leverage". In retail FX this is not literally achievable
+   — a 0.01-lot EURUSD position is ~USD 1,080 notional, which is **~3.7:1** against a
+   USD 292 account. Read as "keep leverage conservative, well inside 30:1" pending
+   confirmation. See **Q20**.
+3. **IBKR margin model (Q15):** answered "portfolio margin", but that is an IBKR concept and
+   D-003 selects **Pepperstone**. The answer is moot unless the broker decision changes.
+4. **Pepperstone entity/onboarding:** still to verify which legal entity holds the NZ client
+   account (V2).
