@@ -11,6 +11,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+# Diagnostic only -- Spotware's own FIX client, used as a reference oracle
+# (scripts/fix_reference_probe.py) to prove a failure is not our client's fault.
+# NOT a runtime dependency; see docs/DECISIONS.md D-025.
+# pyOpenSSL/service_identity are REQUIRED for it but undeclared upstream.
+diag = ["ctrader-fix>=0.1.1", "pyopenssl", "service_identity"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -894,3 +894,78 @@ opening QUOTE** — rather than being rediscovered later.
 - **V19 — is the order a hard requirement or a recommendation?** It does not affect the current
   failure, so it cannot be confirmed either way until a session actually establishes. Worth asking
   the broker alongside the `RET_ACCOUNT_DISABLED` escalation.
+
+---
+
+## D-025 — Spotware's OWN Python library fails identically: the client is exonerated
+
+**Date:** 2026-10-04
+**Status:** Accepted. **Closes the "is our client at fault?" question definitively.** ctrader-fix
+retained as a diagnostic oracle, **not** adopted as the implementation.
+
+### The test
+
+Installed `ctrader-fix` (Spotware's official Python FIX package) and ran it against the **same
+credentials and the same endpoints** as our client. Three variants:
+
+| Client | Session | `TargetCompID` | Server reason |
+|---|---|---|---|
+| ctrader-fix (Spotware) | TRADE | `CSERVER` | **`RET_ACCOUNT_DISABLED`** |
+| ctrader-fix (Spotware) | TRADE | `cServer` | **`RET_ACCOUNT_DISABLED`** |
+| ctrader-fix (Spotware) | QUOTE | `CSERVER` | **`RET_ACCOUNT_DISABLED`** |
+
+The rejection is **identical to our own client's**, and the server's Logout is structurally
+byte-identical:
+
+```
+8=FIX.4.4|9=114|35=5|34=1|49=CSERVER|50=TRADE|52=...|56=demo.blackbull.2145332|57=TRADE|58=RET_ACCOUNT_DISABLED|10=245
+```
+
+**The vendor's own library cannot log on either.** Whatever is wrong, it is not our code.
+
+### Two questions closed
+
+- **V12 fully closed.** Both `CSERVER` and `cServer` produce the identical rejection, so the
+  casing is irrelevant to target-compid resolution — it was never the issue.
+- **The client-side hypothesis is dead.** Combined with D-023 (the deliberately-wrong password
+  returns a *different* error, `RET_INVALID_DATA`), every client-side explanation is now excluded.
+
+### A defect in ctrader-fix worth knowing
+
+It fails on first use: `ssl=True` raises
+`NameError: name 'CertificateOptions' is not defined` from Twisted's endpoint parser, because
+**ctrader-fix does not declare `pyOpenSSL` as a dependency**. Installing `pyopenssl` and
+`service_identity` is required before it can connect over TLS at all. A library that cannot do an
+SSL connection out of the box is a meaningful maturity signal.
+
+### Decision: retained as an oracle, NOT adopted as the implementation
+
+We *could* switch. On balance we should not:
+
+| Consideration | Assessment |
+|---|---|
+| Solves the current blocker? | **No** — it fails identically. |
+| Session management (our D-019 risk) | Real benefit — it handles sequences/heartbeats. |
+| Architecture fit | Poor. It is Twisted/reactor-driven; spec §4 has our own orchestrator loop. Adopting it means either the reactor *is* the main loop or it runs in a thread. |
+| Dependency weight | Twisted + attrs + automat + constantly + hyperlink + incremental + zope.interface, pinned to **Twisted 21.7.0 (2021)**. |
+| Maintenance | Last commit Jan 2023. |
+| Packaging | Undeclared `pyOpenSSL` dependency (above). |
+| Contained? | Yes — the `BrokerAdapter` ABC (R-7.2) means this is a swap behind an interface, not a rewrite. |
+
+**Kept as `scripts/fix_reference_probe.py`** — a diagnostic oracle. It is now the single most
+valuable artefact for the escalation, because it lets the broker reproduce the failure with
+Spotware's *own* client, removing any argument about our implementation.
+
+### Escalation content, now complete
+
+Send BlackBull:
+1. The exact string **`RET_ACCOUNT_DISABLED`**.
+2. The account login.
+3. That **Spotware's own `ctrader-fix` library reproduces it identically** on both 5211 and 5212,
+   with both `TargetCompID` casings.
+4. That a **deliberately wrong password returns a different error** (`RET_INVALID_DATA`), so the
+   credential is demonstrably being *accepted* and the account is what is refused.
+5. The redacted Logon from `scripts/dump_logon.py`.
+
+Points 3 and 4 together are unusually strong: they show the failure is independent of the client
+*and* that authentication succeeds before the account check fails.

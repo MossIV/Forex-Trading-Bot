@@ -72,6 +72,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-022** | ✅ **Error narrowed to a credential verdict** (`RET_INVALID_DATA`). cTrader docs confirm **price and trade have SEPARATE credential sets** (**V18**) — config now supports per-session password/username/SenderCompID overrides. | 2026-10-04 |
 | **D-023** | ✅ **Differential: the password is likely CORRECT and the ACCOUNT is disabled.** Two different secrets produced two different errors, so auth succeeds and the account-state layer rejects. Reframes the blocker as broker-side (**V16**). | 2026-10-04 |
 | **D-024** | ✅ **Session order is prescribed: TRADE (5212) first, held active, then QUOTE (5211).** We were doing the reverse, one at a time — now fixed. **Ruled out as the cause**: TRADE-first returns the same `RET_ACCOUNT_DISABLED`, corroborating D-023. Requirement still binding on the adapter. | 2026-10-04 |
+| **D-025** | ✅ **DEFINITIVE: Spotware's own `ctrader-fix` library fails identically** (`RET_ACCOUNT_DISABLED`, both sessions, both casings). The client is **exonerated**; the account is the fault. Kept as a diagnostic oracle (`scripts/fix_reference_probe.py`), not adopted — Twisted-based, stale, undeclared `pyOpenSSL`. | 2026-10-04 |
 
 ---
 
@@ -177,6 +178,11 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 
 **Current lead: V16.** Two different passwords produced two different errors, so the password is
 being evaluated and *accepted*; the account state is what rejects it. See **D-023**.
+
+**Strengthened by D-025:** Spotware's **own** `ctrader-fix` library reproduces
+`RET_ACCOUNT_DISABLED` identically on both sessions and both `TargetCompID` casings. Every
+client-side explanation is now excluded — this is an account-side escalation, and the evidence
+package is listed in D-025.
 
 ---
 
@@ -292,6 +298,8 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Password reverted to the original value and the error reverted to `RET_ACCOUNT_DISABLED` — **reproducibly**. Two different secrets producing two different errors means the password is evaluated *and accepted* before the account state is checked. Conclusion: the credential is likely correct and **the account is disabled** — a broker-side action, not an `.env` fix. Recorded **D-023**; **V16** is the current lead. |
 | 2026-10-04 | User | Supplied the broker's connection instruction: **TRADE (5212) first, then QUOTE (5211)** once the trade session is active. |
 | 2026-10-04 | Agent | Checked rather than assumed: we were doing the **reverse order, one session at a time** — a real deviation. Rewrote `scripts/fix_probe.py` to the prescribed order and to **hold TRADE open** while QUOTE comes up; teardown in reverse. Re-ran: **error unchanged** (`RET_ACCOUNT_DISABLED` on both, including TRADE-first in isolation), so ordering is **ruled out as the cause** and D-023 is corroborated. Requirement recorded as binding on the adapter. Recorded **D-024**, opened **V19**. |
+| 2026-10-04 | User | Asked whether we should switch the implementation to Spotware's `cTraderFixPy`. |
+| 2026-10-04 | Agent | Installed `ctrader-fix` and ran it against the same credentials. **It reproduces `RET_ACCOUNT_DISABLED` identically** on both sessions and both `TargetCompID` casings — the client is **exonerated**. Also found `ctrader-fix` fails out of the box on TLS (undeclared `pyOpenSSL`). Kept it as a **diagnostic oracle** (`scripts/fix_reference_probe.py`) rather than adopting it — Twisted-based, last release 2023, poor fit with our orchestrator. Recorded **D-025**; the escalation package is now complete. |
 
 ---
 
