@@ -70,6 +70,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-020** | ✅ **FIX session layer built; first live probe run.** Protocol/TLS/`CSERVER`/username derivation all verified against the live engine. Blocked on `RET_ACCOUNT_DISABLED` (64) — most likely the password is the *account* password, not the separate *FIX API* password (**V15**). | 2026-10-04 |
 | **D-021** | ✅ **Spotware's own sample confirms our wire format** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Revealed symbol ids are broker-specific (**V17**). Probe still `RET_ACCOUNT_DISABLED`; **`.env` verified unchanged on disk**, so the corrected credential has not landed. Fixed a `setdefault` bug that let a stale ambient var beat `.env`. | 2026-10-04 |
 | **D-022** | ✅ **Error narrowed to a credential verdict** (`RET_INVALID_DATA`). cTrader docs confirm **price and trade have SEPARATE credential sets** (**V18**) — config now supports per-session password/username/SenderCompID overrides. | 2026-10-04 |
+| **D-023** | ✅ **Differential: the password is likely CORRECT and the ACCOUNT is disabled.** Two different secrets produced two different errors, so auth succeeds and the account-state layer rejects. Reframes the blocker as broker-side (**V16**). | 2026-10-04 |
 
 ---
 
@@ -168,13 +169,12 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V13** | Does the demo FIX grant extend to live? | May need re-provisioning on go-live. |
 | **V14** | ✅ **ANSWERED** — TLS works with default verification on the demo; no client cert or IP whitelist needed. | Verify again on live. |
 | **V15** | **Use the *FIX API* password, not the account password** — ✅ confirmed as the fault line, but the server now returns `RET_INVALID_DATA` (a credential verdict) rather than `RET_ACCOUNT_DISABLED`. | Regenerate/copy the FIX API password. |
-| **V16** | Is **FIX API actually enabled** on the account? | Demo FIX access may need activating separately from the demo account. |
+| **V16** | **Is FIX API enabled / is the account active?** ← **LEADING SUSPECT.** The differential in **D-023** indicates the credential authenticates and the *account* is disabled. Check the demo account is active (not archived/expired) and ask BlackBull to confirm the **FIX entitlement**, quoting `RET_ACCOUNT_DISABLED`. | Fastest path: BlackBull support, or a fresh cTrader demo with FIX requested. |
 | **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
-| **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Use the Copy button per connection type; set `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD` if they differ. |
+| **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Now supported via `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD`. Demoted from cause to precaution (D-023). |
 
-**Next: V18 — copy each connection's credentials separately.** The shared password may simply be
-wrong for one of the two sessions. The error is now a credential verdict
-(`RET_INVALID_DATA`), so the client side and account state are both cleared.
+**Current lead: V16.** Two different passwords produced two different errors, so the password is
+being evaluated and *accepted*; the account state is what rejects it. See **D-023**.
 
 ---
 
@@ -286,6 +286,8 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Caught and fixed my own leak: the real account login had been used as a **test fixture** in six places and pushed. Replaced with a synthetic value; verified absent from the tree (**D-018 discipline applied to my own output**). |
 | 2026-10-04 | User | Reported the password sorted; supplied Spotware's official `FIX-API-Sample`. |
 | 2026-10-04 | Agent | Compared our construction against Spotware's own sample — **exact match** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Re-ran the probe: byte-identical `RET_ACCOUNT_DISABLED`. **Checked the file rather than assuming**: `.env` mtime and size unchanged, so the corrected credential had not landed. Fixed a `setdefault` bug that let a stale ambient variable silently beat `.env`. Opened **V17** (broker-specific symbol ids). Recorded **D-021**. |
+| 2026-10-04 | Agent | Probe advanced to `RET_INVALID_DATA`; cTrader docs revealed **price and trade have separate credential sets**, so `from_env` now resolves per-session password/username/SenderCompID overrides (**V18**, +6 tests). Recorded **D-022**. Suite **162 passing**. |
+| 2026-10-04 | Agent | Password reverted to the original value and the error reverted to `RET_ACCOUNT_DISABLED` — **reproducibly**. Two different secrets producing two different errors means the password is evaluated *and accepted* before the account state is checked. Conclusion: the credential is likely correct and **the account is disabled** — a broker-side action, not an `.env` fix. Recorded **D-023**; **V16** is the current lead. |
 
 ---
 

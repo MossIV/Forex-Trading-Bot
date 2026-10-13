@@ -786,3 +786,57 @@ retyping.
    fine.
 3. Check the password was not truncated (7 characters is short for a generated value).
 4. Never paste any of them into chat.
+
+---
+
+## D-023 — Differential proves the password is likely correct; the ACCOUNT is disabled
+
+**Date:** 2026-10-04
+**Status:** Accepted (strong inference, not proof). **Reframes V15/V18 as an account-state problem.**
+
+### The evidence
+
+The password was reverted to the original 14-character value, and the server's answer reverted
+with it:
+
+| Password | Length | Fingerprint | Server reason |
+|---|---|---|---|
+| Original | 14 | `47540f915013` | **`RET_ACCOUNT_DISABLED`** |
+| Changed | 7 | `47ad7ecacc23` | `RET_INVALID_DATA` |
+| Original restored | 14 | `47540f915013` | **`RET_ACCOUNT_DISABLED`** |
+
+**Two different secrets produced two different errors, reproducibly.** That is the whole argument:
+
+> If a disabled account short-circuited the logon, *every* password would return
+> `RET_ACCOUNT_DISABLED`. It does not — the 7-character value returned `RET_INVALID_DATA`. So the
+> password is evaluated **before** the account state, and the credential is evidently being
+> **accepted at authentication** and rejected afterwards at the **account-state** layer.
+
+### Inference
+
+- `RET_INVALID_DATA` = the password does not match at all.
+- `RET_ACCOUNT_DISABLED` = **the password matched**, then the account was found disabled.
+
+Therefore the original 14-character password is **most likely correct**, and the failure is an
+**account-state** problem, not a credential one. Nothing further can be fixed in `.env`.
+
+### Consequence — this is now a broker-side action
+
+1. Check the demo account in the BlackBull client portal: is it **active**, or archived/expired?
+   cTrader demo accounts commonly lapse through inactivity.
+2. Ask BlackBull support to confirm the account's **FIX entitlement** is enabled, quoting the
+   exact string `RET_ACCOUNT_DISABLED` and the account login.
+3. If the account is stale, create a **fresh cTrader demo** and request FIX access for it — often
+   faster than un-archiving.
+4. V18 (per-session credentials) remains worth checking, but is no longer the leading suspect.
+
+### Honest framing
+
+This is a **differential inference**, not a vendor confirmation. It is strong because it is
+reproducible and it explains why the two runs differ. It is not proof — BlackBull can settle it
+in one message, which is now the fastest path.
+
+### Impact on the build
+
+**None.** This is entirely an account-side dependency with a support-ticket lead time. The FIX
+adapter and Phase 2 are both independent of it (D-019 keeps the adapter behind `BrokerAdapter`).
