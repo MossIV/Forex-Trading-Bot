@@ -465,9 +465,8 @@ opening**, not from marketing copy:
 
 - **V7 — minimum lot size.** The whole R-10.15 / D-013 sizing model assumes **0.01 lots**.
   Unconfirmed for BlackBull. If the minimum is larger, the capital plan breaks again.
-- **V8 — is cTrader Open API actually enabled** for BlackBull retail clients? Some brokers permit
-  in-platform cBots while restricting external API connections. "VPS-free algo trading" in their
-  copy refers to cloud cBots, which is **not** the same thing.
+- **V8 — ✅ ANSWERED by D-019.** BlackBull provisioned **FIX API** credentials rather than
+  cTrader Open API access. The interface is now FIX 4.4.
 - **V9 — which entity holds the NZ account** (FMA FSP403326 vs the Seychelles FSA arm).
 - **V10 — swap/rollover tables** per pair.
 - **V11 — clone warning.** The FMA has published `BlackBull FX` among fake-investment-platform
@@ -513,3 +512,87 @@ broker review sites, "best brokers" roundups, and marketing copy about "algo tra
 
 **Corollary:** where a claim cannot be sourced to a primary reference, mark it **unverified**
 and add it to the verification list rather than stating it as fact. D-017 applies this to V7–V11.
+
+---
+
+## D-019 — Interface changed: **FIX 4.4** replaces the cTrader Open API plan
+
+**Date:** 2026-10-04
+**Status:** Accepted. Answers **V8**. Supersedes the cTrader Open API assumption carried in
+D-003/D-017.
+
+### What changed
+
+BlackBull provisioned **FIX API** credentials for a demo account — not the cTrader Open API.
+That resolves V8, but not in the direction the plan assumed.
+
+### Verified facts
+
+| Fact | Evidence |
+|---|---|
+| All four endpoints reachable from the dev host | TCP connect succeeded on `demo.cfixapi.com:5211/5212` (SSL) and `:5201/5202` (plain) |
+| DNS | `demo.cfixapi.com` → **132.145.69.205** |
+| Protocol version | **FIX 4.4** (cTrader FIX engine specification) |
+| Cost | FIX API is **free to cTrader account holders**, no minimum volume or deposit |
+| `SenderCompID` format | `<environment>.<brokerUID>.<traderLogin>` — matches what was issued |
+| `TargetCompID` | spec requires the literal **`CSERVER`** |
+| `TargetSubID` | **`QUOTE`** or **`TRADE`** |
+
+### Library decision: `simplefix`
+
+| Library | Result |
+|---|---|
+| **`simplefix` 1.0.17** | ✅ installs cleanly — **pure Python**, no toolchain |
+| `quickfix` (the C++ engine) | ❌ **build fails** — `cl : Command line error D8021 : invalid numeric argument '/Wno-deprecated'` |
+
+`quickfix` is the more battle-tested engine, but it needs a C++ toolchain — which on the ARM64
+VPS (D-007, $0 budget) means another build risk for no benefit at our trade frequency.
+**`simplefix` plus our own session layer** keeps the stack portable across Windows dev and ARM64
+production.
+
+### Session topology
+
+| Session | Endpoint | `SenderSubID` | Feeds |
+|---|---|---|---|
+| **Price** | `demo.cfixapi.com:5211` (SSL) | `QUOTE` | Data Layer — market data |
+| **Trade** | `demo.cfixapi.com:5212` (SSL) | `TRADE` | Execution Engine — order flow |
+
+Two **independent** sessions with their own sequence numbers, which maps cleanly onto the
+existing layer split (R-7.1: only the execution engine talks to the broker).
+
+### Consequences
+
+- **D-007 holds.** FIX is raw TCP/TLS, so nothing needs Windows and the $0-hosting decision
+  survives.
+- **We implement the FIX session state machine ourselves** — sequence numbers, Heartbeat,
+  TestRequest, ResendRequest and gap handling. `simplefix` does encode/decode only. This is
+  real work and the main risk of D-019; it is mitigated by testing the wire format
+  independently (see below).
+- **Phase 1b re-scoped:** `broker/ctrader_adapter.py` → a **FIX adapter** (`broker/fix_adapter.py`)
+  on top of `broker/fix_protocol.py`.
+- The `BrokerAdapter` ABC is unchanged — the FIX adapter implements the same interface, which
+  is why this is a contained change.
+
+### Security rules (non-negotiable)
+
+1. The password lives **only** in `.env` (gitignored). It is never committed, never pasted into
+   a chat, and `FixSessionConfig.password` is excluded from `repr()` so it cannot leak through
+   a log line or f-string.
+2. **Never log an encoded Logon message** — it carries the password in tag 554.
+3. Use the **SSL** ports (5211/5212). The plain-text ports (5201/5202) work but put the account
+   password on the wire in cleartext.
+
+### New verification items
+
+- **V12 — `TargetCompID` casing.** We were given `cServer`; the cTrader specification states the
+  literal value `CSERVER`. Confirm which the engine accepts before assuming either.
+- **V13 — does the demo FIX grant extend to a live account**, or must FIX be re-provisioned on
+  go-live?
+- **V14 — TLS/PKI requirements.** cTrader's FIX engine may require a client certificate or a
+  whitelisted source IP; neither was specified with the credentials.
+
+### Progress
+
+`broker/fix_protocol.py` implements the cTrader standard header, `Logon`/`Logout`/`Heartbeat`/
+`TestRequest` builders, config-from-environment, and an **independent** checksum implementation
+used to cross-check the encoder. 34 protocol tests; full suite at **130 passing**.

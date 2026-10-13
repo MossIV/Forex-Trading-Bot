@@ -5,8 +5,8 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 1 — Foundations, in progress.** Core built and tested (96 passing);
-cTrader adapter outstanding (needs a Pepperstone demo account).
+**Current phase:** **Phase 1 — Foundations, in progress.** Core + data layer + FIX protocol layer
+built and tested (130 passing). FIX session/adapter outstanding.
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -63,8 +63,9 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-014** | Leverage: **conservative, never assuming above 30:1**; margin ≤ 25% of equity. | 2026-10-04 |
 | **D-015** | **Free-data quality:** ~6–14 missing weekdays/pair/year; Yen pairs ~2× worse. Backtester must define an explicit missing-bar policy. (Also fixed a DST gap-classification bug in our own checker.) | 2026-10-04 |
 | **D-016** | **Universe pruned to 6 pairs** (EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, EURJPY) — NZDUSD and GBPJPY dropped by measured correlation. **User-confirmed.** | 2026-10-04 |
-| **D-017** | ✅ **Broker: BlackBull Markets** (FMA FSP403326, ACTIVE) — NZ-based, cTrader Open API, $0 min deposit. **Supersedes D-003** (Pepperstone refuses NZ). | 2026-10-04 |
+| **D-017** | ✅ **Broker: BlackBull Markets** (FMA FSP403326, ACTIVE) — NZ-based, $0 min deposit. **Supersedes D-003** (Pepperstone refuses NZ). | 2026-10-04 |
 | **D-018** | **Verification discipline:** broker availability/licence claims need the regulator's register or the broker's own restricted-country page — never an aggregator or SEO snippet. | 2026-10-04 |
+| **D-019** | ✅ **Interface: FIX 4.4** (V8 answered) — `demo.cfixapi.com:5211` QUOTE / `:5212` TRADE, library `simplefix` (quickfix fails to build). Supersedes the cTrader Open API plan. | 2026-10-04 |
 
 ---
 
@@ -91,11 +92,15 @@ gate passes.**
         (Yahoo + synthetic), H4 resampling
   - [x] Test suite — **96 tests passing**
   - [x] Universe correlation matrix measured → D-016; **pruned to 6 pairs** (user-confirmed)
-  - [ ] **BlackBull account opened + V7–V11 verified** *(blocks Phase 1b)*
-  - [ ] cTrader Open API adapter
+  - [x] **V8 answered → FIX 4.4** (D-019); all four endpoints verified reachable
+  - [x] **FIX protocol layer** built + tested (`broker/fix_protocol.py`, 34 tests)
+  - [x] Config scaffolding: `.env.example`, `config/config.example.yaml` — **no secrets**
+  - [ ] **FIX session state machine** (sequence numbers, heartbeat, resend, gap handling)
+  - [ ] **FIX adapter** (`broker/fix_adapter.py`) implementing `BrokerAdapter`
   - [ ] Live-data pull from the broker, end-to-end *(G-1 blocker)*
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
     *Historical + correlation: ✅ done. Live broker pull: ⬜ pending.*
+  - **Test suite: 130 passing.**
 - [ ] **Phase 2 — Strategy + signals**: `Strategy` ABC, registry, 2 reference strategies,
   signal logging only (no execution).
   - **Gate G-2:** zero signals emitted without SL/TP.
@@ -140,20 +145,24 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 - [x] Python interpreter settled — **3.11.15** via uv-managed CPython, `.venv` at repo root.
 - [x] Data layer working against free Yahoo data (10,005 bars cached, 8 pairs × 5y).
 - [x] Broker chosen: **BlackBull Markets** (D-017).
-- [ ] A **BlackBull Markets account** (demo is fine, $0 minimum deposit).
-- [ ] cTrader Open API **app credentials** (client id/secret) registered with Spotware.
+- [x] Interface confirmed: **FIX 4.4** (D-019); all four endpoints reachable.
+- [ ] **Password placed in `.env`** — by the user, never in chat or in git.
+- [ ] FIX session established end-to-end (proves the credentials work).
 
-### ⚠️ Verify at account opening — do NOT assume (D-018)
+### ⚠️ Still to verify — do NOT assume (D-018)
 
 | # | Item | Why it matters |
 |---|---|---|
 | **V7** | **Minimum lot size** (is it 0.01?) | The whole D-013 capital plan rests on 0.01 lots. A larger minimum breaks it again. |
-| **V8** | Is the **cTrader Open API** enabled for retail clients? | "VPS-free algo trading" means cloud **cBots** — that is *not* an external API connection. If the Open API is blocked, the whole architecture changes. |
 | **V9** | Which entity holds the NZ account | FMA FSP403326 vs the Seychelles FSA arm — different protections. |
 | **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). |
-| **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before entering any credentials. |
+| **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before entering credentials. |
+| **V12** | **`TargetCompID` casing** | We were given `cServer`; cTrader's spec requires the literal `CSERVER`. Config defaults to `CSERVER` — confirm which the engine accepts. |
+| **V13** | Does the demo FIX grant extend to live? | May need re-provisioning on go-live. |
+| **V14** | TLS/PKI requirements | cTrader's FIX engine may want a client certificate or a whitelisted source IP; neither was specified. |
 
-**V8 is the critical one.** Everything from Phase 3 onward assumes programmatic order submission.
+**V7 remains the one that can break the capital plan.** **V12** will surface the moment we first
+connect.
 
 ---
 
@@ -201,7 +210,7 @@ Not yet created. Locked in Principle only; exact modules follow the spec's §4 a
 ```
 Forex-Trading-Bot/
 ├── docs/                 # SPECIFICATIONS, DECISIONS, DEV_STATE, research/
-├── broker/               # base_adapter.py (ABC) + ctrader_adapter.py
+├── broker/               # base_adapter.py (ABC) + fix_protocol.py + fix_adapter.py
 ├── data/                 # feed, incremental historical cache, integrity checks
 ├── strategies/           # Strategy ABC, registry, reference strategies
 ├── risk/                 # sizing, correlated heat, kill-switch
@@ -219,18 +228,18 @@ Forex-Trading-Bot/
 
 ## 9. Next actions
 
-1. **Open a BlackBull Markets account** and verify **V7–V11** (§5b). **V8** — whether the
-   cTrader Open API is actually enabled for retail clients — is the critical one; if it is
-   blocked, the architecture needs rethinking before any more code is written.
-2. **Register cTrader Open API app credentials** with Spotware.
-3. **Then Phase 1b:** write the cTrader adapter against `BrokerAdapter`, and pull live data
-   end-to-end to close **G-1**.
-4. **Update `scripts/universe_report.py`'s universe** to the confirmed 6 pairs (drop NZDUSD,
-   GBPJPY) so future runs match D-016.
+1. **User puts the FIX password in `.env`** (copy `.env.example`) — never in chat, never in git.
+2. **Build the FIX session state machine** (`broker/fix_session.py`): sequence numbers, Heartbeat,
+   TestRequest, ResendRequest, gap handling, reconnect with backoff. `simplefix` handles
+   encode/decode only — this is ours to write and is the main risk of D-019.
+3. **Then the FIX adapter** (`broker/fix_adapter.py`) implementing `BrokerAdapter`, and a live
+   data pull to close **G-1**. First connection also resolves **V12** (`TargetCompID` casing).
+4. **Verify V7** (minimum lot size) as soon as account docs are available — it is the one item
+   that can still invalidate D-013's capital plan.
 5. **Book the NZ tax ruling** (D-012.1) — needed before live money, not before the build.
 
-**Can proceed without the broker** (no credentials needed): Phase 2 (Strategy ABC + registry +
-reference strategies, signal-logging only) and Phase 3's cost model scaffolding.
+**Can proceed without broker credentials:** Phase 2 (Strategy ABC + registry + reference
+strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 
 ---
 
@@ -258,19 +267,20 @@ reference strategies, signal-logging only) and Phase 3's cost model scaffolding.
 > aggregator instead of the FMA register or Pepperstone's own restricted-country page. The spec's
 > own task **V2** existed to catch exactly this; it was listed but not executed before the
 > decision was recorded as verified. D-018 makes that a rule.
+| 2026-10-04 | User | Supplied **BlackBull FIX API credentials** (demo) — answers **V8**, and not in the direction planned: FIX, not cTrader Open API. |
+| 2026-10-04 | Agent | Verified all four FIX endpoints reachable (DNS → 132.145.69.205); confirmed FIX 4.4 from the cTrader spec. **Library test was decisive:** `simplefix` installs (pure Python), `quickfix` **fails to build** here and would need a C++ toolchain on ARM64. Recorded **D-019**. Built `broker/fix_protocol.py` (header, Logon/Logout/Heartbeat/TestRequest, config-from-env, independent checksum) + 34 tests. Added `.env.example` and `config/config.example.yaml` with **no secrets**; generalised `.gitignore` to `config/*.yaml` except the example. Opened **V12–V14**. Suite now **130 passing**. |
 
 ---
 
 ## 11. Review checklist (for the user)
 
-Phase 1a is built and tested; the blocker is now the broker, not the code.
+Phase 1a + the FIX protocol layer are built and tested. Next is the FIX session/adapter.
 
-- [ ] **Open the BlackBull account and verify V7–V11** (§5b). **V8 (cTrader Open API enabled for
-      retail)** is the one that can change the architecture. Do not build Phase 1b until it is
-      answered.
-- [ ] **Min lot size (V7)** — if BlackBull's minimum is not 0.01, D-013's capital plan needs
-      recomputing before Phase 7.
-- [ ] **V11** — confirm `blackbull.com` + **FSP403326** before entering any credentials; the FMA
-      lists `BlackBull FX` among fake platforms.
+- [ ] **Put the FIX password in `.env`** (copy `.env.example`). Never paste it into a chat or a
+      ticket. If it has been exposed anywhere, rotate it.
+- [ ] **V7 — minimum lot size.** Still the one item that can invalidate D-013's capital plan.
+- [ ] **V12 — `TargetCompID` casing** (`cServer` vs `CSERVER`); resolves on the first connect.
+- [ ] **V11** — confirm `blackbull.com` + **FSP403326**; the FMA lists `BlackBull FX` among fake
+      platforms.
 - [ ] **Tax ruling (D-012.1)** — needed before live money only.
 - [ ] **Anything over-specified** for a solo project — call it out and I'll cut it.

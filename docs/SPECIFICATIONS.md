@@ -227,6 +227,10 @@ adapter class silently breaks the orchestrator factory. (Carried-forward lesson,
 upward, a broker-neutral `health()` contract, per-broker secret names, and a broker column
 in the state DB. [D, research 06]
 
+**R-7.5** The broker interface is **FIX 4.4** (D-019). Secrets (the FIX password) MUST live in
+the environment only; a config object MUST NOT render the password in its `repr`, and an
+encoded `Logon` message (which carries the password in tag 554) MUST NEVER be logged. [D]
+
 ---
 
 ## 5. Requirements by domain
@@ -474,7 +478,7 @@ it was good — but every phase now has a **gate**.
 | Phase | Deliverable | Gate |
 |---|---|---|
 | **0. Spec lock** | This document reviewed; all decisions resolved | **G-0** ✅ **PASSED** — OD-1…OD-8 resolved as D-002…D-014 |
-| **1. Foundations** | Broker adapter ABC + one adapter; data layer with incremental cache; core data contracts | **G-1** live + historical data pulled reliably from the chosen broker; universe correlation matrix measured |
+| **1. Foundations** | Broker adapter ABC + one adapter (**FIX 4.4**, D-019); data layer with incremental cache; core data contracts | **G-1** live + historical data pulled reliably from the chosen broker; universe correlation matrix measured |
 | **2. Strategy + signals** | Strategy ABC, registry, 2 reference strategies; signal logging only | **G-2** strategies run over history and emit SL/TP-carrying signals; zero signals-without-SL/TP |
 | **3. Cost model + backtester** | Backtester replaying the same Strategy classes; spread/commission/swap model | **G-3** backtest P&L reconciles against a hand-computed trade; swap modelled incl. triple-Wednesday |
 | **4. Validation harness** | Purged walk-forward, CPCV, PBO, DSR, SPA, Monte Carlo, trial ledger | **G-4** harness runs end-to-end and *fails* a deliberately overfit control strategy |
@@ -524,7 +528,7 @@ calibrated against §3's honest expectations.
 
 | OD | Question | Resolution | Decision |
 |---|---|---|---|
-| **OD-1** | Which broker first? | **BlackBull Markets** — FMA Derivatives Issuer (**FSP403326**, ACTIVE), NZ-based, cTrader Open API (cross-platform, no Windows VPS), **$0 minimum deposit**. Supersedes Pepperstone (D-003), which **does not accept NZ retail clients**. IB disqualified: its 20,000-unit minimum order is ~68× this account's total notional capacity. | **D-017** (was D-003) |
+| **OD-1** | Which broker first? | **BlackBull Markets** — FMA Derivatives Issuer (**FSP403326**, ACTIVE), NZ-based, **$0 minimum deposit**. Interface is **FIX 4.4** (D-019) — cross-platform, no Windows VPS. Supersedes Pepperstone (D-003), which **does not accept NZ retail clients**. IB disqualified: its 20,000-unit minimum order is ~68× this account's total notional capacity. | **D-017**, **D-019** |
 | **OD-2** | Validation posture | **Strict** — all gates G-A…G-L, time-boxed 3 months. | D-004 |
 | **OD-3** | Capital | **Paper at NZD 1,700; live at NZD 3,400.** Verified: 1,700 supports H4 only; 3,400 supports H4 + D1. | D-002, D-013 |
 | **OD-4** | Universe + timeframe | **6 pairs — EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, EURJPY** — on **H4 + D1**. Pruned from 8 by measured correlation (D-016): NZDUSD and GBPJPY dropped. No metals/oil/indices. | D-005, **D-016** |
@@ -540,10 +544,10 @@ never assuming above 30:1** (D-014); universe pruned to **6 pairs** by measured 
 (D-016); broker is **BlackBull Markets**, superseding Pepperstone (D-017); broker availability
 claims require a **primary source** (D-018).
 
-> ⚠️ **Open verification items (D-017 / V7–V11) — do not treat as settled:** BlackBull's
-> **minimum lot size** (the entire D-013 sizing model assumes 0.01 lots), whether the
-> **cTrader Open API is enabled** for retail clients (cloud cBots are *not* the same thing),
-> which entity holds the account, swap tables, and the FMA clone warning for "BlackBull FX".
+> ⚠️ **Open verification items (D-017 / D-019):** BlackBull's **minimum lot size** (the entire
+> D-013 sizing model assumes 0.01 lots), **`TargetCompID` casing** (`cServer` as issued vs
+> `CSERVER` per spec), whether the demo FIX grant extends to a live account, and TLS/PKI
+> requirements. Not settled — see `DECISIONS.md` V7–V14.
 
 ---
 
