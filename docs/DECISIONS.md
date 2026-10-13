@@ -659,3 +659,68 @@ present as "nothing happened".
   account trading password. Never paste it into chat; put it in `.env`.
 - **V16 — confirm FIX API is enabled** for the account, and whether demo FIX access needs
   activating separately from the demo account itself.
+
+---
+
+## D-021 — Spotware's reference sample confirms our construction; credential still unchanged
+
+**Date:** 2026-10-04
+**Status:** Accepted (validation + diagnosis).
+
+### The reference implementation validates our wire format
+
+Spotware's official `spotware/FIX-API-Sample` (C#, last touched 2017 but still the vendor's own
+sample) was obtained and compared line by line:
+
+| Element | Spotware sample | Ours | Match |
+|---|---|---|---|
+| Logon body order | `98=0`, `108`, `[141=Y]`, `553`, `554` | identical | ✅ |
+| `TargetCompID` | `CSERVER` | `CSERVER` | ✅ |
+| `SenderSubID` | the numeric login | `role.value` (QUOTE/TRADE) | ✅ |
+| Price / trade ports | 5211 / 5212 | 5211 / 5212 | ✅ |
+| Heartbeat | *"should not expect for a response"* (their last commit) | we do not block on it | ✅ |
+| TLS | `SslStream` + cert validation | `ssl.create_default_context()` | ✅ |
+
+**So the client is right.** That is now independently confirmed against the vendor's own sample,
+not just inferred from the error message changing.
+
+### One thing the sample reveals that we had wrong by assumption
+
+Market-data requests in the sample use `"EURUSD:WDqsoT"` — **the symbol id carries a
+broker-specific suffix**. We cannot assume `EURUSD` is the tradable symbol id on BlackBull. The
+correct approach is a **Security List Request** at session start and use the ids the broker
+returns. Opened as **V17**.
+
+### Why the credential change did not take effect
+
+Re-running the probe produced a **byte-identical** `RET_ACCOUNT_DISABLED`. Checking the file
+rather than assuming:
+
+- `.env` mtime is `2026-10-13 15:42:30` — **unchanged** across both probe runs
+- file size unchanged (1349 bytes)
+- ambient environment contained no `BLACKBULL_FIX_*` variables
+
+**The corrected credential has not landed in the file the code reads.** The value is 14
+characters; a truncated SHA-256 fingerprint was recorded so a future run can confirm the value
+*changed* without the password ever being displayed or stored.
+
+### Bug found and fixed in the process
+
+`scripts/fix_probe.py` loaded `.env` with `os.environ.setdefault`, which means **a stale exported
+variable silently wins over `.env`**. That is precisely the failure mode that would mask a
+corrected password and produce a baffling repeat of the same error. `.env` is now authoritative
+and any override is reported by key name (never value).
+
+### New verification item
+
+- **V17 — symbol ids are broker-specific.** Obtain them via Security List Request rather than
+  assuming `EURUSD`. Affects every market-data request and every order.
+
+### Next step for the user
+
+1. Confirm the value was **saved** to `D:\github\Forex-Trading-Bot\.env` (the mtime should change).
+2. Confirm it is the **FIX API password** from cTrader → **Settings → FIX API**, not the account
+   trading password.
+3. If both are true and the error persists, the account itself is the suspect: check the demo
+   account is active (not archived) in the client portal, and ask BlackBull support to confirm
+   the account's **FIX entitlement**, quoting the exact string `RET_ACCOUNT_DISABLED`.

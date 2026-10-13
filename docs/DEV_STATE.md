@@ -68,6 +68,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-018** | **Verification discipline:** broker availability/licence claims need the regulator's register or the broker's own restricted-country page — never an aggregator or SEO snippet. | 2026-10-04 |
 | **D-019** | ✅ **Interface: FIX 4.4** (V8 answered) — `demo.cfixapi.com:5211` QUOTE / `:5212` TRADE, library `simplefix` (quickfix fails to build). Supersedes the cTrader Open API plan. | 2026-10-04 |
 | **D-020** | ✅ **FIX session layer built; first live probe run.** Protocol/TLS/`CSERVER`/username derivation all verified against the live engine. Blocked on `RET_ACCOUNT_DISABLED` (64) — most likely the password is the *account* password, not the separate *FIX API* password (**V15**). | 2026-10-04 |
+| **D-021** | ✅ **Spotware's own sample confirms our wire format** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Revealed symbol ids are broker-specific (**V17**). Probe still `RET_ACCOUNT_DISABLED`; **`.env` verified unchanged on disk**, so the corrected credential has not landed. Fixed a `setdefault` bug that let a stale ambient var beat `.env`. | 2026-10-04 |
 
 ---
 
@@ -167,9 +168,10 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V14** | ✅ **ANSWERED** — TLS works with default verification on the demo; no client cert or IP whitelist needed. | Verify again on live. |
 | **V15** | **Use the *FIX API* password, not the account password** | cTrader issues a separate FIX API password (cTrader → Settings → FIX API). Using the account trading password is the most likely cause of `RET_ACCOUNT_DISABLED`. Regenerate it and put it in `.env` — never in chat. |
 | **V16** | Is **FIX API actually enabled** on the account? | Demo FIX access may need activating separately from the demo account. |
+| **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
 
-**Start with V15.** The logon is now well-formed (the error changed from a client error to a
-credential error), so this is the remaining gate.
+**Start with V15, then verify the file actually changed.** `.env` was byte-identical across both
+probe runs, so the corrected value had not landed when the second probe ran.
 
 ---
 
@@ -278,6 +280,9 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Verified all four FIX endpoints reachable (DNS → 132.145.69.205); confirmed FIX 4.4 from the cTrader spec. **Library test was decisive:** `simplefix` installs (pure Python), `quickfix` **fails to build** here and would need a C++ toolchain on ARM64. Recorded **D-019**. Built `broker/fix_protocol.py` (header, Logon/Logout/Heartbeat/TestRequest, config-from-env, independent checksum) + 34 tests. Added `.env.example` and `config/config.example.yaml` with **no secrets**; generalised `.gitignore` to `config/*.yaml` except the example. Opened **V12–V14**. Suite now **130 passing**. |
 | 2026-10-04 | User | Placed the FIX password in `.env` (values never shown). |
 | 2026-10-04 | Agent | Built the **FIX session layer** (`broker/fix_session.py`) + 26 tests. Found and fixed two real bugs while testing: `simplefix.pairs` yields **bytes** tags so a redaction fallback was dead code (a sensitive tag could have printed unredacted), and heartbeats were absorbed unconditionally so a rejection during logon surfaced as a misleading timeout. Ran the **live probe**: TLS works, `CSERVER` accepted (**V12** answered), **V14** answered, and BlackBull **requires** tag 553 (username, derived from `SenderCompID`). Blocker isolated to `RET_ACCOUNT_DISABLED` — most likely the account password rather than the separate FIX API password (**V15**). Recorded **D-020**. Suite now **156 passing**. |
+| 2026-10-04 | Agent | Caught and fixed my own leak: the real account login had been used as a **test fixture** in six places and pushed. Replaced with a synthetic value; verified absent from the tree (**D-018 discipline applied to my own output**). |
+| 2026-10-04 | User | Reported the password sorted; supplied Spotware's official `FIX-API-Sample`. |
+| 2026-10-04 | Agent | Compared our construction against Spotware's own sample — **exact match** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Re-ran the probe: byte-identical `RET_ACCOUNT_DISABLED`. **Checked the file rather than assuming**: `.env` mtime and size unchanged, so the corrected credential had not landed. Fixed a `setdefault` bug that let a stale ambient variable silently beat `.env`. Opened **V17** (broker-specific symbol ids). Recorded **D-021**. |
 
 ---
 

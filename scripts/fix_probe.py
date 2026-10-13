@@ -28,11 +28,19 @@ from broker.fix_session import FixSession, FixSessionError, describe  # noqa: E4
 
 
 def load_env(path: Path = Path(".env")) -> bool:
-    """Populate os.environ from .env. Values are never echoed."""
+    """Populate os.environ from .env. Values are never echoed.
+
+    ``.env`` is **authoritative**: it overwrites an ambient variable of the same
+    name. The earlier version used ``setdefault``, which meant a stale exported
+    variable silently won — masking a corrected password and producing a
+    confusing failure. Overridden keys are named (never their values).
+    """
     if not path.exists():
         print(f"ERROR: {path} not found. Copy .env.example to .env and fill it in.")
         return False
+
     loaded = 0
+    overridden: list[str] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -40,10 +48,16 @@ def load_env(path: Path = Path(".env")) -> bool:
         key, _, value = line.partition("=")
         key = key.strip()
         value = value.strip().strip('"').strip("'")
-        if key and value:
-            os.environ.setdefault(key, value)
-            loaded += 1
+        if not key or not value:
+            continue
+        if key in os.environ and os.environ[key] != value:
+            overridden.append(key)
+        os.environ[key] = value
+        loaded += 1
+
     print(f"Loaded {loaded} setting(s) from {path} (values not shown).")
+    if overridden:
+        print(f"  NOTE: .env overrode ambient environment for: {', '.join(overridden)}")
     return True
 
 
@@ -59,7 +73,7 @@ def probe(role: SessionRole) -> bool:
     print(f"  use_ssl       : {config.use_ssl}")
     print(f"  SenderCompID  : {config.sender_comp_id}")
     print(f"  TargetCompID  : {config.target_comp_id}")
-    print(f"  password set  : {bool(config.password)}")
+    print(f"  password set  : {bool(config.password)} (length {len(config.password)})")
 
     session = FixSession(config, logon_timeout=12.0)
     started = time.monotonic()
