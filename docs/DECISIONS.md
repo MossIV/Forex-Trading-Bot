@@ -840,3 +840,57 @@ in one message, which is now the fastest path.
 
 **None.** This is entirely an account-side dependency with a support-ticket lead time. The FIX
 adapter and Phase 2 are both independent of it (D-019 keeps the adapter behind `BrokerAdapter`).
+
+---
+
+## D-024 — Session ORDER is prescribed (TRADE first); implemented and ruled out as the cause
+
+**Date:** 2026-10-04
+**Status:** Accepted. Requirement captured; **not** the cause of the current failure.
+
+### The requirement
+
+Stated by the broker:
+
+> Connect, send the Logon, and establish the session on **Port 5212 (TRADE) first**. Once the
+> trade session status is active, initiate the connection to **Port 5211 (QUOTE)**.
+
+Two distinct obligations:
+
+1. **Order** — TRADE before QUOTE.
+2. **Concurrency** — the TRADE session must remain *active* while QUOTE is brought up, not be
+   closed in between.
+
+### We were doing neither
+
+`scripts/fix_probe.py` iterated `(QUOTE, TRADE)` — the reverse — and opened/closed one session at
+a time, so the trade session was never held while QUOTE connected. Both were deviations.
+
+### Fixed
+
+- `CONNECT_ORDER = (TRADE, QUOTE)`; teardown iterates the reverse.
+- `open_session()` connects and **leaves the session open**; TRADE is held while QUOTE comes up.
+
+### Result: no change
+
+| Attempt | Server reason |
+|---|---|
+| QUOTE first (previous behaviour) | `RET_ACCOUNT_DISABLED` |
+| **TRADE first (prescribed)** | **`RET_ACCOUNT_DISABLED`** (both sessions) |
+
+The error is identical either way, **including when TRADE is attempted first and in isolation**.
+Ordering is therefore ruled out as the cause of the failure. This independently corroborates
+**D-023**: the rejection is account-level, not sequencing-level.
+
+### Why it still mattered to fix
+
+The order is a genuine broker requirement, and getting it wrong is exactly the kind of thing that
+produces an intermittent, hard-to-reproduce failure once a real session does come up. It belongs
+in the adapter's connection sequence — **Phase 1b must bring TRADE up first and hold it before
+opening QUOTE** — rather than being rediscovered later.
+
+### Verification items
+
+- **V19 — is the order a hard requirement or a recommendation?** It does not affect the current
+  failure, so it cannot be confirmed either way until a session actually establishes. Worth asking
+  the broker alongside the `RET_ACCOUNT_DISABLED` escalation.

@@ -71,6 +71,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-021** | ✅ **Spotware's own sample confirms our wire format** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Revealed symbol ids are broker-specific (**V17**). Probe still `RET_ACCOUNT_DISABLED`; **`.env` verified unchanged on disk**, so the corrected credential has not landed. Fixed a `setdefault` bug that let a stale ambient var beat `.env`. | 2026-10-04 |
 | **D-022** | ✅ **Error narrowed to a credential verdict** (`RET_INVALID_DATA`). cTrader docs confirm **price and trade have SEPARATE credential sets** (**V18**) — config now supports per-session password/username/SenderCompID overrides. | 2026-10-04 |
 | **D-023** | ✅ **Differential: the password is likely CORRECT and the ACCOUNT is disabled.** Two different secrets produced two different errors, so auth succeeds and the account-state layer rejects. Reframes the blocker as broker-side (**V16**). | 2026-10-04 |
+| **D-024** | ✅ **Session order is prescribed: TRADE (5212) first, held active, then QUOTE (5211).** We were doing the reverse, one at a time — now fixed. **Ruled out as the cause**: TRADE-first returns the same `RET_ACCOUNT_DISABLED`, corroborating D-023. Requirement still binding on the adapter. | 2026-10-04 |
 
 ---
 
@@ -172,6 +173,7 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V16** | **Is FIX API enabled / is the account active?** ← **LEADING SUSPECT.** The differential in **D-023** indicates the credential authenticates and the *account* is disabled. Check the demo account is active (not archived/expired) and ask BlackBull to confirm the **FIX entitlement**, quoting `RET_ACCOUNT_DISABLED`. | Fastest path: BlackBull support, or a fresh cTrader demo with FIX requested. |
 | **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
 | **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Now supported via `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD`. Demoted from cause to precaution (D-023). |
+| **V19** | **Is the TRADE-before-QUOTE order a hard requirement?** | Now implemented (D-024), but it does **not** change the current failure, so it can't be confirmed until a session establishes. Ask alongside the `RET_ACCOUNT_DISABLED` escalation. |
 
 **Current lead: V16.** Two different passwords produced two different errors, so the password is
 being evaluated and *accepted*; the account state is what rejects it. See **D-023**.
@@ -288,6 +290,8 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Compared our construction against Spotware's own sample — **exact match** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Re-ran the probe: byte-identical `RET_ACCOUNT_DISABLED`. **Checked the file rather than assuming**: `.env` mtime and size unchanged, so the corrected credential had not landed. Fixed a `setdefault` bug that let a stale ambient variable silently beat `.env`. Opened **V17** (broker-specific symbol ids). Recorded **D-021**. |
 | 2026-10-04 | Agent | Probe advanced to `RET_INVALID_DATA`; cTrader docs revealed **price and trade have separate credential sets**, so `from_env` now resolves per-session password/username/SenderCompID overrides (**V18**, +6 tests). Recorded **D-022**. Suite **162 passing**. |
 | 2026-10-04 | Agent | Password reverted to the original value and the error reverted to `RET_ACCOUNT_DISABLED` — **reproducibly**. Two different secrets producing two different errors means the password is evaluated *and accepted* before the account state is checked. Conclusion: the credential is likely correct and **the account is disabled** — a broker-side action, not an `.env` fix. Recorded **D-023**; **V16** is the current lead. |
+| 2026-10-04 | User | Supplied the broker's connection instruction: **TRADE (5212) first, then QUOTE (5211)** once the trade session is active. |
+| 2026-10-04 | Agent | Checked rather than assumed: we were doing the **reverse order, one session at a time** — a real deviation. Rewrote `scripts/fix_probe.py` to the prescribed order and to **hold TRADE open** while QUOTE comes up; teardown in reverse. Re-ran: **error unchanged** (`RET_ACCOUNT_DISABLED` on both, including TRADE-first in isolation), so ordering is **ruled out as the cause** and D-023 is corroborated. Requirement recorded as binding on the adapter. Recorded **D-024**, opened **V19**. |
 
 ---
 
