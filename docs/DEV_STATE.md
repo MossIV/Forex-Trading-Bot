@@ -311,6 +311,10 @@ against the live engine; the remaining gate is account-side.
 - [ ] **V15 — regenerate the FIX API password** in cTrader (Settings → FIX API) and put *that* in
       `.env`. The account trading password does not work. **Never paste it into chat.**
 - [ ] **V16** — confirm FIX API is enabled for the demo account.
+- [ ] **Escalate to BlackBull** using the ready-to-send message in
+      **`docs/support-escalation.md`** — it leads with the two facts that are hard to deflect
+      (Spotware's own library reproduces the error; a wrong password returns a *different* error)
+      and asks whether FIX is available on retail demos rather than assuming a toggle is off.
 - [ ] **V7 — minimum lot size.** Still the one item that can invalidate D-013's capital plan.
 - [ ] **V11** — confirm `blackbull.com` + **FSP403326**; the FMA lists `BlackBull FX` among fake
       platforms.
