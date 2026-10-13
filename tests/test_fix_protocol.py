@@ -291,3 +291,55 @@ class TestEnvConfig:
         monkeypatch.setenv("BLACKBULL_FIX_SENDER_COMP_ID", "s")
         monkeypatch.setenv("BLACKBULL_FIX_USE_SSL", "false")
         assert FixSessionConfig.from_env("TRADE").use_ssl is False
+
+
+class TestPerSessionCredentials:
+    """cTrader issues a SEPARATE credential set per connection type, so the
+    price and trade sessions may carry different passwords."""
+
+    @pytest.fixture(autouse=True)
+    def _base_env(self, monkeypatch):
+        monkeypatch.setenv("BLACKBULL_FIX_HOST", "demo.cfixapi.com")
+        monkeypatch.setenv("BLACKBULL_FIX_QUOTE_PORT", "5211")
+        monkeypatch.setenv("BLACKBULL_FIX_TRADE_PORT", "5212")
+        monkeypatch.setenv("BLACKBULL_FIX_SENDER_COMP_ID", "demo.blackbull.7654321")
+        for name in (
+            "BLACKBULL_FIX_PASSWORD", "BLACKBULL_FIX_QUOTE_PASSWORD",
+            "BLACKBULL_FIX_TRADE_PASSWORD", "BLACKBULL_FIX_QUOTE_USERNAME",
+            "BLACKBULL_FIX_TRADE_USERNAME", "BLACKBULL_FIX_QUOTE_SENDER_COMP_ID",
+            "BLACKBULL_FIX_TRADE_SENDER_COMP_ID",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_shared_password_used_when_no_override(self, monkeypatch):
+        monkeypatch.setenv("BLACKBULL_FIX_PASSWORD", "shared-pw")
+        assert FixSessionConfig.from_env("QUOTE").password == "shared-pw"
+        assert FixSessionConfig.from_env("TRADE").password == "shared-pw"
+
+    def test_per_session_password_wins(self, monkeypatch):
+        monkeypatch.setenv("BLACKBULL_FIX_PASSWORD", "shared-pw")
+        monkeypatch.setenv("BLACKBULL_FIX_QUOTE_PASSWORD", "quote-pw")
+        monkeypatch.setenv("BLACKBULL_FIX_TRADE_PASSWORD", "trade-pw")
+        assert FixSessionConfig.from_env("QUOTE").password == "quote-pw"
+        assert FixSessionConfig.from_env("TRADE").password == "trade-pw"
+
+    def test_per_session_password_overrides_even_without_shared(self, monkeypatch):
+        monkeypatch.setenv("BLACKBULL_FIX_TRADE_PASSWORD", "trade-only")
+        quote = FixSessionConfig.from_env("QUOTE")
+        assert quote.password == ""
+        assert FixSessionConfig.from_env("TRADE").password == "trade-only"
+
+    def test_per_session_sender_comp_id_wins(self, monkeypatch):
+        monkeypatch.setenv("BLACKBULL_FIX_QUOTE_SENDER_COMP_ID", "demo.blackbull.1111111")
+        assert FixSessionConfig.from_env("QUOTE").sender_comp_id == "demo.blackbull.1111111"
+        # trade falls back to the shared value
+        assert FixSessionConfig.from_env("TRADE").sender_comp_id == "demo.blackbull.7654321"
+
+    def test_per_session_username_wins(self, monkeypatch):
+        monkeypatch.setenv("BLACKBULL_FIX_QUOTE_USERNAME", "override-user")
+        assert FixSessionConfig.from_env("QUOTE").username == "override-user"
+
+    def test_missing_sender_comp_id_is_reported_clearly(self, monkeypatch):
+        monkeypatch.delenv("BLACKBULL_FIX_SENDER_COMP_ID", raising=False)
+        with pytest.raises(KeyError, match="SENDER_COMP_ID"):
+            FixSessionConfig.from_env("TRADE")

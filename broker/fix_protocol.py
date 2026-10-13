@@ -186,14 +186,34 @@ class FixSessionConfig:
             BLACKBULL_FIX_USE_SSL=true
         """
         role = SessionRole(role)
+
+        def setting(name: str, default: str | None = None) -> str | None:
+            """Per-session setting, falling back to the shared one.
+
+            cTrader issues a SEPARATE credential set for the price (QUOTE) and
+            trade (TRADE) connections, so each may have its own password or
+            SenderCompID. Resolve ``<PREFIX>_<ROLE>_<NAME>`` first, then
+            ``<PREFIX>_<NAME>``.
+            """
+            per_session = os.environ.get(f"{prefix}_{role.value}_{name}")
+            if per_session:
+                return per_session
+            if default is not None:
+                return os.environ.get(f"{prefix}_{name}", default)
+            return os.environ.get(f"{prefix}_{name}")
+
         try:
             host = os.environ[f"{prefix}_HOST"]
             port = int(os.environ[f"{prefix}_{role.value}_PORT"])
-            sender = os.environ[f"{prefix}_SENDER_COMP_ID"]
+            sender = setting("SENDER_COMP_ID")
         except KeyError as exc:
             raise KeyError(
                 f"missing FIX setting {exc.args[0]!r}; copy .env.example to .env and fill it in"
             ) from exc
+        if not sender:
+            raise KeyError(
+                f"missing FIX setting {prefix}_SENDER_COMP_ID (or {prefix}_{role.value}_SENDER_COMP_ID)"
+            )
 
         use_ssl = os.environ.get(f"{prefix}_USE_SSL", "true").strip().lower() in {
             "1", "true", "yes", "y", "on",
@@ -203,10 +223,10 @@ class FixSessionConfig:
             port=port,
             sender_comp_id=sender,
             role=role,
-            target_comp_id=os.environ.get(f"{prefix}_TARGET_COMP_ID", TARGET_COMP_ID),
+            target_comp_id=setting("TARGET_COMP_ID", TARGET_COMP_ID) or TARGET_COMP_ID,
             heartbeat_interval=int(os.environ.get(f"{prefix}_HEARTBEAT_INTERVAL", "30")),
-            username=os.environ.get(f"{prefix}_USERNAME", ""),
-            password=os.environ.get(f"{prefix}_PASSWORD", ""),
+            username=setting("USERNAME", "") or "",
+            password=setting("PASSWORD", "") or "",
             use_ssl=use_ssl,
             reset_seq_num=os.environ.get(f"{prefix}_RESET_SEQ_NUM", "true").strip().lower()
             in {"1", "true", "yes", "y", "on"},

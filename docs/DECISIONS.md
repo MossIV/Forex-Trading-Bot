@@ -724,3 +724,65 @@ and any override is reported by key name (never value).
 3. If both are true and the error persists, the account itself is the suspect: check the demo
    account is active (not archived) in the client portal, and ask BlackBull support to confirm
    the account's **FIX entitlement**, quoting the exact string `RET_ACCOUNT_DISABLED`.
+
+---
+
+## D-022 — Error narrowed to credentials; price and trade have SEPARATE credential sets
+
+**Date:** 2026-10-04
+**Status:** Accepted. Supersedes the V15 diagnosis.
+
+### The error progressed again, which is the useful part
+
+`.env` **did** update this time (value 14 → 7 characters, fingerprint changed
+`47540f915013` → `47ad7ecacc23`), and the server's answer changed with it:
+
+| Run | Server reason | Meaning |
+|---|---|---|
+| 1 | `Username is required` | client malformed |
+| 2 | `RET_ACCOUNT_DISABLED` (64) | credentials/state rejected |
+| 3 | **`RET_INVALID_DATA`** | **wrong FIX API password / invalid credentials** |
+
+`RET_INVALID_DATA` is a *credential* verdict, not an account-state one. The account is no longer
+being reported as disabled — it is now actively validating the logon and rejecting the secret.
+
+### Root cause candidate, from cTrader's own documentation
+
+> *"You can find the FIX API credentials directly in the cTrader settings. Select the **Cog** icon
+> in the bottom left and select **FIX API**... There are 2 types of connection, **price connection
+> and trade connection, and each type has its own separate set of credentials**... Use the
+> **Copy** button to copy the required credentials. Select **Change Password** to change the FIX
+> API credentials password."*
+> — `help.ctrader.com/fix/getting-credentials`
+
+**Price and trade each have their own credential set.** A single shared password — which is all
+our config supported until now — cannot express that. If the two sessions have different
+passwords, one of them is guaranteed to fail no matter how correct the other is.
+
+### Code change
+
+`FixSessionConfig.from_env` now resolves **per-session settings first**, then falls back to the
+shared value, for `PASSWORD`, `USERNAME` and `SENDER_COMP_ID`:
+
+```
+BLACKBULL_FIX_QUOTE_PASSWORD   overrides  BLACKBULL_FIX_PASSWORD   (for the price session)
+BLACKBULL_FIX_TRADE_PASSWORD   overrides  BLACKBULL_FIX_PASSWORD   (for the trade session)
+```
+
+Six new tests cover the override precedence. Suite at **162 passing**.
+
+### Secondary suspicion: the password may be truncated
+
+The current value is only **7 characters**. Generated FIX API credentials are normally longer, so
+a partial copy/paste is plausible. Worth re-copying with the **Copy** button rather than
+retyping.
+
+### Next steps for the user
+
+1. cTrader → **cog** → **FIX API**. Use **Copy** *separately* for the **price** connection and the
+   **trade** connection — they are distinct credential sets.
+2. If the two passwords differ, set `BLACKBULL_FIX_QUOTE_PASSWORD` and
+   `BLACKBULL_FIX_TRADE_PASSWORD` in `.env`. If identical, the shared `BLACKBULL_FIX_PASSWORD` is
+   fine.
+3. Check the password was not truncated (7 characters is short for a generated value).
+4. Never paste any of them into chat.

@@ -69,6 +69,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-019** | ✅ **Interface: FIX 4.4** (V8 answered) — `demo.cfixapi.com:5211` QUOTE / `:5212` TRADE, library `simplefix` (quickfix fails to build). Supersedes the cTrader Open API plan. | 2026-10-04 |
 | **D-020** | ✅ **FIX session layer built; first live probe run.** Protocol/TLS/`CSERVER`/username derivation all verified against the live engine. Blocked on `RET_ACCOUNT_DISABLED` (64) — most likely the password is the *account* password, not the separate *FIX API* password (**V15**). | 2026-10-04 |
 | **D-021** | ✅ **Spotware's own sample confirms our wire format** (logon body, `CSERVER`, ports, heartbeat semantics, TLS). Revealed symbol ids are broker-specific (**V17**). Probe still `RET_ACCOUNT_DISABLED`; **`.env` verified unchanged on disk**, so the corrected credential has not landed. Fixed a `setdefault` bug that let a stale ambient var beat `.env`. | 2026-10-04 |
+| **D-022** | ✅ **Error narrowed to a credential verdict** (`RET_INVALID_DATA`). cTrader docs confirm **price and trade have SEPARATE credential sets** (**V18**) — config now supports per-session password/username/SenderCompID overrides. | 2026-10-04 |
 
 ---
 
@@ -166,12 +167,14 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V12** | ✅ **ANSWERED** — `TargetCompID` is `CSERVER`; the engine echoed it back. | — |
 | **V13** | Does the demo FIX grant extend to live? | May need re-provisioning on go-live. |
 | **V14** | ✅ **ANSWERED** — TLS works with default verification on the demo; no client cert or IP whitelist needed. | Verify again on live. |
-| **V15** | **Use the *FIX API* password, not the account password** | cTrader issues a separate FIX API password (cTrader → Settings → FIX API). Using the account trading password is the most likely cause of `RET_ACCOUNT_DISABLED`. Regenerate it and put it in `.env` — never in chat. |
+| **V15** | **Use the *FIX API* password, not the account password** — ✅ confirmed as the fault line, but the server now returns `RET_INVALID_DATA` (a credential verdict) rather than `RET_ACCOUNT_DISABLED`. | Regenerate/copy the FIX API password. |
 | **V16** | Is **FIX API actually enabled** on the account? | Demo FIX access may need activating separately from the demo account. |
 | **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
+| **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Use the Copy button per connection type; set `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD` if they differ. |
 
-**Start with V15, then verify the file actually changed.** `.env` was byte-identical across both
-probe runs, so the corrected value had not landed when the second probe ran.
+**Next: V18 — copy each connection's credentials separately.** The shared password may simply be
+wrong for one of the two sessions. The error is now a credential verdict
+(`RET_INVALID_DATA`), so the client side and account state are both cleared.
 
 ---
 
