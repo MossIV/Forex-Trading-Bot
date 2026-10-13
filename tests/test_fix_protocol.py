@@ -233,26 +233,26 @@ class TestUsernameDerivation:
 
     def test_username_derived_from_sender_comp_id(self):
         config = FixSessionConfig(
-            host="h", port=5212, sender_comp_id="demo.blackbull.2145332",
+            host="h", port=5212, sender_comp_id="demo.blackbull.7654321",
             role=SessionRole.TRADE,
         )
-        assert config.trader_login == "2145332"
-        assert config.username == "2145332"
+        assert config.trader_login == "7654321"
+        assert config.username == "7654321"
 
     def test_explicit_username_is_preserved(self):
         config = FixSessionConfig(
-            host="h", port=5212, sender_comp_id="demo.blackbull.2145332",
+            host="h", port=5212, sender_comp_id="demo.blackbull.7654321",
             role=SessionRole.TRADE, username="custom-user",
         )
         assert config.username == "custom-user"
 
     def test_logon_carries_username_before_password(self):
         config = FixSessionConfig(
-            host="h", port=5212, sender_comp_id="demo.blackbull.2145332",
+            host="h", port=5212, sender_comp_id="demo.blackbull.7654321",
             role=SessionRole.TRADE, password="pw",
         )
         raw = build_logon(config, 1)
-        assert b"553=2145332" in raw
+        assert b"553=7654321" in raw
         assert raw.index(b"553=") < raw.index(b"554=")
 
     def test_single_component_sender_comp_id_yields_itself_as_username(self):
