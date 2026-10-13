@@ -1,0 +1,71 @@
+# Non-secret application configuration.
+#
+# Copy to `config/config.yaml` (which is gitignored) and edit there.
+# Secrets do NOT belong in this file — they live in `.env`. See `.env.example`.
+#
+# Every value here traces to a decision in docs/DECISIONS.md.
+
+mode: paper                    # paper | live | backtest  — D-013: paper until the
+                               # account reaches the live target size.
+
+account:
+  currency: NZD
+  paper_balance: 1700          # D-013: paper validates H4 strategies only.
+  live_balance_target: 3400    # D-013: D1 becomes expressible at this size.
+
+broker:
+  name: blackbull              # D-017
+  protocol: fix44              # D-019
+  # Connection settings are read from the environment, never from this file.
+  env_prefix: BLACKBULL_FIX
+
+# D-016: pruned from 8 candidates to 6 by measured correlation.
+# NZDUSD and GBPJPY were dropped as near-duplicates.
+universe:
+  - EURUSD
+  - GBPUSD
+  - USDJPY
+  - AUDUSD
+  - USDCAD
+  - EURJPY
+
+timeframes: [H4, D1]           # D-005. M15 is the documented cost floor, not a target.
+
+risk:                          # R-10.*, D-010, D-014
+  risk_per_trade_pct: 0.5      # R-10.3
+  max_portfolio_heat_pct: 3.0  # R-10.4 (naive)
+  max_cluster_heat_pct: 2.0    # R-10.4 (correlation-adjusted)
+  daily_loss_limit_pct: 2.5    # R-10.7
+  drawdown_soft_halt_pct: 10   # D-010
+  drawdown_hard_halt_pct: 15   # D-010
+  max_positions_per_symbol: 1  # R-10.6
+  max_positions_total: 8
+  max_margin_usage_pct: 25     # R-10.10
+  min_stop_atr_multiple: 1.5   # R-10.2
+  min_stop_spread_multiple: 5  # R-10.2
+  correlation_lookback_bars: 90
+  correlation_cluster_threshold: 0.70  # R-10.6
+  recovery_mode_multiplier: 0.5        # R-10.9
+
+execution:
+  max_slippage_pips: 2.0
+  order_retry_attempts: 3
+  order_timeout_sec: 10
+  max_spread_multiple_of_median: 2.0   # R-4.4
+  no_trade_windows_gmt:                # R-4.4 — rollover and the weekly open
+    - "21:50-22:10"
+    - "22:00-22:30"                    # Sunday weekly open
+
+validation:                    # §7 acceptance gates — D-004 (strict)
+  posture: strict
+  min_oos_trades: 100
+  min_oos_years: 5
+  min_walk_forward_folds: 6
+  min_oos_sharpe: 0.5
+  min_wf_efficiency: 0.7
+  min_deflated_sharpe: 0.95
+  max_pbo: 0.25
+  max_spa_pvalue: 0.05
+  cost_sensitivity_multiple: 2.0
+  paper_min_trades: 100
+  paper_min_months: 3

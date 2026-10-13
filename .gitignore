@@ -19,9 +19,10 @@ coverage.xml
 .env
 .env.*
 !.env.example
-config/config.yaml
-config/local.yaml
-config/secrets.yaml
+config/*.yaml
+config/*.yml
+!config/config.example.yaml
+!config/config.example.yml
 *.pem
 *.key
 *vault*.json
