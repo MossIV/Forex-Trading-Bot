@@ -46,7 +46,56 @@ Thank you.
 - **Question 3 asks instead of assuming.** BlackBull's own marketing describes FIX API as *"available for institutional account holders"*, while Spotware documents it as free to every cTrader account holder. If the broker gates it, no toggle will fix this — so the question is whether it is available at all, not whether a switch is on.
 - **"Personal account", not "hobby".** Calling it a hobby invites "we don't enable that for hobby accounts."
 
-## Do not include
+## Second escalation — cTrader Open API availability
 
-- The FIX password, in any form. Nothing above requires it.
-- If you attach logs, redact `554=` first. `scripts/dump_logon.py` produces a redacted Logon for exactly this purpose.
+FIX was refused (D-026). The Open API is a **different product with a different access model** —
+user-authorized OAuth rather than a broker-provisioned entitlement — so it is worth asking
+separately. Keep it short; the point is a yes/no plus the condition.
+
+---
+
+**Subject:** cTrader Open API availability for retail clients — demo account `<ACCOUNT LOGIN>`
+
+Hello,
+
+Thank you for the clear answer regarding FIX API — understood that it is not available to retail
+clients.
+
+Could you please confirm whether the **cTrader Open API** (the OAuth application API, not FIX) is
+available to retail clients on a demo account?
+
+My understanding is that the Open API is authorised per-application through a cTrader ID rather
+than provisioned per-account by the broker, so I want to check whether that path is open to retail
+accounts at BlackBull before I invest time in it.
+
+If it is available, could you confirm:
+1. Whether it can be used on a **demo** account, and
+2. Whether the API is enabled by default or requires a request.
+
+If it is not available to retail clients either, please let me know, and I will not pursue it
+further.
+
+Thank you.
+
+---
+
+## Why ask rather than just try
+
+The OAuth path is testable directly — register an app and attempt authorisation — so this email is
+not strictly necessary. It is still worth sending, because:
+
+- It is one line of effort and removes a week of building on an assumption.
+- **D-018's lesson:** we already lost time on a broker-access assumption that a review site got
+  wrong. BlackBull's own policy has proven to be the authoritative source, and now they have
+  answered once, so asking again is cheap and they are responsive.
+- If the answer is no, the fallback (change broker) is a much larger decision, and it is better
+  made with a definitive answer than a guess.
+
+---
+
+## Do not include, in any message
+
+- **The FIX password, in any form.** Nothing above requires it, and no support question needs it.
+- **If you attach logs, redact `554=` first.** `scripts/dump_logon.py` produces a redacted Logon
+  for exactly this purpose.
+- **The account trading password.** It is not the FIX password and is never needed either.

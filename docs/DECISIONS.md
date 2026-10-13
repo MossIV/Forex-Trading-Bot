@@ -969,3 +969,71 @@ Send BlackBull:
 
 Points 3 and 4 together are unusually strong: they show the failure is independent of the client
 *and* that authentication succeeds before the account check fails.
+
+---
+
+## D-026 — Broker confirmed: FIX is a retail exclusion. Pivot options assessed.
+
+**Date:** 2026-10-04
+**Status:** Accepted. **V16 answered by the broker.** Supersedes the FIX path for live use.
+
+### The broker's answer
+
+> *"FIX API access is not available to retail clients, including demo accounts. Therefore the
+> `RET_ACCOUNT_DISABLED` response is consistent with this access restriction. We can also confirm
+> that your demo account 2145332 is currently active."*
+> — BlackBull Markets Customer Support
+
+**This is a policy, not a toggle.** There is no setting to enable; the entitlement is simply not
+offered to retail. The account is active.
+
+### What this validates
+
+- **D-023's inference was correct in structure**: authentication succeeded and the *account* was
+  refused. The reason is entitlement, not the credential.
+- **The escalation approach was right.** Leading with evidence (the vendor library reproduces it; a
+  wrong password returns a different error) produced a specific, authoritative answer on the first
+  attempt instead of a "please check your integration" bounce.
+- **D-018 earned its keep.** BlackBull's own copy said *"institutional account holders"*, which is
+  why the question was framed as "is it available at all" rather than "turn on the toggle". The
+  marketing language was the accurate signal; Spotware's "free to every cTrader account holder" is
+  Spotware's policy, not the broker's.
+
+### Pivot options
+
+| Option | Access model | Assessment |
+|---|---|---|
+| **A. cTrader Open API** (BlackBull) | **User-authorized OAuth** — any cTID holder registers an app; the app acts as the user. Not broker-provisioned. | **Best candidate.** Materially different from FIX: Spotware documents it as *"available for anyone registered with a cTrader-affiliated broker"*. Trading operations match standard cTrader accounts. **Unverified for BlackBull — must be tested, not assumed.** |
+| **B. Change broker (e.g. IG)** | IG publishes a **retail** REST + streaming API via `labs.ig.com`, with third-party Python clients. IG Australia serves NZ under an FMA DI licence. | **Strong fallback.** A REST API is a far lighter integration than FIX or protobuf-over-TLS, and it is documented as retail-available. |
+| **C. MT5 with algo enabled** | Broker-dependent | Rejected: MT5's Python API is Windows-only, which breaks the **$0-hosting** decision (D-007) and forces a paid Windows VPS. |
+
+### Recommendation
+
+**Test option A first, but verify access before building** — the D-018 lesson, applied.
+
+1. **Ask BlackBull the direct question** (one email, same shape as the FIX escalation): *is cTrader
+   Open API available to retail clients on a demo account?* Cheap, and decisive.
+2. **In parallel, establish whether the OAuth path is even available**: register an application at
+   the cTrader Open API portal and see whether a BlackBull account can authorise it. If the app
+   authorises and returns account data, the question is answered empirically.
+3. **If A is refused, switch to B (IG)** rather than trying to force A.
+
+### Architecture impact
+
+Small, and this is the `BrokerAdapter` ABC (R-7.2) doing exactly what it was built for:
+
+- `core/contracts.py`, `data/*`, and the 162-test suite **carry over unchanged** — none of it is
+  protocol-specific.
+- A new adapter replaces `fix_session.py` in the live path.
+- **Honest accounting:** the FIX protocol and session layers (~600 lines, 60 tests) become unused
+  for live trading. That is real sunk cost. It is *contained* sunk cost — the cost of the pivot is
+  one adapter, not a rewrite — but it is not zero, and it should not be described as free.
+- `fix_protocol.py` / `fix_session.py` are retained: they are correct, tested, and become valuable
+  again if a FIX-capable account is ever obtained.
+
+### Open verification items
+
+- **V20 — is cTrader Open API available to BlackBull retail clients?** ← the decisive question.
+- **V21 — does the Open API OAuth flow accept a BlackBull demo account?** Testable directly.
+- **V22 — if the pivot is to IG: does IG Australia open accounts for NZ residents, and is the API
+  enabled by default or on request?**

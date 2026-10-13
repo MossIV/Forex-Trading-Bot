@@ -73,6 +73,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-023** | ✅ **Differential: the password is likely CORRECT and the ACCOUNT is disabled.** Two different secrets produced two different errors, so auth succeeds and the account-state layer rejects. Reframes the blocker as broker-side (**V16**). | 2026-10-04 |
 | **D-024** | ✅ **Session order is prescribed: TRADE (5212) first, held active, then QUOTE (5211).** We were doing the reverse, one at a time — now fixed. **Ruled out as the cause**: TRADE-first returns the same `RET_ACCOUNT_DISABLED`, corroborating D-023. Requirement still binding on the adapter. | 2026-10-04 |
 | **D-025** | ✅ **DEFINITIVE: Spotware's own `ctrader-fix` library fails identically** (`RET_ACCOUNT_DISABLED`, both sessions, both casings). The client is **exonerated**; the account is the fault. Kept as a diagnostic oracle (`scripts/fix_reference_probe.py`), not adopted — Twisted-based, stale, undeclared `pyOpenSSL`. | 2026-10-04 |
+| **D-026** | ✅ **BROKER CONFIRMED: FIX API is a retail exclusion at BlackBull** ("not available to retail clients, including demo accounts"); account is active. **Policy, not a toggle.** Pivot: **(A) cTrader Open API** — a *user-authorized OAuth* model, documented as available to anyone with a cTID — verify first; **(B) change broker (IG)** has a documented retail REST API. | 2026-10-04 |
 
 ---
 
@@ -171,18 +172,18 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V13** | Does the demo FIX grant extend to live? | May need re-provisioning on go-live. |
 | **V14** | ✅ **ANSWERED** — TLS works with default verification on the demo; no client cert or IP whitelist needed. | Verify again on live. |
 | **V15** | **Use the *FIX API* password, not the account password** — ✅ confirmed as the fault line, but the server now returns `RET_INVALID_DATA` (a credential verdict) rather than `RET_ACCOUNT_DISABLED`. | Regenerate/copy the FIX API password. |
-| **V16** | **Is FIX API enabled / is the account active?** ← **LEADING SUSPECT.** The differential in **D-023** indicates the credential authenticates and the *account* is disabled. Check the demo account is active (not archived/expired) and ask BlackBull to confirm the **FIX entitlement**, quoting `RET_ACCOUNT_DISABLED`. | Fastest path: BlackBull support, or a fresh cTrader demo with FIX requested. |
+| **V16** | ✅ **ANSWERED BY THE BROKER** — FIX API is **not available to retail clients, including demo accounts**. The account itself is active. No toggle exists (D-026). | Pivot to cTrader Open API or another broker. |
 | **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
 | **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Now supported via `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD`. Demoted from cause to precaution (D-023). |
 | **V19** | **Is the TRADE-before-QUOTE order a hard requirement?** | Now implemented (D-024), but it does **not** change the current failure, so it can't be confirmed until a session establishes. Ask alongside the `RET_ACCOUNT_DISABLED` escalation. |
+| **V20** | **Is cTrader Open API available to BlackBull RETAIL clients?** ← **decisive** | Different access model from FIX (user-authorized OAuth, not broker-provisioned), so it may not be gated the same way. Ask, and test the OAuth flow. |
+| **V21** | **Does the Open API OAuth flow accept a BlackBull demo account?** | Testable directly — register an app and attempt authorisation. |
+| **V22** | **If pivoting to IG:** does IG Australia open accounts for NZ residents, and is the API on by default? | Fallback broker with a documented retail REST API. |
 
-**Current lead: V16.** Two different passwords produced two different errors, so the password is
-being evaluated and *accepted*; the account state is what rejects it. See **D-023**.
-
-**Strengthened by D-025:** Spotware's **own** `ctrader-fix` library reproduces
-`RET_ACCOUNT_DISABLED` identically on both sessions and both `TargetCompID` casings. Every
-client-side explanation is now excluded — this is an account-side escalation, and the evidence
-package is listed in D-025.
+**Current lead: V20 — is cTrader Open API available to BlackBull retail clients?** FIX is a
+confirmed retail exclusion (D-026). The Open API uses a **user-authorized OAuth** model rather than
+a broker-provisioned entitlement, so it may not be gated the same way — but it must be **tested,
+not assumed** (D-018). Fallback: change broker to one with a documented retail API (IG).
 
 ---
 
@@ -300,6 +301,10 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Checked rather than assumed: we were doing the **reverse order, one session at a time** — a real deviation. Rewrote `scripts/fix_probe.py` to the prescribed order and to **hold TRADE open** while QUOTE comes up; teardown in reverse. Re-ran: **error unchanged** (`RET_ACCOUNT_DISABLED` on both, including TRADE-first in isolation), so ordering is **ruled out as the cause** and D-023 is corroborated. Requirement recorded as binding on the adapter. Recorded **D-024**, opened **V19**. |
 | 2026-10-04 | User | Asked whether we should switch the implementation to Spotware's `cTraderFixPy`. |
 | 2026-10-04 | Agent | Installed `ctrader-fix` and ran it against the same credentials. **It reproduces `RET_ACCOUNT_DISABLED` identically** on both sessions and both `TargetCompID` casings — the client is **exonerated**. Also found `ctrader-fix` fails out of the box on TLS (undeclared `pyOpenSSL`). Kept it as a **diagnostic oracle** (`scripts/fix_reference_probe.py`) rather than adopting it — Twisted-based, last release 2023, poor fit with our orchestrator. Recorded **D-025**; the escalation package is now complete. |
+| 2026-10-04 | User | Sent the escalation; supplied a ready-to-send draft for review first. |
+| 2026-10-04 | Agent | Wrote `docs/support-escalation.md` — evidence-first phrasing (observation, not assertion), including the two facts that are hard to deflect, and asking whether FIX is available at all rather than assuming a toggle. |
+| 2026-10-04 | Broker | **Replied: FIX API is not available to retail clients, including demo accounts.** Account 2145332 confirmed active. |
+| 2026-10-04 | Agent | Recorded **D-026**: FIX is a **policy exclusion, not a toggle**. Assessed pivot options — **(A) cTrader Open API** is a *user-authorized OAuth* model documented as available to anyone with a cTID, so it may not be gated the same way; **(B) IG** publishes a retail REST API as fallback; (C) MT5 rejected (Windows-only, breaks D-007). Opened **V20–V22**. Note: the `BrokerAdapter` ABC keeps the pivot to one adapter — but the FIX layers are real, contained sunk cost, stated plainly. |
 
 ---
 
