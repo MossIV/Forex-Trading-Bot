@@ -227,6 +227,43 @@ class TestGenericBuilder:
         assert length_of(longer) > length_of(short)
 
 
+class TestUsernameDerivation:
+    """BlackBull requires tag 553 even though the cTrader spec calls it optional.
+    The trader login is the trailing component of SenderCompID, so we derive it."""
+
+    def test_username_derived_from_sender_comp_id(self):
+        config = FixSessionConfig(
+            host="h", port=5212, sender_comp_id="demo.blackbull.2145332",
+            role=SessionRole.TRADE,
+        )
+        assert config.trader_login == "2145332"
+        assert config.username == "2145332"
+
+    def test_explicit_username_is_preserved(self):
+        config = FixSessionConfig(
+            host="h", port=5212, sender_comp_id="demo.blackbull.2145332",
+            role=SessionRole.TRADE, username="custom-user",
+        )
+        assert config.username == "custom-user"
+
+    def test_logon_carries_username_before_password(self):
+        config = FixSessionConfig(
+            host="h", port=5212, sender_comp_id="demo.blackbull.2145332",
+            role=SessionRole.TRADE, password="pw",
+        )
+        raw = build_logon(config, 1)
+        assert b"553=2145332" in raw
+        assert raw.index(b"553=") < raw.index(b"554=")
+
+    def test_single_component_sender_comp_id_yields_itself_as_username(self):
+        # SenderCompID is mandatory, so a derived username is always present;
+        # a single-component ID simply yields itself.
+        plain = FixSessionConfig(
+            host="h", port=5212, sender_comp_id="justlogin", role=SessionRole.TRADE
+        )
+        assert plain.username == "justlogin"
+
+
 class TestEnvConfig:
     def test_from_env_reads_settings(self, monkeypatch):
         monkeypatch.setenv("BLACKBULL_FIX_HOST", "demo.cfixapi.com")

@@ -130,6 +130,7 @@ class FixSessionConfig:
     role: SessionRole
     target_comp_id: str = TARGET_COMP_ID
     heartbeat_interval: int = 30
+    username: str = ""
     password: str = field(default="", repr=False)
     use_ssl: bool = True
     reset_seq_num: bool = True
@@ -141,6 +142,17 @@ class FixSessionConfig:
             raise ValueError("sender_comp_id is required (format <env>.<brokerUID>.<login>)")
         if self.heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive")
+        if not self.username:
+            # BlackBull requires tag 553 even though the cTrader spec lists it as
+            # optional. The trader login is the trailing component of
+            # SenderCompID, so derive it rather than making it a second secret
+            # to configure and get wrong.
+            object.__setattr__(self, "username", self.trader_login)
+
+    @property
+    def trader_login(self) -> str:
+        """The ``<Trader Login>`` component of ``<env>.<brokerUID>.<login>``."""
+        return self.sender_comp_id.rsplit(".", 1)[-1]
 
     @property
     def sender_sub_id(self) -> str:
@@ -193,6 +205,7 @@ class FixSessionConfig:
             role=role,
             target_comp_id=os.environ.get(f"{prefix}_TARGET_COMP_ID", TARGET_COMP_ID),
             heartbeat_interval=int(os.environ.get(f"{prefix}_HEARTBEAT_INTERVAL", "30")),
+            username=os.environ.get(f"{prefix}_USERNAME", ""),
             password=os.environ.get(f"{prefix}_PASSWORD", ""),
             use_ssl=use_ssl,
             reset_seq_num=os.environ.get(f"{prefix}_RESET_SEQ_NUM", "true").strip().lower()
@@ -256,6 +269,10 @@ def build_logon(
     ]
     if config.reset_seq_num:
         body.append((141, "Y"))                       # ResetSeqNumFlag
+    if config.username:
+        # BlackBull returns "Username is required" without this, despite the
+        # cTrader spec listing Username as optional.
+        body.append((553, config.username))           # Username
     if config.password:
         body.append((554, config.password))           # Password
     return build_message(config, MsgType.LOGON, seq_num, body, sending_time=sending_time)

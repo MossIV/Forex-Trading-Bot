@@ -596,3 +596,66 @@ existing layer split (R-7.1: only the execution engine talks to the broker).
 `broker/fix_protocol.py` implements the cTrader standard header, `Logon`/`Logout`/`Heartbeat`/
 `TestRequest` builders, config-from-environment, and an **independent** checksum implementation
 used to cross-check the encoder. 34 protocol tests; full suite at **130 passing**.
+
+---
+
+## D-020 — First live FIX probe: protocol verified working; blocked on account credentials
+
+**Date:** 2026-10-04
+**Status:** Accepted (probe result). **V12 and V14 answered. New V15/V16 opened.**
+
+### What the probe proved
+
+`scripts/fix_probe.py` connected to both demo sessions over TLS. The error message **changed
+between runs**, which is the evidence that the client side is correct:
+
+| Run | Server response | Meaning |
+|---|---|---|
+| 1 | `58=Username is required` | Client malformed — tag 553 missing |
+| 2 | `58=RET_ACCOUNT_DISABLED` | **Client well-formed; the account rejected it** |
+
+A malformed logon produces a *different* error. Getting a credential-level rejection means the
+transport, header, sequence numbering and username derivation are all accepted.
+
+### Answered
+
+- **V12 — ✅ `TargetCompID` = `CSERVER`.** The engine replied with `49=CSERVER` in its own
+  messages. The `cServer` casing we were issued was simply informal.
+- **V14 — ✅ TLS works with default verification.** No client certificate or IP whitelist was
+  required for the demo. (May still apply on live — see V13.)
+- **Username (tag 553) is REQUIRED by BlackBull** even though the cTrader specification lists it
+  as optional. It is the numeric trader login, which is the trailing component of
+  `SenderCompID`, so it is **derived** rather than configured — one less thing to get wrong.
+
+### The blocker: `RET_ACCOUNT_DISABLED` (code 64)
+
+Code 64 means "account blocked/disabled". However, there are **documented community reports of
+this exact error on accounts that are demonstrably not disabled** (e.g. the cTrader forum thread
+"fxpro via fix api: RET_ACCOUNT_DISABLED"). The ranked causes:
+
+1. **The password is the cTrader *account* password, not the *FIX API* password.** cTrader
+   issues a **separate FIX API password**, generated under **cTrader → Settings → FIX API**. The
+   credentials as supplied described the password as the "a/c password", which is the likely
+   error. **This is the first thing to try.**
+2. FIX API not actually enabled on the account (would normally surface as `RET_NOT_ALLOWED`, but
+   behaviour varies by broker).
+3. Account genuinely disabled/archived (demo accounts can expire with disuse).
+4. `SenderCompID` not matching the account.
+
+### Consequence
+
+**No code change is indicated.** The protocol layer, session layer and secret handling all
+behave correctly against the live engine. This is an account-side credential issue.
+
+### The good news about the failure mode
+
+The probe produced a **specific, diagnosable server message** rather than a timeout. That is the
+whole point of surfacing `58` from a Logout/Reject: a credential problem should say so, not
+present as "nothing happened".
+
+### New verification items
+
+- **V15 — regenerate the FIX API password** in cTrader settings and use *that* value, not the
+  account trading password. Never paste it into chat; put it in `.env`.
+- **V16 — confirm FIX API is enabled** for the account, and whether demo FIX access needs
+  activating separately from the demo account itself.

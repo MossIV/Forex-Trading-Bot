@@ -5,8 +5,9 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 1 — Foundations, in progress.** Core + data layer + FIX protocol layer
-built and tested (130 passing). FIX session/adapter outstanding.
+**Current phase:** **Phase 1 — Foundations, in progress.** Core, data layer, and the full FIX
+protocol + session layers built and tested (156 passing). Logon is well-formed against the live
+engine; blocked on an account-side credential (**V15**).
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -66,6 +67,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-017** | ✅ **Broker: BlackBull Markets** (FMA FSP403326, ACTIVE) — NZ-based, $0 min deposit. **Supersedes D-003** (Pepperstone refuses NZ). | 2026-10-04 |
 | **D-018** | **Verification discipline:** broker availability/licence claims need the regulator's register or the broker's own restricted-country page — never an aggregator or SEO snippet. | 2026-10-04 |
 | **D-019** | ✅ **Interface: FIX 4.4** (V8 answered) — `demo.cfixapi.com:5211` QUOTE / `:5212` TRADE, library `simplefix` (quickfix fails to build). Supersedes the cTrader Open API plan. | 2026-10-04 |
+| **D-020** | ✅ **FIX session layer built; first live probe run.** Protocol/TLS/`CSERVER`/username derivation all verified against the live engine. Blocked on `RET_ACCOUNT_DISABLED` (64) — most likely the password is the *account* password, not the separate *FIX API* password (**V15**). | 2026-10-04 |
 
 ---
 
@@ -93,14 +95,17 @@ gate passes.**
   - [x] Test suite — **96 tests passing**
   - [x] Universe correlation matrix measured → D-016; **pruned to 6 pairs** (user-confirmed)
   - [x] **V8 answered → FIX 4.4** (D-019); all four endpoints verified reachable
-  - [x] **FIX protocol layer** built + tested (`broker/fix_protocol.py`, 34 tests)
+  - [x] **FIX protocol layer** built + tested (`broker/fix_protocol.py`)
   - [x] Config scaffolding: `.env.example`, `config/config.example.yaml` — **no secrets**
-  - [ ] **FIX session state machine** (sequence numbers, heartbeat, resend, gap handling)
+  - [x] **FIX session layer** built + tested (`broker/fix_session.py`): logon handshake,
+        heartbeat, TestRequest echo, clean logout, redacted logging
+  - [x] **Live probe run** (`scripts/fix_probe.py`) — engine responds; V12 + V14 answered
+  - [ ] **FIX logon accepted** — blocked on `RET_ACCOUNT_DISABLED` (see V15/V16)
   - [ ] **FIX adapter** (`broker/fix_adapter.py`) implementing `BrokerAdapter`
   - [ ] Live-data pull from the broker, end-to-end *(G-1 blocker)*
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
-    *Historical + correlation: ✅ done. Live broker pull: ⬜ pending.*
-  - **Test suite: 130 passing.**
+    *Historical + correlation: ✅ done. Live broker pull: ⬜ pending (account-side).*
+  - **Test suite: 156 passing.**
 - [ ] **Phase 2 — Strategy + signals**: `Strategy` ABC, registry, 2 reference strategies,
   signal logging only (no execution).
   - **Gate G-2:** zero signals emitted without SL/TP.
@@ -157,12 +162,14 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V9** | Which entity holds the NZ account | FMA FSP403326 vs the Seychelles FSA arm — different protections. |
 | **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). |
 | **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before entering credentials. |
-| **V12** | **`TargetCompID` casing** | We were given `cServer`; cTrader's spec requires the literal `CSERVER`. Config defaults to `CSERVER` — confirm which the engine accepts. |
+| **V12** | ✅ **ANSWERED** — `TargetCompID` is `CSERVER`; the engine echoed it back. | — |
 | **V13** | Does the demo FIX grant extend to live? | May need re-provisioning on go-live. |
-| **V14** | TLS/PKI requirements | cTrader's FIX engine may want a client certificate or a whitelisted source IP; neither was specified. |
+| **V14** | ✅ **ANSWERED** — TLS works with default verification on the demo; no client cert or IP whitelist needed. | Verify again on live. |
+| **V15** | **Use the *FIX API* password, not the account password** | cTrader issues a separate FIX API password (cTrader → Settings → FIX API). Using the account trading password is the most likely cause of `RET_ACCOUNT_DISABLED`. Regenerate it and put it in `.env` — never in chat. |
+| **V16** | Is **FIX API actually enabled** on the account? | Demo FIX access may need activating separately from the demo account. |
 
-**V7 remains the one that can break the capital plan.** **V12** will surface the moment we first
-connect.
+**Start with V15.** The logon is now well-formed (the error changed from a client error to a
+credential error), so this is the remaining gate.
 
 ---
 
@@ -269,17 +276,20 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 > decision was recorded as verified. D-018 makes that a rule.
 | 2026-10-04 | User | Supplied **BlackBull FIX API credentials** (demo) — answers **V8**, and not in the direction planned: FIX, not cTrader Open API. |
 | 2026-10-04 | Agent | Verified all four FIX endpoints reachable (DNS → 132.145.69.205); confirmed FIX 4.4 from the cTrader spec. **Library test was decisive:** `simplefix` installs (pure Python), `quickfix` **fails to build** here and would need a C++ toolchain on ARM64. Recorded **D-019**. Built `broker/fix_protocol.py` (header, Logon/Logout/Heartbeat/TestRequest, config-from-env, independent checksum) + 34 tests. Added `.env.example` and `config/config.example.yaml` with **no secrets**; generalised `.gitignore` to `config/*.yaml` except the example. Opened **V12–V14**. Suite now **130 passing**. |
+| 2026-10-04 | User | Placed the FIX password in `.env` (values never shown). |
+| 2026-10-04 | Agent | Built the **FIX session layer** (`broker/fix_session.py`) + 26 tests. Found and fixed two real bugs while testing: `simplefix.pairs` yields **bytes** tags so a redaction fallback was dead code (a sensitive tag could have printed unredacted), and heartbeats were absorbed unconditionally so a rejection during logon surfaced as a misleading timeout. Ran the **live probe**: TLS works, `CSERVER` accepted (**V12** answered), **V14** answered, and BlackBull **requires** tag 553 (username, derived from `SenderCompID`). Blocker isolated to `RET_ACCOUNT_DISABLED` — most likely the account password rather than the separate FIX API password (**V15**). Recorded **D-020**. Suite now **156 passing**. |
 
 ---
 
 ## 11. Review checklist (for the user)
 
-Phase 1a + the FIX protocol layer are built and tested. Next is the FIX session/adapter.
+Phase 1a + the FIX protocol and session layers are built and tested. The logon is well-formed
+against the live engine; the remaining gate is account-side.
 
-- [ ] **Put the FIX password in `.env`** (copy `.env.example`). Never paste it into a chat or a
-      ticket. If it has been exposed anywhere, rotate it.
+- [ ] **V15 — regenerate the FIX API password** in cTrader (Settings → FIX API) and put *that* in
+      `.env`. The account trading password does not work. **Never paste it into chat.**
+- [ ] **V16** — confirm FIX API is enabled for the demo account.
 - [ ] **V7 — minimum lot size.** Still the one item that can invalidate D-013's capital plan.
-- [ ] **V12 — `TargetCompID` casing** (`cServer` vs `CSERVER`); resolves on the first connect.
 - [ ] **V11** — confirm `blackbull.com` + **FSP403326**; the FMA lists `BlackBull FX` among fake
       platforms.
 - [ ] **Tax ruling (D-012.1)** — needed before live money only.
