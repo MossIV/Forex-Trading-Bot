@@ -40,6 +40,10 @@ logs/
 *.log
 *.jsonl
 
+# Dumped FIX messages may contain the password in tag 554
+.logon-raw*
+*.fix-raw
+
 # Backtest / optimisation output
 reports/
 backtest_results/
