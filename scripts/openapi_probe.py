@@ -33,16 +33,24 @@ import json
 import os
 import socket
 import ssl
-import struct
 import sys
 import time
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from broker.openapi_protocol import (  # noqa: E402
+    Framing,
+    MessageFramer,
+    OpenApiProtocolError,
+    PayloadType,
+    encode_message,
+    frame,
+    payload_name,
+    redact,
+)
 from scripts.fix_probe import load_env  # noqa: E402
 
 # --- endpoints ------------------------------------------------------------- #
@@ -50,52 +58,20 @@ DEMO_HOST = "demo.ctraderapi.com"
 JSON_PORT = 5036          # JSON only works on 5036
 TOKEN_URL = "https://openapi.ctrader.com/apps/token"   # verify if the exchange 404s
 
-# --- payload types (read from the official SDK's generated classes) --------- #
-PAYLOAD_TYPE = {
-    "ProtoHeartbeatEvent": 51,
-    "ProtoOAApplicationAuthReq": 2100,
-    "ProtoOAApplicationAuthRes": 2101,
-    "ProtoOAAccountAuthReq": 2102,
-    "ProtoOAAccountAuthRes": 2103,
-    "ProtoOAErrorRes": 2142,
-    "ProtoOAGetAccountListByAccessTokenReq": 2149,
-    "ProtoOAGetAccountListByAccessTokenRes": 2150,
-}
-PAYLOAD_NAME = {v: k for k, v in PAYLOAD_TYPE.items()}
 
-#: Keys whose values must never be rendered.
-SECRET_KEYS = frozenset({"clientSecret", "accessToken", "refreshToken", "password", "code"})
-
-MASK = "***"
+def send_message(sock, payload_type: int, payload: dict, framing: str) -> None:
+    """Frame and send one message, using the shared protocol layer."""
+    sock.sendall(frame(encode_message(payload_type, payload), framing))
 
 
-def redact(obj):
-    """Recursively mask secret values in a decoded message."""
-    if isinstance(obj, dict):
-        return {k: (MASK if k in SECRET_KEYS else redact(v)) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [redact(v) for v in obj]
-    return obj
 
+def drain(sock, framer: MessageFramer, timeout: float) -> list[dict]:
+    """Read until a quiet period elapses; returns all complete messages.
 
-def send_message(sock, payload_type: int, payload: dict, framing: str) -> str:
-    client_msg_id = str(uuid.uuid4())
-    body = json.dumps(
-        {"clientMsgId": client_msg_id, "payloadType": payload_type, "payload": payload}
-    ).encode("utf-8")
-    if framing == "length":
-        sock.sendall(struct.pack(">I", len(body)) + body)
-    else:
-        sock.sendall(body + b"\n")
-    return client_msg_id
-
-
-def receive_messages(sock, framing: str, timeout: float) -> list[dict]:
-    """Read whatever arrives within ``timeout``; returns decoded messages."""
+    Uses the persistent framer so a message split across reads is held, not lost.
+    """
     messages: list[dict] = []
-    buffer = b""
     deadline = time.monotonic() + timeout
-
     while time.monotonic() < deadline:
         sock.settimeout(max(0.1, deadline - time.monotonic()))
         try:
@@ -106,27 +82,17 @@ def receive_messages(sock, framing: str, timeout: float) -> list[dict]:
             break
         if not chunk:
             break
-        buffer += chunk
-
-        while True:
-            if framing == "length":
-                if len(buffer) < 4:
-                    break
-                (size,) = struct.unpack(">I", buffer[:4])
-                if len(buffer) < 4 + size:
-                    break
-                raw, buffer = buffer[4 : 4 + size], buffer[4 + size :]
-            else:
-                if b"\n" not in buffer:
-                    break
-                raw, buffer = buffer.split(b"\n", 1)
-
-            try:
-                messages.append(json.loads(raw.decode("utf-8")))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-
+        messages.extend(framer.feed(chunk))
     return messages
+
+
+def report(messages: list[dict]) -> None:
+    """Print received messages with secrets masked."""
+    for message in messages:
+        name = payload_name(message.get("payloadType"))
+        rendered = json.dumps(redact(message.get("payload")), sort_keys=True)
+        print(f"  <- {name}: {rendered[:300]}")
+
 
 
 def exchange_code(client_id: str, client_secret: str, code: str, redirect_uri: str) -> dict:
@@ -208,29 +174,27 @@ def main() -> int:
         return 1
     print(f"  TLS connected ({sock.version()})")
 
+    framer = MessageFramer(args.framing)
     try:
         # 1. authenticate the application
-        send_message(sock, PAYLOAD_TYPE["ProtoOAApplicationAuthReq"],
+        send_message(sock, PayloadType.APPLICATION_AUTH_REQ,
                      {"clientId": client_id, "clientSecret": client_secret}, args.framing)
         print("  -> ProtoOAApplicationAuthReq (2100)")
 
-        responses = receive_messages(sock, args.framing, args.timeout)
+        responses = drain(sock, framer, args.timeout)
         if not responses:
             print("  NO RESPONSE to the application auth.")
-            print("  Likely the TCP framing differs from the assumption. Retry with --framing newline.")
+            print("  The framing assumption is probably wrong. Retry with --framing newline.")
+            if framer.pending_bytes:
+                print(f"  ({framer.pending_bytes} bytes buffered but no complete message)")
             return 1
 
-        app_auth_ok = False
-        for message in responses:
-            name = PAYLOAD_NAME.get(message.get("payloadType"), message.get("payloadType"))
-            print(f"  <- {name}: {json.dumps(redact(message.get('payload')), sort_keys=True)[:300]}")
-            if message.get("payloadType") == PAYLOAD_TYPE["ProtoOAApplicationAuthRes"]:
-                app_auth_ok = True
-            if message.get("payloadType") == PAYLOAD_TYPE["ProtoOAErrorRes"]:
-                print(f"  APPLICATION AUTH REJECTED: {message.get('payload')}")
-                return 1
-
-        if not app_auth_ok:
+        report(responses)
+        types = {m.get("payloadType") for m in responses}
+        if PayloadType.ERROR_RES in types:
+            print("  APPLICATION AUTH REJECTED.")
+            return 1
+        if PayloadType.APPLICATION_AUTH_RES not in types:
             print("  No ProtoOAApplicationAuthRes received.")
             return 1
         print("  APPLICATION AUTHENTICATED")
@@ -241,23 +205,22 @@ def main() -> int:
             return 0
 
         # 2. THE DECISIVE STEP: which accounts does this token cover?
-        send_message(sock, PAYLOAD_TYPE["ProtoOAGetAccountListByAccessTokenReq"],
+        send_message(sock, PayloadType.GET_ACCOUNT_LIST_BY_ACCESS_TOKEN_REQ,
                      {"accessToken": access_token}, args.framing)
         print("\n  -> ProtoOAGetAccountListByAccessTokenReq (2149)")
 
-        responses = receive_messages(sock, args.framing, args.timeout)
+        responses = drain(sock, framer, args.timeout)
         if not responses:
             print("  NO RESPONSE to the account-list request.")
             return 1
+        report(responses)
 
         accounts: list = []
         for message in responses:
-            name = PAYLOAD_NAME.get(message.get("payloadType"), message.get("payloadType"))
-            print(f"  <- {name}")
-            if message.get("payloadType") == PAYLOAD_TYPE["ProtoOAGetAccountListByAccessTokenRes"]:
+            if message.get("payloadType") == PayloadType.GET_ACCOUNT_LIST_BY_ACCESS_TOKEN_RES:
                 accounts = (message.get("payload") or {}).get("ctidTraderAccount", []) or []
-            if message.get("payloadType") == PAYLOAD_TYPE["ProtoOAErrorRes"]:
-                print(f"  ACCOUNT LIST REJECTED: {message.get('payload')}")
+            if message.get("payloadType") == PayloadType.ERROR_RES:
+                print("  ACCOUNT LIST REJECTED.")
                 return 1
 
         print(f"\n  accounts returned: {len(accounts)}")
@@ -272,6 +235,9 @@ def main() -> int:
             print("  This is the answer to V20/V21 — proceed with the Open API adapter.")
             return 0
         print("\n  RESULT: authenticated but no accounts returned. Unexpected — report this.")
+        return 1
+    except OpenApiProtocolError as exc:
+        print(f"  PROTOCOL ERROR: {exc}")
         return 1
     finally:
         try:

@@ -1037,3 +1037,74 @@ Small, and this is the `BrokerAdapter` ABC (R-7.2) doing exactly what it was bui
 - **V21 — does the Open API OAuth flow accept a BlackBull demo account?** Testable directly.
 - **V22 — if the pivot is to IG: does IG Australia open accounts for NZ residents, and is the API
   enabled by default or on request?**
+
+---
+
+## D-027 — Transport: hand-rolled JSON, **not** Spotware's OpenApiPy SDK
+
+**Date:** 2026-10-04
+**Status:** Accepted (user chose option B from D-026's assessment).
+
+### Decision
+
+The cTrader Open API client is **hand-rolled JSON over TLS on port 5036**. No official SDK, no
+Twisted, no protobuf.
+
+### Why — measured, not asserted
+
+`ctrader-open-api` 0.9.2 (the PyPI name for `spotware/OpenApiPy`) declares **five exact-version
+pins**:
+
+```
+Twisted     ==24.3.0
+inputimeout ==1.0.4
+protobuf    ==3.20.1      <- 2022-era
+pyOpenSSL   ==24.1.0      <- conflicts with a modern cryptography
+requests    ==2.32.3
+```
+
+Installing it in the bot's venv was observed to:
+
+- downgrade `protobuf` **7.36.2 → 3.20.1**
+- downgrade `pyOpenSSL` **26.4.0 → 24.1.0**, which **broke `service_identity`**
+  (`cannot import name 'asn1' from 'cryptography.hazmat'`) and thereby degraded Twisted's TLS
+  hostname verification
+- pull Twisted in as the event loop, conflicting with the orchestrator design in spec §4
+
+Our message volume is **H4/D1** — protobuf's compactness buys us nothing — and the entire Open API
+surface we need is about a dozen message types. That does not justify dragging the stack back four
+years.
+
+### What was built
+
+`broker/openapi_protocol.py` — the protocol layer, fully unit-tested (**40 tests**):
+
+- **Framing-agnostic.** JSON-over-TCP framing is **not documented**, so both candidates are
+  supported: `length` (4-byte big-endian prefix — what the SDK's own `TcpProtocol` uses, since it
+  subclasses Twisted's `Int32StringReceiver`) and `newline`. The default is `length` on that
+  evidence, but it is a parameter, not an assumption. `scripts/openapi_probe.py` settles it
+  empirically before we rely on either.
+- **`MessageFramer`** buffers socket bytes and yields complete messages. A socket read is not a
+  message boundary; getting that wrong produces a client that "randomly" misses responses. Tested
+  with messages split across chunks, byte-at-a-time delivery, several messages per read, and
+  malformed frames counted rather than raised.
+- **Payload types read from the SDK's own generated classes** rather than transcribed from docs, so
+  they are exact (2100/2101/2102/2103/2142/2149/2150, heartbeat 51).
+- **`redact()`** masks `clientSecret`, `accessToken`, `refreshToken`, `password`, `code`
+  recursively — the only sanctioned way to render a message for output.
+
+### What the SDK is still good for
+
+Kept installed as an **oracle for message definitions** — the same role `ctrader-fix` plays for
+FIX. Its generated classes are the authoritative source for payload types and field names; its
+Twisted transport is not used.
+
+### Consequences
+
+- **No new runtime dependencies** for the Open API path. `pyproject.toml`'s `diag` extra keeps the
+  SDKs out of the trading path.
+- The event loop stays ours, consistent with spec §4.
+- The venv damage was **repaired** (`pyOpenSSL` 26.4.0, `service_identity` working, cryptography
+  50.0.2) and the suite re-verified at 202 passing.
+- **Framing remains unverified** until a live connection is possible — that is the first thing the
+  probe will settle.

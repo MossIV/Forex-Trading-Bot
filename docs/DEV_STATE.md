@@ -74,6 +74,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-024** | ✅ **Session order is prescribed: TRADE (5212) first, held active, then QUOTE (5211).** We were doing the reverse, one at a time — now fixed. **Ruled out as the cause**: TRADE-first returns the same `RET_ACCOUNT_DISABLED`, corroborating D-023. Requirement still binding on the adapter. | 2026-10-04 |
 | **D-025** | ✅ **DEFINITIVE: Spotware's own `ctrader-fix` library fails identically** (`RET_ACCOUNT_DISABLED`, both sessions, both casings). The client is **exonerated**; the account is the fault. Kept as a diagnostic oracle (`scripts/fix_reference_probe.py`), not adopted — Twisted-based, stale, undeclared `pyOpenSSL`. | 2026-10-04 |
 | **D-026** | ✅ **BROKER CONFIRMED: FIX API is a retail exclusion at BlackBull** ("not available to retail clients, including demo accounts"); account is active. **Policy, not a toggle.** Pivot: **(A) cTrader Open API** — a *user-authorized OAuth* model, documented as available to anyone with a cTID — verify first; **(B) change broker (IG)** has a documented retail REST API. | 2026-10-04 |
+| **D-027** | ✅ **Transport: hand-rolled JSON over TLS (port 5036), NOT Spotware's OpenApiPy SDK.** The SDK hard-pins five deps and broke `service_identity`; our H4/D1 volume gains nothing from protobuf. `broker/openapi_protocol.py` built, **framing-agnostic** because JSON-over-TCP framing is undocumented. SDK retained as a message-definition oracle. | 2026-10-04 |
 
 ---
 
@@ -305,6 +306,8 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Wrote `docs/support-escalation.md` — evidence-first phrasing (observation, not assertion), including the two facts that are hard to deflect, and asking whether FIX is available at all rather than assuming a toggle. |
 | 2026-10-04 | Broker | **Replied: FIX API is not available to retail clients, including demo accounts.** Account 2145332 confirmed active. |
 | 2026-10-04 | Agent | Recorded **D-026**: FIX is a **policy exclusion, not a toggle**. Assessed pivot options — **(A) cTrader Open API** is a *user-authorized OAuth* model documented as available to anyone with a cTID, so it may not be gated the same way; **(B) IG** publishes a retail REST API as fallback; (C) MT5 rejected (Windows-only, breaks D-007). Opened **V20–V22**. Note: the `BrokerAdapter` ABC keeps the pivot to one adapter — but the FIX layers are real, contained sunk cost, stated plainly. |
+| 2026-10-04 | User | Chose **option B** — hand-rolled JSON transport for the Open API. |
+| 2026-10-04 | Agent | Measured the official SDK rather than assuming: `ctrader-open-api` 0.9.2 hard-pins five deps (`protobuf==3.20.1`, `pyOpenSSL==24.1.0`, `Twisted==24.3.0`, …); installing it downgraded protobuf and **broke `service_identity`**, degrading TLS verification. Repaired the venv. Built `broker/openapi_protocol.py` — **framing-agnostic** (JSON-over-TCP framing is undocumented, so both candidates are supported and tested), a buffering `MessageFramer`, payload types read from the SDK's generated classes, and recursive secret redaction. 40 new tests; suite **202 passing**. Rewrote `scripts/openapi_probe.py` onto the shared protocol layer. Recorded **D-027**. |
 
 ---
 
