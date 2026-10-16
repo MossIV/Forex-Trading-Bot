@@ -2242,3 +2242,89 @@ plausible, self-consistent, and wrong**, and only an outside measurement settles
 
 Every probe cleaned up after itself and **verified by re-reading the book**. Four positions
 were opened and closed across the investigation; the account ends with **0 open positions**.
+
+---
+
+## D-043 — Strategy search: the carry filter flips the sign; the harness still says no
+
+**Date:** 2026-10-04
+**Status:** Search run. First net-positive configuration found. **Still rejected by G-4.**
+
+### The search was structural, not a sweep
+
+Every configuration tried raises the deflated-Sharpe bar for every other one, so a parameter
+sweep is **self-defeating by construction** — it cannot manufacture a pass, only make one
+harder. Seven configurations, each a stated hypothesis about a measured number:
+
+```
+config                  trades      gross   spread     swap        net
+H0_mac_baseline           1830     505.22   333.97   272.65    -101.40
+H1_mac_carry               742     113.68   124.21  -129.43    +118.90   <- first positive
+H4_mac_all                 820      57.21   136.90  -103.86     +24.17
+H5_boll_baseline          2898     574.07   526.78   387.19    -339.90
+H6_boll_all                938      85.35   158.20   -84.28     +11.43
+```
+
+### The carry filter works, and it works the way it was reasoned
+
+Phase 3 measured swap at **40–46% of all costs**, so the hypothesis was: keep only the
+carry-positive side. Result:
+
+* trades fall **1830 → 742** (−59%)
+* gross falls **505 → 114** — it genuinely gives up edge
+* **swap flips from a 272.65 cost to a 129.43 credit**
+* net moves **−101.40 → +118.90**, a **220 NZD swing**
+
+That is the largest single improvement found, and it came from attacking the largest measured
+cost. The mechanism is visible in the numbers rather than inferred from the net.
+
+Bollinger behaves the same way, more weakly: −339.90 → +11.43.
+
+### Two honest negative results
+
+* **The minimum-opportunity filter is a no-op at 8× cost.** It rejected *nothing* — the
+  ATR-based targets are always larger than 8 round-trip costs, so the threshold never binds.
+  Reported as a non-result rather than quietly retuned until it looked useful. It produced
+  **byte-identical output to the baseline**, which was the tell.
+* **The time stop hurt.** H4 (carry + opportunity + 18-bar stop) came in at +24.17 against
+  H1's +118.90 — capping the hold cuts winners short by more than it saves in swap.
+
+### A methodology bug in the harness itself
+
+Feeding the duplicates into CSCV made the winner's rank degenerate. Detecting and excluding
+them moved the deflated Sharpe **0.0284 → 0.5041** — a difference of an entire conclusion,
+caused by two columns that were the same column twice.
+
+The search now fingerprints every configuration and reports duplicates explicitly, because
+"this lever changed nothing" is a finding that must be stated, not hidden behind a matrix.
+
+### The verdict is still FAIL
+
+```
+mac family,  3 distinct variants:  DSR 0.5041 (bar 0.95)   PBO 0.556 (bar 0.20)
+  out_of_sample_sharpe  0.124  -> PASS   (OOS net +232.64)
+boll family, 2 distinct variants:  DSR 0.3580 (bar 0.95)   PBO 0.587 (bar 0.20)
+  out_of_sample_sharpe -0.062  -> FAIL
+```
+
+**A DSR of 0.5041 is a coin flip.** It means the carry-filtered result is now
+*indistinguishable from chance* rather than *confidently noise* — a real improvement in
+standing, and still nowhere near the 0.95 bar.
+
+**PBO 0.556 is the more damning number.** Picking the best in-sample variant made it *worse
+than picking at random* in 56% of CSCV splits. The carrying filter's apparent dominance is
+not stable across the timeline.
+
+Worth flagging: H1's out-of-sample net (+232.64) *exceeds* its in-sample net (+118.90) on
+only 178 trades. Outperformance out-of-sample is a warning sign about sample size, not
+evidence of robustness.
+
+### Where this leaves the search
+
+Genuine progress on a real mechanism, and no pass. The next lever is suggested by the
+numbers rather than by enthusiasm: **carry is now income, so spread is the dominant remaining
+cost** (124.21 of it, against 113.68 gross). That points at spread, which is either
+measured better (a session profile, V29) or avoided (the R-4.4 filter, live-only).
+
+Recorded in the trial ledger: **7 configurations**. The count is honest, including the ones
+that failed.

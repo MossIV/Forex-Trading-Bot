@@ -59,6 +59,11 @@ class BacktestConfig:
     min_stop_pips: float = 1.0
     #: Skip a signal entirely if the bar-to-bar gap exceeds this (archival holes).
     max_entry_gap_hours: float = SUSPECT_GAP_HOURS
+    #: Close a position after this many bars regardless of price. **This is a cost
+    #: control, not a signal rule**: swap was measured at 40–46% of all costs on the
+    #: 3,656 of 4,742 trades held overnight, so capping the holding period caps the bill
+    #: directly. ``None`` means hold until the stop, the target, or the end of the series.
+    max_hold_bars: int | None = None
 
 
 @dataclass
@@ -224,6 +229,14 @@ def run_backtest(
                     balance += open_trade["trade"].net
                     result.balance_curve.append((bar.timestamp, balance))
                     open_trade = None
+                elif config.max_hold_bars is not None \
+                        and (index - open_trade["entry_index"]) >= config.max_hold_bars:
+                    # The time stop. Checked AFTER the price levels so a bar that also
+                    # hit a stop or target is still resolved by price.
+                    _close_trade(open_trade, bar, bar.close, "time", costs, fx, result)
+                    balance += open_trade["trade"].net
+                    result.balance_curve.append((bar.timestamp, balance))
+                    open_trade = None
 
             # ---- look for a new entry ------------------------------------- #
             if open_trade is not None:
@@ -270,6 +283,7 @@ def run_backtest(
                 "signal": signal,
                 "is_long": is_long,
                 "lots": lots,
+                "entry_index": index,
                 "entry_time": bar.timestamp,
                 "entry_mid": bar.close,
                 "entry_fill": entry_fill,
