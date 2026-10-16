@@ -5,11 +5,12 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 3 — Cost model + backtester.** Phases 0–2 closed
-(**G-0, G-1, G-2 all passed**). Core, data layer, Open API protocol + client + adapter,
-and the strategy layer are built and verified — the adapter and the strategy run both
-exercise against **live BlackBull data**. Next: model spread/commission/swap so a
-backtest can be trusted before any edge claim is made.
+**Current phase:** **Phase 3 — Cost model + backtester** *(in progress)*. Phases 0–2 closed
+(**G-0, G-1, G-2 all passed**). The **cost model is built** (`costs/`) — spread, commission
+per side twice, and swap-as-cash with the triple-swap Wednesday, all from the broker's own
+measured symbol records (D-036). Next: fetch the broker's bar history into the cache
+(**B**), then the bar-replay backtester and the **G-3** hand-computation reconciliation.
+**Open decision: OD-5 (which account type to model).**
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -85,6 +86,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-033** | ✅ **Phase 2 complete — G-2 PASSED.** `Strategy` ABC + module-path registry (R-8.3) + 3 reference strategies (trend, mean reversion, ML stub) + JSON-lines signal log + a no-execution runner. **6,229 signals over 6 symbols × 999 live bars, 0 missing SL/TP.** G-2 is enforced *structurally* — the `Signal` contract refuses to build a directional signal without stops, so the prior project's silent never-trades bug is unreachable. Found 2 bugs (log `read_back` on a closed handle; ML stub emitting nothing). **395 tests passing.** | 2026-10-04 |
 | **D-034** | ✅ **Canonical bar grid = 17:00 America/New_York.** Resolves **V27**. Our H4 resampling matched the broker on **0 of 999** bars; now **788/999**. The broker anchors to the 5pm NY rollover, so the UTC offset moves twice a year on US DST dates — a fixed offset could never work. `core/bar_grid.py` declares it once; `resample_ohlcv` buckets onto it. **Rule: resample only from finer granularity, onto an explicitly anchored grid.** | 2026-10-04 |
 | **D-035** | ✅ **FIXED: silent 100× price error on every JPY pair.** `trendbars_to_candles` divided by `10 ** digits`; cTrader scales trendbar prices by a **fixed 100000**. Right for all 5-digit pairs by coincidence, wrong by 100× for JPY. Caught by D-034's parity check (USDJPY diff showed `15762.77`). **15762.771 → 0.00300** after the fix. An existing test had *encoded* the bug. **Lesson: a self-consistent system cannot detect its own scale errors.** | 2026-10-04 |
+| **D-036** | ✅ **Cost model built — V10 answered by measurement.** No swap table needed: the symbol record carries commission rate/type, `swapLong`/`swapShort`, `swapCalculationType` (PIPS), `swapRollover3Days` (**3 = Wednesday**) and `swapTime`. Also carries `scheduleTimeZone = America/New_York` with `startSecond = 61200` (17:00) — **independent confirmation of D-034**. Found the demo's commission config matches **no published account** (EURUSD $2.50/lot, other five $0) → **no default account preset**; OD-5 needs a decision. Caught a base-vs-quote currency bug in my own new code. 489 tests. | 2026-10-04 |
 
 ---
 
@@ -178,7 +180,7 @@ Phase 1a (credential-free) is **complete**, and live Open API access is **confir
 |---|---|---|
 | **V7** | ✅ **ANSWERED (D-029)** — minimum lot is **0.01**. The D-013 capital plan (NZD 1,700 / 3,400) stands unchanged. | — |
 | **V9** | Which entity holds the account | FMA FSP403326 vs the Seychelles FSA arm — different protections. The account list said `brokerTitleShort: BlackBull Markets`, which is consistent but not definitive. |
-| **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). **Note: demo swap tables may differ from live.** |
+| **V10** | ✅ **ANSWERED (D-036)** — no swap table needed. The symbol record carries `swapLong`/`swapShort`/`swapCalculationType`/`swapRollover3Days`/`swapTime`, plus the commission rate. **`swapRollover3Days=3` = Wednesday** on every pair, so the triple-swap Wednesday is measured, not assumed. | — |
 | **V11** | Confirm `blackbull.com` + **FSP403326** | **DEFERRED** until a deposit is contemplated — but do NOT skip it when money is about to move. |
 | **V13** | Does the demo grant extend to live? | **Deferred** (demo-only scope). Re-check when a live account is opened. |
 | **V17** | ✅ **ANSWERED (D-031)** — ids resolved via Security List Request (EURUSD=1, EURJPY=3, USDJPY=4, …). Names carry no suffix on BlackBull, but ids are non-sequential, so always look up. | — |
@@ -190,6 +192,7 @@ Phase 1a (credential-free) is **complete**, and live Open API access is **confir
 | **V26** | **Does the demo model slippage or requotes?** | Demo fills are typically idealised, so results **overstate live performance**. Any demo P&L needs that discount stated. |
 | **V27** | ✅ **ANSWERED (D-034)** — the grid is anchored at **17:00 America/New_York** (the 5pm FX rollover); the UTC hours move twice a year on **US DST dates**. Measured agreement: **0/999 → 788/999**. `core/bar_grid.py` is now the single anchor. | — |
 | **V28** | **Is the ORDER-price scale (``10 ** digits``) actually right?** | The same class of assumption just proved **wrong** for trendbars (D-035: fixed 100000, not ``10 ** digits``). Order prices cannot be checked until a `trading` token exists (V23). **Verify against a real fill**, do not assume the docs — the failure mode is silent and looks plausible. |
+| **V29** | **Modeled spreads are assumptions, not measurements.** | Current values come from BlackBull's published "spreads from" figures and third-party observations. The broker's live spot feed (`subscribe_spots`) can **measure** real bid/ask. Do this before any edge claim rests on the spread. |
 
 **Answered:** V7, V8, V12, V14, V15, V16, V18, V20, V21 — see §3.
 
@@ -350,6 +353,13 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | Parity measured against the broker's own bars: **UTC floor 0/999 (0.0%) → NY 17:00 anchor 788/999 (78.9%)**. Rewrote `check_bar_alignment.py` from a diagnostic into a pass/fail check that also reports how many of the broker's own bars sit **off** our grid — currently **0** for every symbol, H4 and D1. Recorded **D-034**. |
 | 2026-10-04 | Agent | **The parity check immediately found a far more serious bug.** USDJPY showed a close difference of **15762.77** — a number no JPY price can produce. `trendbars_to_candles` was dividing trendbar prices by `10 ** digits`; cTrader uses a **fixed 100000** for every symbol. Correct for all five 5-digit pairs *by coincidence* (`digits == 5`), wrong by exactly **100×** for both JPY pairs. A 100× price error corrupts every stop distance, pip value and P&L on those pairs. Fixed via `TRENDBAR_PRICE_SCALE`; **15762.771 → 0.00300**. |
 | 2026-10-04 | Agent | Found that an **existing test had encoded the bug** (`test_a_different_digit_count_scales_differently` asserted 3 digits → /1000), so the suite was green while the code was wrong. Rewrote it as an invariant test and added `tests/test_trendbar_scaling.py` pinning the exact wire values from the live demo. Noted that the adapter's own docstring had *already warned* about this exact failure mode — a docstring is not a check. Recorded **D-035**; opened **V28** (the order-price scale is the same class of unverified assumption and cannot be checked until V23). Suite **442 passing**. |
+| 2026-10-04 | User | Approved starting Phase 3. |
+| 2026-10-04 | Agent | Started the cost model by **measuring rather than finding a swap table**. The broker's symbol record carries the whole cost schedule: commission rate and type, `swapLong`/`swapShort`, `swapCalculationType`, `swapRollover3Days`, `swapTime`, `swapPeriod`. Pulled the field semantics from the **cTrader Open API model-messages reference** instead of inferring them — which gave `ProtoOADayOfWeek WEDNESDAY = 3`, so `swapRollover3Days = 3` on all six pairs is R-4.1's **triple-swap Wednesday, measured**. **V10 answered.** |
+| 2026-10-04 | Agent | The same record independently **confirms D-034**: `scheduleTimeZone = America/New_York` with `startSecond = 61200` (17:00). Two independent sources agreeing on the anchor the grid was derived from. |
+| 2026-10-04 | Agent | Built `costs/` — `SymbolCosts` (per-symbol, from the record) and `CostModel` (spread, commission per side twice, swap-as-cash with the triple multiplier, all converted to the account currency). 47 tests with **hand-computed** expectations. |
+| 2026-10-04 | Agent | **Caught a currency bug in my own new code before it ran**: I read `measurementUnits` as the quote currency, but it is the **base** (EUR for EURUSD, USD for USDJPY), so every EURUSD cost would have been denominated in EUR. The rule already existed in the adapter and my new code duplicated it *and got it wrong*. Extracted `core/pairs.split_pair`, used it in both, and added a cross-check that refuses to guess when the pair name and `measurementUnits` disagree. |
+| 2026-10-04 | Agent | Found the demo's commission config **matches no published BlackBull account** — EURUSD at $2.50/lot/side and the other five pairs at **zero**, while the published schedules are "no commission" (ECN Standard) or "$3.00/side" (ECN Prime). Five zero-commission FX pairs is not a product anyone sells, so the demo record looks **partially configured**. Therefore `CostModel` has **no default preset**; one of four must be named explicitly. Raised as **OD-5**. |
+| 2026-10-04 | Agent | Re-quantified R-4.2 with our own rates: a 5-night EURUSD long incl. a tripled Wednesday costs **≈7.1×** its spread+commission (cited as ~8×). Direction confirmed, magnitude close — but recorded as broker- and account-specific rather than universal. Opened **V29** (spreads are modelled assumptions, calibratable from the broker's live spot feed). Recorded **D-036**. Suite **489 passing**. |
 
 ---
 

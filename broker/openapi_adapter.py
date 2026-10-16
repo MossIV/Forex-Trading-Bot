@@ -45,6 +45,7 @@ from typing import Any, Protocol
 from broker.base_adapter import BrokerAdapter
 from broker.openapi_client import OpenApiClient, OpenApiError, TRENDBAR_PERIOD, TIMEFRAME_PERIOD
 from broker.openapi_protocol import PayloadType
+from core.pairs import split_pair
 from core.contracts import (
     AccountState,
     BrokerHealth,
@@ -379,7 +380,7 @@ class OpenApiAdapter(BrokerAdapter):
         # currency is taken from the name. True for every 6-character pair in our
         # universe (all majors), and documented rather than silently assumed.
         name = str(record.get("symbolName") or symbol).upper()
-        quote_currency = name[-3:] if len(name) >= 6 else ""
+        _base, quote_currency = split_pair(name)
 
         return SymbolInfo(
             symbol=name,

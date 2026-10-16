@@ -1627,3 +1627,92 @@ with cross-feed differences).
 against a second, independent source. This is the same shape as the SL/TP gate in D-033
 and the grid in D-034: the failure was never that the code crashed — it was that it
 produced output that looked right.
+
+---
+
+## D-036 — Cost model built; **V10 answered by measurement**, not by a swap table
+
+**Date:** 2026-10-04
+**Status:** Accepted; account type still to be chosen (OD-5). 489 tests passing.
+
+### V10 is answered, and better than expected
+
+V10 assumed we would need to *find* swap tables. We do not — the broker's own symbol
+record carries the entire cost model. Measured on all six pairs:
+
+| Pair | digits | pipPos | commType | commission/lot/side | swapLong | swapShort | ×3 day |
+|---|---|---|---|---|---|---|---|
+| EURUSD | 5 | 4 | 2 (USD/lot) | **$2.50** | −0.71 | +0.16 | WED |
+| GBPUSD | 5 | 4 | 1 (USD/mil) | $0.00 | −0.39 | −0.24 | WED |
+| USDJPY | 3 | 2 | 1 | $0.00 | +0.71 | −1.63 | WED |
+| AUDUSD | 5 | 4 | 1 | $0.00 | −0.05 | −0.29 | WED |
+| USDCAD | 5 | 4 | 1 | $0.00 | +0.32 | −1.07 | WED |
+| EURJPY | 3 | 2 | 1 | $0.00 | +0.26 | −1.13 | WED |
+
+Field semantics come from the **cTrader Open API model-messages reference**, not inference:
+
+- `ProtoOADayOfWeek`: NONE=0, MONDAY=1, … **WEDNESDAY=3**, … SUNDAY=7
+- `ProtoOASwapCalculationType`: **PIPS=0**, PERCENTAGE=1, POINTS=2
+- `ProtoOACommissionType`: USD_PER_MILLION_USD=1, **USD_PER_LOT=2**, PERCENTAGE_OF_VALUE=3, QUOTE_CCY_PER_LOT=4
+- `preciseTradingCommissionRate` is ×10⁸ for non-percentage types, ×10⁵ for percentage
+
+**`swapRollover3Days = 3` on every pair = Wednesday.** R-4.1's triple-swap Wednesday is
+now a measured property of the account, not an assumption.
+
+### Independent confirmation of D-034
+
+The symbol record also carries `scheduleTimeZone = America/New_York` with
+`startSecond = 61200` = **17:00**. That is the broker's own declared session boundary —
+exactly the anchor D-034 derived from bar timestamps alone. Two independent sources, one
+answer.
+
+### A currency bug caught before it ran
+
+`measurementUnits` is the **base** currency (EUR for EURUSD, USD for USDJPY), not the
+quote. The first version of `SymbolCosts` read it as the quote, which would have
+denominated every EURUSD cost in EUR. Both readings are internally consistent, so nothing
+would have crashed.
+
+The rule already existed in the adapter (read the quote from the pair name) and the new
+code duplicated it *and got it wrong*. Fixed by extracting `core/pairs.split_pair` and
+using it in **both**, with `from_symbol_record` now cross-checking the pair name against
+`measurementUnits` and refusing to guess when they disagree.
+
+### The account-type question (OD-5) — needs a decision
+
+The demo's commission configuration matches **no published BlackBull account**:
+
+- **ECN Standard** (published): spreads from 0.8 pips, **no commission** on FX
+- **ECN Prime** (published): raw spreads, **US$3.00 per lot per side**
+- **Demo measured**: EURUSD at **$2.50/lot/side**, and the other **five pairs at zero**
+
+Five zero-commission FX pairs is not a product anyone sells. The demo's record looks
+**partially configured**. Since demo ≠ live also applies to swap (V10's own warning), the
+demo's cost figures cannot be used to support an edge claim.
+
+Consequently `CostModel` **has no default preset**. Four are provided —
+`ecn_standard`, `ecn_prime`, `prime_plus`, `demo_measured` — and one must be named
+explicitly, because the choice moves break-even win rate from 52.5% to 55.5% (spec §2.4).
+
+### R-4.2 re-quantified with our own rates
+
+R-4.2 cites swap at roughly **8×** a trade's spread+commission on a cited carry-negative
+EURUSD hold. With our measured rates the same 5-night hold (including a tripled Wednesday)
+comes out at **≈7.1×**:
+
+```
+spread      0.2 pips x 10 USD x 1 lot      =  2.00 USD  ->  3.40 NZD
+commission  2.50 USD/lot/side x 2 sides    =  5.00 USD  ->  8.50 NZD
+swap       -0.71 pips x 10 USD x 7 nights  = -49.70 USD -> -84.49 NZD
+                                                     ratio = 7.10x
+```
+
+Direction confirmed, magnitude close to the citation — but it is **broker- and
+account-specific** and is asserted as such rather than quoted as universal.
+
+### Spreads are assumptions and are labelled as such
+
+No spread value is measured yet; they come from BlackBull's published "spreads from"
+figures and third-party measurements of typical conditions. They are named, overridable,
+and the backtest reports which set it used. Calibrating them against the broker's live
+spot feed is **V29**.
