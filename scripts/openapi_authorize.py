@@ -34,10 +34,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from broker.openapi_auth import (  # noqa: E402
+    OpenApiAuthError,
+    build_authorization_url,
+    exchange_code,
+    scope_description,
+)
 from scripts.fix_probe import load_env  # noqa: E402
 
-AUTH_URL = "https://id.ctrader.com/my/settings/openapi/grantingaccess/"
-TOKEN_URL = "https://openapi.ctrader.com/apps/token"   # verify if the exchange 404s
 ENV_PATH = Path(".env")
 
 SUCCESS_PAGE = (
@@ -80,23 +84,6 @@ def update_env_var(path: Path, key: str, value: str) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def exchange_code(client_id: str, client_secret: str, code: str, redirect_uri: str) -> dict:
-    form = urllib.parse.urlencode(
-        {
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri,
-            "client_id": client_id,
-            "client_secret": client_secret,
-        }
-    ).encode()
-    request = urllib.request.Request(
-        TOKEN_URL, data=form, headers={"Content-Type": "application/x-www-form-urlencoded"}
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.loads(response.read().decode())
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="cTrader Open API OAuth helper.")
     parser.add_argument("--scope", choices=["accounts", "trading"], default="accounts",
@@ -131,17 +118,12 @@ def main() -> int:
         return 2
 
     scope = args.scope
-    auth_url = (
-        f"{AUTH_URL}?client_id={urllib.parse.quote(client_id)}"
-        f"&redirect_uri={urllib.parse.quote(redirect_uri, safe='')}"
-        f"&scope={scope}&product=web"
-    )
+    auth_url = build_authorization_url(client_id, redirect_uri, scope)
 
     print("=== cTrader Open API authorization ===")
     print(f"  clientId     : {client_id}")
     print(f"  redirectUri  : {redirect_uri}")
-    print(f"  scope        : {scope}"
-          + ("  (view only -- enough to list accounts)" if scope == "accounts" else "  (FULL trading access)"))
+    print(f"  scope        : {scope}  ({scope_description(scope)})")
     print(f"  awaiting callback on port {parsed.port} ...")
     print()
     print("Open this URL and press Allow access:")
@@ -179,9 +161,8 @@ def main() -> int:
     print(f"  received authorisation code ({len(code)} chars) -- exchanging immediately")
     try:
         payload = exchange_code(client_id, client_secret, code, redirect_uri)
-    except Exception as exc:  # noqa: BLE001 - a helper reports anything
-        print(f"  TOKEN EXCHANGE FAILED: {type(exc).__name__}: {exc}")
-        print("  If this 404s, verify TOKEN_URL in this script against the docs.")
+    except OpenApiAuthError as exc:
+        print(f"  TOKEN EXCHANGE FAILED: {exc}")
         return 1
 
     access = payload.get("accessToken", "")

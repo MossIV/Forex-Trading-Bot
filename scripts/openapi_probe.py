@@ -51,12 +51,12 @@ from broker.openapi_protocol import (  # noqa: E402
     payload_name,
     redact,
 )
+from broker.openapi_auth import OpenApiAuthError, exchange_code  # noqa: E402
 from scripts.fix_probe import load_env  # noqa: E402
 
 # --- endpoints ------------------------------------------------------------- #
 DEMO_HOST = "demo.ctraderapi.com"
 JSON_PORT = 5036          # JSON only works on 5036
-TOKEN_URL = "https://openapi.ctrader.com/apps/token"   # verify if the exchange 404s
 
 
 def send_message(sock, payload_type: int, payload: dict, framing: str) -> None:
@@ -95,27 +95,6 @@ def report(messages: list[dict]) -> None:
 
 
 
-def exchange_code(client_id: str, client_secret: str, code: str, redirect_uri: str) -> dict:
-    """Swap an OAuth authorisation code for an access token.
-
-    The code is valid for only ONE MINUTE, so this must run immediately.
-    """
-    form = urllib.parse.urlencode(
-        {
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": redirect_uri,
-            "client_id": client_id,
-            "client_secret": client_secret,
-        }
-    ).encode()
-    request = urllib.request.Request(
-        TOKEN_URL, data=form, headers={"Content-Type": "application/x-www-form-urlencoded"}
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        return json.loads(response.read().decode())
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Probe cTrader Open API (JSON, port 5036).")
     parser.add_argument("--exchange-code", metavar="CODE", default=None,
@@ -150,14 +129,14 @@ def main() -> int:
         print("  exchanging authorisation code for an access token ...")
         try:
             payload = exchange_code(client_id, client_secret, args.exchange_code, args.redirect_uri)
-        except Exception as exc:  # noqa: BLE001
-            print(f"  TOKEN EXCHANGE FAILED: {type(exc).__name__}: {exc}")
-            print("  (If this 404s, verify TOKEN_URL in this script against the docs.)")
+        except OpenApiAuthError as exc:
+            print(f"  TOKEN EXCHANGE FAILED: {exc}")
             return 1
         token = payload.get("accessToken", "")
-        print(f"  token exchange OK. accessToken {'set' if token else 'MISSING'}")
+        print(f"  token exchange OK. accessToken {'set' if token else 'MISSING'} "
+              f"({len(token)} chars)")
         if token:
-            print(f"  add this to .env (never share it): OPENAPI_ACCESS_TOKEN=<{len(token)} chars>")
+            print("  put it in .env as OPENAPI_ACCESS_TOKEN (never share it)")
             access_token = token
 
     if not (client_id and client_secret):
