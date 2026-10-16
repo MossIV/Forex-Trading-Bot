@@ -1,0 +1,59 @@
+"""Sample the spread profile quietly, for a scheduled no-agent job.
+
+Companion to the rollover job. That one runs once a day and covers hours 20-21; on its own
+it would leave 22 of 24 buckets empty and take weeks to fill. This samples every couple of
+hours instead, so the profile builds in days rather than months.
+
+Runs WITHOUT an agent — it is a script-only cron tick, so it costs no tokens. Output is a
+single line, and the caller is expected to keep it local rather than deliver it, because a
+message every two hours saying "nothing interesting" is noise, and noise is how a real
+alert gets ignored.
+
+Deliberately short (8 minutes) and deliberately dumb: it samples, writes to the store, and
+prints one line. All the analysis happens later, from the accumulated store.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+SECONDS = 480.0        # 8 minutes
+
+
+def main() -> int:
+    # Drive the existing sampler rather than duplicating its event handling. Reusing it
+    # means the encoding traps it already handles (the fixed x100000 spot scale, and
+    # relative events) stay handled in exactly one place.
+    from scripts.profile_spread import main as sampler_main
+
+    argv = sys.argv
+    sys.argv = ["profile_spread.py", "--seconds", str(SECONDS)]
+    try:
+        sampler_main()
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            print(f"spread sampler failed with exit {exc.code}")
+            return int(exc.code or 1)
+    finally:
+        sys.argv = argv
+
+    # One line. The store is the deliverable; this is just proof the tick ran.
+    try:
+        from costs.spread_profile import DEFAULT_PROFILE_PATH, SpreadProfile
+
+        with SpreadProfile(DEFAULT_PROFILE_PATH) as store:
+            first, last, hours = store.coverage()
+            print(f"spread tick: {store.total_samples()} samples total, "
+                  f"{len(hours)}/24 hours covered, through "
+                  f"{last:%Y-%m-%d %H:%M} UTC")
+    except Exception as exc:  # noqa: BLE001
+        print(f"spread tick: sampled, but the store summary failed: {type(exc).__name__}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

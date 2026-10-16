@@ -244,6 +244,36 @@ and adapter. See **D-028**.
 
 ---
 
+## 5c. Spread profiling campaign (V29)
+
+The spread values in the cost model came from a **150s spot reading at 05:32 UTC** — the
+Asian session, the calmest of the day, with a p10/median/p90 band only 0.1 pip wide. It is a
+**floor on cost, not an average**, and the rollover window that R-4.4 exists to avoid was
+**never sampled at all**.
+
+A single longer run cannot fix that. `costs/spread_profile.py` is a store that **accumulates**
+samples across repeated short runs, bucketed by hour-of-day UTC, and reports its own coverage
+gaps rather than averaging over them.
+
+Two scheduled jobs fill it (Hermes cron; **schedules are LOCAL time**, Pacific/Auckland):
+
+| Job | Schedule | What it does |
+|---|---|---|
+| `9bc86cde5f7f` rollover | `50 9 * * *` = **20:50 UTC** (NZDT) / 21:50 UTC (NZST) | 25-minute sample, LLM report. Both DST cases land inside the 20:00–22:00 rollover window. |
+| `b293986e18ab` quiet | `10 */2 * * *` | 8-minute script-only tick (`no_agent`), every 2 hours, `deliver: local`. Covers the other 22 hours. |
+
+The launcher for the quiet job lives in the Hermes profile
+(`profiles/coding/scripts/spread_tick.py`) because cron requires a path relative to it; it
+is a **thin launcher** over the repo's `scripts/sample_spread_quiet.py`, so the event
+handling has one implementation rather than two that can drift.
+
+**Both jobs are read-only** — they do not modify the cost model and place no orders.
+
+Nothing from the profile has been fed back into `costs/model.py` yet. That is a separate,
+deliberate step taken after seeing what the data says rather than assuming beforehand.
+
+---
+
 ## 6. Environment facts
 
 - **Host:** Windows 11, git-bash/MSYS shell. Paths use `/d/github/...` in bash,
