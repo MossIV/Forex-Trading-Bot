@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
+from core.bar_grid import bar_open
 from core.contracts import Candle, Timeframe, utcnow
 
 __all__ = [
@@ -46,11 +48,26 @@ def to_yahoo_symbol(symbol: str) -> str:
     return symbol if symbol.endswith("=X") else f"{symbol}=X"
 
 
-def resample_ohlcv(frame, rule: str = "4h"):
+def resample_ohlcv(
+    frame,
+    timeframe: Timeframe | None = None,
+    *,
+    rule: str | None = None,
+    anchor: "Callable[[datetime, Timeframe], datetime] | None" = bar_open,
+):
     """Resample an OHLCV DataFrame to a coarser bar size.
 
-    Column names are normalised to lowercase first, so this works whether the
-    caller supplies Yahoo's title-cased columns or its own.
+    **The anchor is a decision, not a default (D-034, V27).** Passing ``timeframe``
+    buckets onto the broker's canonical grid via ``core.bar_grid``. Omitting it falls
+    back to pandas' own resampling, which anchors on UTC midnight — a grid the broker
+    does not use, and which agreed with it on **0 of 999** H4 bars when measured.
+
+    Prefer the ``timeframe`` form everywhere. The ``rule`` fallback exists for
+    throwaway analysis and for callers that genuinely want a plain UTC grid, and it
+    should be treated as a deliberate choice.
+
+    Column names are normalised to lowercase first, so this works whether the caller
+    supplies Yahoo's title-cased columns or its own.
     """
     renamed = {c: str(c).strip().lower() for c in frame.columns}
     df = frame.rename(columns=renamed)
@@ -62,8 +79,27 @@ def resample_ohlcv(frame, rule: str = "4h"):
         df = df.assign(volume=0.0)
 
     agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
-    out = df[["open", "high", "low", "close", "volume"]].resample(
-        rule, label="left", closed="left"
+    columns = ["open", "high", "low", "close", "volume"]
+
+    if timeframe is not None and anchor is not None:
+        import pandas as pd
+
+        index = pd.DatetimeIndex(df.index)
+        if index.tz is None:
+            # A naive index would be silently read as local time; pin it to UTC and
+            # say so rather than guessing.
+            index = index.tz_localize("UTC")
+        # Each row is assigned the open of the broker-grid bar that contains it, then
+        # aggregated. This is exact whenever the source is FINER than the target — an
+        # hourly bar tiles cleanly into an H4 bar starting at 21:00 UTC.
+        grid = pd.DatetimeIndex(
+            [anchor(moment.to_pydatetime(), timeframe) for moment in index], tz="UTC"
+        )
+        grouped = df.assign(__grid__=grid).groupby("__grid__")[columns].agg(agg)
+        return grouped.dropna(subset=["open", "high", "low", "close"])
+
+    out = df[columns].resample(
+        rule or "4h", label="left", closed="left"
     ).agg(agg)
     return out.dropna(subset=["open", "high", "low", "close"])
 
@@ -200,7 +236,8 @@ class YahooFeed(MarketDataFeed):
             return []
 
         if timeframe in RESAMPLED:
-            frame = resample_ohlcv(frame, RESAMPLED[timeframe])
+            # Anchored on the broker's grid, not pandas' UTC-midnight default (D-034).
+            frame = resample_ohlcv(frame, timeframe)
 
         return self._to_candles(frame, symbol.upper(), timeframe, end)
 

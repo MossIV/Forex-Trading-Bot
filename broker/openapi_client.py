@@ -93,6 +93,23 @@ PERIOD_MINUTES: dict[str, int] = {
     "D1": 1440, "W1": 10080, "MN1": 43200,
 }
 
+#: cTrader trendbar prices are integers scaled by a FIXED 100000 — for every symbol.
+#:
+#: **This is not ``10 ** digits``**, and assuming it was cost us a silent 100x error on
+#: every JPY pair. Measured against the live demo:
+#:
+#:   EURUSD  digits=5  raw low 111880    /100000 = 1.1188    correct
+#:   USDJPY  digits=3  raw low 15791900  /1000   = 15791.9   WRONG by 100x
+#:                                       /100000 = 157.919   correct
+#:
+#: It went unnoticed because every 5-digit pair has ``digits == 5``, so ``10 ** digits``
+#: and 100000 agree there. Only the 3-digit JPY pairs exposed it.
+#:
+#: **Order and position prices are different**: ``ProtoOAOrder.price``, ``stopLoss`` and
+#: friends really are scaled by ``10 ** digits`` (see ``int_to_price``). Two message
+#: types, two scalings. Do not unify them.
+TRENDBAR_PRICE_SCALE = 100_000
+
 
 class OpenApiError(RuntimeError):
     """The server returned an error, or replied with something unexpected."""
@@ -114,10 +131,16 @@ def trendbars_to_candles(
 ) -> list[Candle]:
     """Convert cTrader trendbars into domain ``Candle`` objects.
 
-    Handles both traps: values are integers scaled by ``10 ** digits``, and
-    ``open``/``close``/``high`` are deltas **from low**, not prices.
+    Two traps, and getting either wrong is silent:
+
+    1. ``open``/``close``/``high`` are deltas **from low**, not prices.
+    2. Prices are scaled by a **fixed** :data:`TRENDBAR_PRICE_SCALE` (100000), *not* by
+       ``10 ** digits``. ``digits`` is accepted for call-site compatibility and is
+       deliberately **not** used for trendbar scaling — using it here is what produced
+       a 100x error on every JPY pair while looking correct on every other pair.
     """
-    scale = 10 ** digits
+    del digits          # trendbar scaling does not depend on the symbol's digits
+    scale = TRENDBAR_PRICE_SCALE
     candles: list[Candle] = []
     for bar in trendbars:
         minutes = bar.get("utcTimestampInMinutes")

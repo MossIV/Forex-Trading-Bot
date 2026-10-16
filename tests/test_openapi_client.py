@@ -78,8 +78,10 @@ def client_with(*server_messages: tuple[int, dict]) -> tuple[OpenApiClient, Fake
 
 class TestTrendbarsToCandles:
     def test_delta_encoding_and_digit_scaling(self):
-        # low is absolute; open/close/high are deltas FROM low; all scaled by 10**digits.
-        # digits=5 -> scale 100000. low=110000 -> 1.10000
+        # low is absolute; open/close/high are deltas FROM low; all scaled by the FIXED
+        # 100000 that cTrader uses for every symbol (NOT 10**digits — see
+        # tests/test_trendbar_scaling.py for the JPY pair that exposed that).
+        # low=110000 -> 1.10000
         # deltaOpen=100 -> 110100 -> 1.10100 ; deltaHigh=500 -> 110500 -> 1.10500
         # deltaClose=200 -> 110200 -> 1.10200
         bars = [{
@@ -95,13 +97,16 @@ class TestTrendbarsToCandles:
         assert c.high == pytest.approx(1.10500)
         assert c.volume == 42
 
-    def test_a_different_digit_count_scales_differently(self):
+    def test_digit_count_does_not_change_the_scaling(self):
+        # This test previously asserted the OPPOSITE — that 3 digits divides by 1000 —
+        # which encoded the bug rather than catching it. Trendbar prices use a fixed
+        # 100000 for every symbol; a test that agrees with the implementation proves
+        # nothing unless the expectation comes from outside it.
         bars = [{"utcTimestampInMinutes": 1, "low": 110000, "deltaOpen": 0,
                  "deltaClose": 0, "deltaHigh": 0}]
-        three = trendbars_to_candles("USDJPY", Timeframe.H4, 3, bars)
-        five = trendbars_to_candles("EURUSD", Timeframe.H4, 5, bars)
-        assert three[0].low == pytest.approx(110.0)
-        assert five[0].low == pytest.approx(1.1)
+        for digits in (3, 5):
+            candle = trendbars_to_candles("XUSD", Timeframe.H4, digits, bars)[0]
+            assert candle.low == pytest.approx(1.1), f"digits={digits} changed the price"
 
     def test_treating_deltas_as_prices_would_be_wrong(self):
         # Guards the trap directly: a naive reader would report low as the open.

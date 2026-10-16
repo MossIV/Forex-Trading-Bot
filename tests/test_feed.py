@@ -87,7 +87,7 @@ class TestResampling:
         )
 
     def test_four_hour_bars_aggregate_correctly(self, hourly_frame):
-        out = resample_ohlcv(hourly_frame, "4h")
+        out = resample_ohlcv(hourly_frame, rule="4h")
         assert len(out) == 2
         first = out.iloc[0]
         assert first["open"] == pytest.approx(1.0)          # first open
@@ -97,18 +97,18 @@ class TestResampling:
         assert first["volume"] == pytest.approx(40.0)        # summed
 
     def test_second_bar_spans_the_second_half(self, hourly_frame):
-        out = resample_ohlcv(hourly_frame, "4h")
+        out = resample_ohlcv(hourly_frame, rule="4h")
         second = out.iloc[1]
         assert second["open"] == pytest.approx(1.4)
         assert second["close"] == pytest.approx(1.71)
 
     def test_volume_defaults_when_absent(self, hourly_frame):
-        out = resample_ohlcv(hourly_frame.drop(columns=["Volume"]), "4h")
+        out = resample_ohlcv(hourly_frame.drop(columns=["Volume"]), rule="4h")
         assert out.iloc[0]["volume"] == pytest.approx(0.0)
 
     def test_missing_price_column_raises(self, hourly_frame):
         with pytest.raises(ValueError, match="missing column"):
-            resample_ohlcv(hourly_frame.drop(columns=["Close"]), "4h")
+            resample_ohlcv(hourly_frame.drop(columns=["Close"]), rule="4h")
 
 
 class TestYahooCandleConversion:
@@ -170,3 +170,80 @@ class TestYahooCandleConversion:
 
 def candle_is_sorted(candles) -> bool:
     return all(a.timestamp <= b.timestamp for a, b in zip(candles, candles[1:]))
+
+
+class TestGridAnchoredResampling:
+    """The D-034 path: resampling onto the broker's grid rather than a UTC floor.
+
+    The fixture is 8 hourly UTC bars from 2026-03-02 00:00 (a winter date, so New
+    York is EST). The broker's boundaries that day are 22:00, 02:00, 06:00 UTC — so
+    these 8 hours form THREE bars, not the two a UTC floor would produce, and the
+    first of them started on the previous UTC day.
+    """
+
+    @pytest.fixture
+    def hourly_frame(self):
+        index = pd.date_range("2026-03-02 00:00", periods=8, freq="1h", tz="UTC")
+        opens = [1.0 + i * 0.1 for i in range(8)]
+        return pd.DataFrame(
+            {
+                "Open": opens,
+                "High": [o + 0.05 for o in opens],
+                "Low": [o - 0.05 for o in opens],
+                "Close": [o + 0.01 for o in opens],
+                "Volume": [10.0] * 8,
+            },
+            index=index,
+        )
+
+    def test_bars_land_on_the_broker_grid(self, hourly_frame):
+        out = resample_ohlcv(hourly_frame, Timeframe.H4)
+        stamps = [pd.Timestamp(t).tz_convert("UTC") for t in out.index]
+        assert [f"{t:%Y-%m-%d %H:%M}" for t in stamps] == [
+            "2026-03-01 22:00", "2026-03-02 02:00", "2026-03-02 06:00",
+        ]
+
+    def test_a_utc_floor_would_have_produced_a_different_barset(self, hourly_frame):
+        anchored = resample_ohlcv(hourly_frame, Timeframe.H4)
+        floored = resample_ohlcv(hourly_frame, rule="4h")
+        # Same input, two grids, different bars — which is the whole point.
+        assert len(anchored) == 3
+        assert len(floored) == 2
+
+    def test_aggregation_is_correct_within_a_grid_bar(self, hourly_frame):
+        out = resample_ohlcv(hourly_frame, Timeframe.H4)
+        first = out.iloc[0]
+        # Hours 00:00 and 01:00 UTC only: the 22:00 bar runs 22:00-02:00 UTC.
+        assert first["open"] == pytest.approx(1.0)
+        assert first["close"] == pytest.approx(1.11)
+        assert first["high"] == pytest.approx(1.15)
+        assert first["low"] == pytest.approx(0.95)
+        assert first["volume"] == pytest.approx(20.0)
+
+    def test_a_full_grid_bar_takes_all_four_hours(self, hourly_frame):
+        out = resample_ohlcv(hourly_frame, Timeframe.H4)
+        second = out.iloc[1]
+        assert second["open"] == pytest.approx(1.2)
+        assert second["close"] == pytest.approx(1.51)
+        assert second["volume"] == pytest.approx(40.0)
+
+    def test_a_partial_grid_bar_is_kept_not_dropped(self, hourly_frame):
+        # The last grid bar only has 2 of its 4 hours in this fixture. Dropping
+        # partial bars would silently discard the most recent bar in a live feed.
+        out = resample_ohlcv(hourly_frame, Timeframe.H4)
+        assert out.iloc[2]["open"] == pytest.approx(1.6)
+
+    def test_a_naive_index_is_pinned_to_utc(self):
+        index = pd.date_range("2026-03-02 02:00", periods=4, freq="1h")   # no tz
+        frame = pd.DataFrame(
+            {"Open": [1.0] * 4, "High": [1.0] * 4, "Low": [1.0] * 4,
+             "Close": [1.0] * 4, "Volume": [1.0] * 4},
+            index=index,
+        )
+        out = resample_ohlcv(frame, Timeframe.H4)
+        assert len(out) == 1, "these four hours all fall inside one broker grid bar"
+
+    def test_anchoring_can_be_disabled_explicitly(self, hourly_frame):
+        # `anchor=None` is the documented escape hatch; it must reach the pandas path.
+        out = resample_ohlcv(hourly_frame, Timeframe.H4, anchor=None)
+        assert len(out) == 2

@@ -265,6 +265,25 @@ swap data**. [U/D]
 rather than assume mid-price fills. Where bid/ask realism matters, free tick data
 (Dukascopy) MAY be used to calibrate the spread model. [D]
 
+**R-9.5** All bar boundaries MUST be anchored to the **broker's** grid — 17:00
+`America/New_York`, the 5pm FX rollover — resolved through `zoneinfo`, never a hardcoded
+UTC offset. Resampling MUST only occur **from a finer granularity onto that grid**.
+Resampling onto an implicit UTC-midnight grid is prohibited: it agreed with the broker on
+**0 of 999** H4 bars, and the resulting backtest would have measured a different market
+while looking entirely plausible. Parity is verified by `scripts/check_bar_alignment.py`,
+which MUST exit non-zero if the broker's own bars fall off our grid. [D]
+
+**R-9.6** Every integer on the wire MUST be divided by the divisor documented for **its own
+message type**, and that divisor MUST be verified against an independent source rather than
+assumed. They differ: cTrader scales **trendbar** prices by a fixed `100000` for every
+symbol, but **order** prices by `10 ** digits`. Conflating them produced a silent **100x**
+error on every JPY pair — correct on all five 5-digit pairs by coincidence, and invisible to
+every internal check. Scale errors are only detectable against an external reference. [D]
+
+**R-9.7** A bar's UTC date MUST NOT be assumed to identify its trading day. On this grid an
+H4 bar spans 21:00–01:00 UTC, so daily aggregation and gap checks MUST use
+`core.bar_grid.trading_day` and the grid, not a midnight boundary or a fixed tolerance. [D]
+
 ### 5.3 Risk manager
 
 This is the most important module. Research 03 found the old defaults partly naive.

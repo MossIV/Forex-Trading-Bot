@@ -1500,3 +1500,130 @@ The `SignalLog` still carries its own check as defence in depth; the test for it
 
 No execution, no risk decisions, no position management. Strategies propose; the risk
 manager (Phase 5) disposes. Nothing can place an order until that layer exists.
+
+---
+
+## D-034 — The canonical bar grid: **17:00 America/New_York**
+
+**Date:** 2026-10-04
+**Status:** Accepted. Resolves **V27**. 450 tests passing.
+
+### The problem, measured
+
+Our H4 resampling floored on UTC midnight (pandas' default). Against the broker's own
+bars, that grid agreed on **0 of 999** bars:
+
+| Anchor | Bars overlapping the broker's |
+|---|---|
+| UTC 00:00 floor (previous code) | **0 / 999 — 0.0%** |
+| 17:00 New York (now) | **788 / 999 — 78.9%** |
+
+Not an offset. Every single bar sat on a boundary the broker never uses.
+
+### What the broker actually does
+
+The D1 bar opens at 21:00 UTC in some months and 22:00 UTC in others, and the changeovers
+are **US DST dates**:
+
+```
+2023-03-12 -> UTC+3    2023-11-05 -> UTC+2
+2024-03-10 -> UTC+3    2024-11-03 -> UTC+2
+2025-03-09 -> UTC+3    2025-11-02 -> UTC+2
+2026-03-08 -> UTC+3
+```
+
+21:00 UTC in EDT and 22:00 UTC in EST are both **17:00 New York** — the 5pm FX rollover.
+H4 boundaries on that grid are 17/21/01/05/09/13 New York, giving 01,05,09,13,17,21 UTC
+in summer and 02,06,10,14,18,22 in winter: exactly the two hour-sets in the histogram.
+
+**This is why a fixed offset cannot work.** It is not "UTC with an offset"; the anchor
+moves twice a year, so the grid is defined in New York **wall-clock** terms and resolved
+through ``zoneinfo``. The tz database then handles future rule changes for free.
+
+### Implementation
+
+- ``core/bar_grid.py`` — ``bar_open``, ``is_on_grid``, ``next_bar_open``, ``grid_stamps``,
+  ``trading_day``. One anchor, declared once, imported everywhere.
+- ``data/feed.py`` — ``resample_ohlcv(frame, timeframe)`` buckets onto that grid. The
+  plain-rule path survives as an explicit opt-in (``rule=``), never a default.
+
+### The rule that generalises
+
+> **Resample only from finer granularity, onto an explicitly anchored grid.**
+
+Hourly UTC bars tile exactly into a 21:00-UTC H4 bar (21, 22, 23, 00), so bucketing is
+lossless. Nothing was *wrong* with the old resampling in isolation — the anchor was
+simply never a decision.
+
+### Consequences callers must respect
+
+- **An H4 bar crosses the UTC calendar day.** The 21:00 UTC bar runs to 01:00 UTC. A
+  bar's UTC date does not identify its trading day; ``trading_day()`` exists for that.
+- **The weekend gap is 52h** (Fri 17:00 UTC -> Sun 21:00 UTC in summer), and changes
+  length on DST weekends. Gap checks must use the grid, not a tolerance.
+
+### Verification
+
+``scripts/check_bar_alignment.py`` is the guard, and it is now a pass/fail check rather
+than a diagnostic. It reports **``off our grid``** for the broker's own series — currently
+**0 of 999 H4 and 0 of 999 D1 bars** for every symbol — plus grid overlap against a
+third-party resample. It exits non-zero below 60%.
+
+---
+
+## D-035 — Trendbar prices: a silent **100x error on every JPY pair**
+
+**Date:** 2026-10-04
+**Status:** Fixed. Found by D-034's parity check — indirectly, and that is the point.
+
+### The bug
+
+``trendbars_to_candles`` divided trendbar prices by ``10 ** digits``. cTrader scales
+trendbar prices by a **fixed 100000 for every symbol**:
+
+```
+EURUSD  digits=5  raw low 111880    /100000 = 1.1188    correct
+USDJPY  digits=3  raw low 15791900  /1000   = 15791.9   WRONG by 100x
+                                    /100000 = 157.919   correct
+```
+
+It survived because **every 5-digit pair has ``digits == 5``**, so ``10 ** digits`` and
+100000 agree there. Only the 3-digit JPY pairs exposed it — and a price of 15815.0 is a
+perfectly plausible-looking number.
+
+### Why it went unnoticed for so long
+
+The adapter smoke test passed, and reported "6/6 symbols, digits/pip correct per pair,
+OHLC ordered and coherent". All of that was true. **Coherence is not correctness.** A
+100x scale error produces internally consistent bars, valid OHLC ordering, and sensible
+stop distances relative to each other — it only fails against an external reference.
+
+The module docstring had *already warned* about exactly this failure mode ("using one
+divisor everywhere produces prices that are wrong by orders of magnitude while still
+looking plausible"). A docstring is not a check.
+
+It was caught because the bar-grid work compared our prices against the broker's and
+printed ``diff=15762.77`` for USDJPY — a number no JPY price can produce.
+
+### The fix
+
+- ``TRENDBAR_PRICE_SCALE = 100_000`` in ``broker/openapi_client.py``, with the measured
+  values in the comment. Order prices (``stopLoss``, ``price``) **do** use ``10 ** digits``
+  and are untouched — two message types, two scalings, deliberately not unified.
+- ``tests/test_trendbar_scaling.py`` pins the exact wire values from the live demo and
+  asserts the invariant ``digits`` must not affect trendbar scaling.
+- An existing test that asserted the **wrong** behaviour (3 digits -> /1000) was
+  rewritten. It had encoded the bug while appearing to cover it: a test that agrees with
+  the implementation proves nothing unless its expectation comes from outside it.
+
+### Result
+
+USDJPY close difference against the broker: **15762.771 -> 0.00300** (0.3 pips, in line
+with cross-feed differences).
+
+### The durable lesson
+
+**A self-consistent system cannot detect its own scale errors.** They are only visible
+against a second, independent source. This is the same shape as the SL/TP gate in D-033
+and the grid in D-034: the failure was never that the code crashed — it was that it
+produced output that looked right.

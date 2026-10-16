@@ -16,14 +16,21 @@ money as integers with implicit scales, and each has a *different* divisor:
 ===================================  =============================  ==================
 Quantity                             Scale                          Source
 ===================================  =============================  ==================
-price (``stopLoss``, ``price``, …)   ``10 ** digits``               symbol record
+trendbar prices (``low`` + deltas)   **fixed ``100000``**           constant
+order prices (``stopLoss``, …)       ``10 ** digits``               symbol record
 volume                               ``lotSize`` (1 lot)            symbol record
 money (``balance``, ``usedMargin``)  ``10 ** moneyDigits``          trader record
 ===================================  =============================  ==================
 
-They are **not** interchangeable, and ``digits`` differs per symbol (EURUSD 5,
-USDJPY 3). Using one divisor everywhere produces prices that are wrong by orders
-of magnitude while still looking plausible.
+They are **not** interchangeable. ``digits`` differs per symbol (EURUSD 5, USDJPY 3),
+and **trendbar prices do not use it at all** — they are scaled by a fixed 100000.
+Assuming ``10 ** digits`` there was right for every 5-digit pair and produced a silent
+**100x error on every JPY pair**, while still looking plausible. See
+``TRENDBAR_PRICE_SCALE`` and ``tests/test_trendbar_scaling.py``.
+
+This warning existed here before the bug did, and the bug still happened — a docstring
+is not a check. The parity check in ``scripts/check_bar_alignment.py`` is what caught
+it, by comparing against a second source.
 
 Order placement requires the **``trading``** scope (V23); the current token is
 view-only, so ``submit_order`` cannot be exercised live yet.
