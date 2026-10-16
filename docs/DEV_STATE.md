@@ -5,8 +5,10 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 5 — Risk manager** *(next)*. Phases 0–4 closed
-(**G-0 through G-4 all passed**). Costs, broker bars, the bar-replay engine and the
+**Current phase:** **Phase 6 — Paper trading** *(BLOCKED)*. Phases 0–5 closed
+(**G-0 through G-5 all passed**). The blocker is **V23**: order placement needs a
+`trading`-scope token and the current one is view-only. G-6 additionally requires
+**≥ 100 executed paper trades AND ≥ 3 months**, which is wall-clock time. Costs, broker bars, the bar-replay engine and the
 hand-computation reconciliation are all done, and spreads are now **measured** (V29) rather
 than assumed. Phase 3's headline finding: **gross +1,181.40 NZD but net NEGATIVE under every
 preset — costs exceed gross by 115–132%**, with swap 40–46% of all costs. So Phase 4 is
@@ -90,6 +92,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-036** | ✅ **Cost model built — V10 answered by measurement.** No swap table needed: the symbol record carries commission rate/type, `swapLong`/`swapShort`, `swapCalculationType` (PIPS), `swapRollover3Days` (**3 = Wednesday**) and `swapTime`. Also carries `scheduleTimeZone = America/New_York` with `startSecond = 61200` (17:00) — **independent confirmation of D-034**. Found the demo's commission config matches **no published account** (EURUSD $2.50/lot, other five $0) → **no default account preset**; OD-5 needs a decision. Caught a base-vs-quote currency bug in my own new code. 489 tests. | 2026-10-04 |
 | **D-038** | ✅ **Phase 3 complete — G-3 PASSED.** Bar-replay engine + hand-computed reconciliation (`|net - (gross - costs)|` = **0.00e+00** across 4,742 trades). Spreads **measured** from the live spot feed — spot prices use the same fixed ×100000 scale (D-035 again). FX conversion **derived** from broker quotes, not invented. Found a **swap sign bug** via the hand computation. **Headline: gross +1,181.40 NZD but net NEGATIVE under all three presets** — costs 115–132% of gross, swap 40–46% of costs. 531 tests. | 2026-10-04 |
 | **D-039** | ✅ **Phase 4 complete — G-4 PASSED.** Deflated Sharpe, trial ledger, purged walk-forward + CPCV, PBO via CSCV, Monte Carlo, 3 controls. The noise control is **rejected** (DSR 0.234, PBO 0.262) — and **so is every real configuration**: ma_crossover DSR 0.071 / PBO 0.726, bollinger DSR 0.055 / PBO 0.238 / OOS −0.077. Selection made ma_crossover *worse* than random in 73% of splits. Found a **false-pass in the gate itself** (control rejected for having no trades) and a **1801% drawdown artefact**. | 2026-10-04 |
+| **D-040** | ✅ **Phase 5 complete — G-5 PASSED.** Sizing from a risk budget (`risk/sizing.py`), correlation-adjusted heat with visible gaps (`risk/manager.py`), graduated kill-switch with hysteresis and a cooldown (`risk/killswitch.py`), ruin tables (`risk/ruin.py`). **Every `VetoCode` has a test and the enum is checked against the tested set** — a veto without a guarantee fails the suite. Ruin reproduces the hand-computed compounding result. No strategy has earned the right to be sized by it. | 2026-10-04 |
 | **D-037** | ✅ **OD-5 decided (report both presets, no default); B done; cache provenance fixed.** Broker history now feeds the cache: **H4 8,492–8,508 bars/pair back to 2021-04-16, D1 ~6,050 back to 2005-01-01, off-grid 0** — so grid parity is **structural**, no resampling in the loop. Found the cache was **mixing two bar grids** (1,265 stale Yahoo D1 bars merged with the broker's) → added a `source` column with quarantine migration. Found **two kinds of gap**: market holidays (checker limitation, V31) and a genuine symbol-independent **13-day H4 archive hole** in Apr 2023 (V30). 502 tests. | 2026-10-04 |
 
 ---
@@ -153,8 +156,13 @@ gate passes.**
   - **Finding: every real configuration fails too** — ma_crossover DSR 0.071 / PBO 0.726,
     bollinger DSR 0.055 / PBO 0.238 / OOS -0.077. Picking the best configuration made
     ma_crossover *worse* than random in 73% of splits. Recorded **D-039**.
-- [ ] **Phase 5 — Risk manager**: sizing, correlated-book heat, graduated kill-switch.
-  - **Gate G-5:** every veto condition fires in a unit test; ruin tables reproduce.
+- [x] **Phase 5 — Risk manager**: sizing from a risk budget, correlation-adjusted heat,
+  graduated kill-switch with hysteresis, ruin tables.
+  - **Gate G-5 ✅ PASSED** — every `VetoCode` has a test and the enum is checked against
+    the tested set, so a veto without a guarantee fails the suite. Ruin reproduces the
+    hand-computed compounding result (`ceil(ln(0.85)/ln(0.98)) = 9` consecutive losses).
+  - **Finding: no strategy has earned the right to be sized by it** — Phase 4 rejected
+    every configuration. Recorded **D-040**.
 - [ ] **Phase 6 — Paper trading** on the VPS.
   - **Gate G-6:** ≥ 100 executed paper trades AND ≥ 3 months; health verdict correct across
     a weekend.

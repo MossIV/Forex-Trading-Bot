@@ -1989,3 +1989,93 @@ proceed on the risk layer, but **no strategy has yet earned the right to be size
 
 Recorded: the honest position is that this design space has not produced a tradable edge,
 and nothing should go near live money until one survives this harness.
+
+---
+
+## D-040 — Phase 5 complete: **G-5 PASSED**
+
+**Date:** 2026-10-04
+**Status:** Accepted. Phase 5 closed.
+
+### G-5: every veto condition fires in a unit test; ruin tables reproduce
+
+Every `VetoCode` has a test, and `test_every_veto_code_has_a_test` asserts that the set of
+tested codes equals the enum — so **adding a veto without a guarantee fails the suite**.
+A veto that is never exercised does not work, and the worst moment to discover that is the
+moment it matters.
+
+| Module | Role |
+|---|---|
+| `risk/sizing.py` | Lots from a risk budget and the stop distance, never chosen |
+| `risk/killswitch.py` | Graduated tiers with hysteresis and a cooldown |
+| `risk/manager.py` | Every cap and veto, each with a code and a reason |
+| `risk/ruin.py` | Ruin tables by simulation, plus the closed form for consecutive losses |
+
+### Sizing is derived, not chosen
+
+The only inputs are equity, the risk fraction, and the distance to the stop. Two refusals
+rather than silent adjustments:
+
+- **A stop too tight** for the account at that risk implies more than the maximum lot —
+  refused, because rounding down would under-risk the trade and quietly change the
+  strategy's economics.
+- **A stop of zero distance** implies an infinite size. That is a division by zero to
+  surface, not a rounding problem to absorb.
+
+Lots round **down** to the broker's step, always. Currency conversion is explicit: a stop
+distance in JPY compared against an equity figure in NZD is a category error, and the test
+asserts that dropping the conversion changes the size by two orders of magnitude, not by a
+few percent.
+
+### The kill-switch is graduated, and hysteresis is load-bearing
+
+Ten/15% halts (D-010) plus a caution tier below them. Without hysteresis an account sitting
+at the soft threshold oscillates in and out of the halted state on every trade depending on
+rounding — so recovery requires the drawdown to fall **2% below the level that triggered
+it** *and* a 20-trade cooldown to elapse. A kill-switch that can un-halt itself immediately
+is not a kill-switch.
+
+Drawdown is measured from the **peak**, not the start: rising to 2000 and falling to 1800 is
+a 10% drawdown and lands in REDUCED, which a from-start calculation would miss entirely.
+
+### Heat is correlation-adjusted, and the gaps are visible
+
+Per-trade limits can all be satisfied while the book carries far more than intended: four
+positions in correlated pairs is not four independent bets. Heat therefore adds, for each
+pair of open positions, `corr x min(risk_i, risk_j)`.
+
+An unlisted pair defaults to a correlation of 0, which is **optimistic**. Rather than let
+that be invisible, `missing_correlations` reports exactly which pairs were assumed
+independent and `book_summary` prints `UNCORRELATED ASSUMPTION` when it applies.
+
+### R-4.4's rollover window, reconciled with D-034
+
+R-4.4 says no market orders during 21:50–22:10 GMT. But the broker's swap time is a **fixed**
+`swapTime = 1260` (21:00 UTC) while the day boundary **moves** with New York DST (D-034).
+Those two facts are in tension, and the fixed field is what the broker actually charges on,
+so the window follows the field — with the discrepancy recorded in the code rather than
+smoothed over.
+
+The weekly-open window is detected from the **data** (a gap longer than 48h) rather than a
+hardcoded weekday, because the week opens at Sunday 17:00 New York and that instant moves.
+
+### Ruin tables
+
+Two shapes of ruin kept separate: **by drawdown** (the kill-switch fires; recoverable) and
+**by exhaustion** (no minimum position is affordable; terminal). Only the first is modelled,
+because it is the one the limits act on.
+
+The compounding closed form is asserted against a hand computation: at 2% risk a 15%
+drawdown needs `ceil(ln(0.85)/ln(0.98)) = 9` consecutive losses. Monte Carlo agrees where it
+must — all-losses ruins with probability 1.0, 5 trades cannot ruin when 9 are needed, and
+ruin rises with risk and falls with win rate.
+
+**The uncomfortable result:** at D-013's 0.5% risk and the Phase 3 win rates (~35% and ~43%),
+ruin probability over 500 trades is non-zero for both — and neither strategy passed Phase 4
+anyway.
+
+### The honest position
+
+The risk layer is complete and every promise it makes is tested. But **no strategy has
+earned the right to be sized by it.** Phase 4 rejected every configuration, so this is
+plumbing waiting for something worth plumbing.
