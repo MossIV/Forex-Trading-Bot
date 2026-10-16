@@ -5,10 +5,17 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 6 — Paper trading** *(BLOCKED)*. Phases 0–5 closed
-(**G-0 through G-5 all passed**). The blocker is **V23**: order placement needs a
-`trading`-scope token and the current one is view-only. G-6 additionally requires
-**≥ 100 executed paper trades AND ≥ 3 months**, which is wall-clock time. Costs, broker bars, the bar-replay engine and the
+**Current phase:** **Phase 6 — Paper trading** *(HARD BLOCKED)*. Phases 0–5 closed
+(**G-0 through G-5 all passed**).
+
+**The blocker is WALL-CLOCK TIME, not capability.** G-6 requires **≥ 100 executed paper
+trades AND ≥ 3 months**, which cannot be compressed.
+
+**V23 was never the blocker** — it was assumed for months and never tested. A real 0.01-lot
+demo order was **accepted** (D-041), so the token can trade. But the first live order also
+exposed **two genuine adapter bugs**: `submit_order` treats `executionType=2`
+(ORDER_ACCEPTED) as a fill and then *raises* instead of returning a failure, and position
+prices parse as `1e-05`. Both must be fixed before a paper run could start. Costs, broker bars, the bar-replay engine and the
 hand-computation reconciliation are all done, and spreads are now **measured** (V29) rather
 than assumed. Phase 3's headline finding: **gross +1,181.40 NZD but net NEGATIVE under every
 preset — costs exceed gross by 115–132%**, with swap 40–46% of all costs. So Phase 4 is
@@ -93,6 +100,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-038** | ✅ **Phase 3 complete — G-3 PASSED.** Bar-replay engine + hand-computed reconciliation (`|net - (gross - costs)|` = **0.00e+00** across 4,742 trades). Spreads **measured** from the live spot feed — spot prices use the same fixed ×100000 scale (D-035 again). FX conversion **derived** from broker quotes, not invented. Found a **swap sign bug** via the hand computation. **Headline: gross +1,181.40 NZD but net NEGATIVE under all three presets** — costs 115–132% of gross, swap 40–46% of costs. 531 tests. | 2026-10-04 |
 | **D-039** | ✅ **Phase 4 complete — G-4 PASSED.** Deflated Sharpe, trial ledger, purged walk-forward + CPCV, PBO via CSCV, Monte Carlo, 3 controls. The noise control is **rejected** (DSR 0.234, PBO 0.262) — and **so is every real configuration**: ma_crossover DSR 0.071 / PBO 0.726, bollinger DSR 0.055 / PBO 0.238 / OOS −0.077. Selection made ma_crossover *worse* than random in 73% of splits. Found a **false-pass in the gate itself** (control rejected for having no trades) and a **1801% drawdown artefact**. | 2026-10-04 |
 | **D-040** | ✅ **Phase 5 complete — G-5 PASSED.** Sizing from a risk budget (`risk/sizing.py`), correlation-adjusted heat with visible gaps (`risk/manager.py`), graduated kill-switch with hysteresis and a cooldown (`risk/killswitch.py`), ruin tables (`risk/ruin.py`). **Every `VetoCode` has a test and the enum is checked against the tested set** — a veto without a guarantee fails the suite. Ruin reproduces the hand-computed compounding result. No strategy has earned the right to be sized by it. | 2026-10-04 |
+| **D-041** | ⛔ **Phase 6 attempted — HARD BLOCKED on wall-clock time.** G-6 needs **≥ 100 paper trades AND ≥ 3 months**. **V23 was never the blocker**: a real 0.01-lot demo order was **accepted** (`executionType=2`, orderId returned, position opened) — assumed broken for months and never tested. The first live order exposed **two adapter bugs**: `submit_order` treats ORDER_ACCEPTED as a fill then *raises* instead of returning a failure, and position prices parse as `1e-05`. Probe positions were closed and verified by re-reading. | 2026-10-04 |
 | **D-037** | ✅ **OD-5 decided (report both presets, no default); B done; cache provenance fixed.** Broker history now feeds the cache: **H4 8,492–8,508 bars/pair back to 2021-04-16, D1 ~6,050 back to 2005-01-01, off-grid 0** — so grid parity is **structural**, no resampling in the loop. Found the cache was **mixing two bar grids** (1,265 stale Yahoo D1 bars merged with the broker's) → added a `source` column with quarantine migration. Found **two kinds of gap**: market holidays (checker limitation, V31) and a genuine symbol-independent **13-day H4 archive hole** in Apr 2023 (V30). 502 tests. | 2026-10-04 |
 
 ---
@@ -163,9 +171,14 @@ gate passes.**
     hand-computed compounding result (`ceil(ln(0.85)/ln(0.98)) = 9` consecutive losses).
   - **Finding: no strategy has earned the right to be sized by it** — Phase 4 rejected
     every configuration. Recorded **D-040**.
-- [ ] **Phase 6 — Paper trading** on the VPS.
+- [ ] **Phase 6 — Paper trading** on the VPS. *(HARD BLOCKED — wall-clock time.)*
   - **Gate G-6:** ≥ 100 executed paper trades AND ≥ 3 months; health verdict correct across
-    a weekend.
+    a weekend. The 3-month term cannot be compressed.
+  - **V23 ✅ CLOSED as a non-issue (D-041)** — the token can trade; a demo order was
+    accepted. It was assumed broken for months and never tested.
+  - **New: two adapter bugs** — `submit_order` treats ORDER_ACCEPTED as a fill and raises
+    rather than returning `success=False`; position prices parse as `1e-05`.
+  - **New:** VPS deployment needs access to the Oracle Cloud host.
 - [ ] **Phase 7 — Live, minimal size**, phased 10% → 25% → 50% → 100%.
   - **Gate G-7:** ramp completed with predetermined checks; **no re-optimisation** after
     seeing results. **Cannot start at 500 NZD — blocked by D-002.**

@@ -2079,3 +2079,73 @@ anyway.
 The risk layer is complete and every promise it makes is tested. But **no strategy has
 earned the right to be sized by it.** Phase 4 rejected every configuration, so this is
 plumbing waiting for something worth plumbing.
+
+---
+
+## D-041 — Phase 6 attempted: **V23 was never the blocker.** The adapter is broken instead
+
+**Date:** 2026-10-04
+**Status:** Phase 6 BLOCKED on wall-clock time. Two real adapter bugs found and documented.
+
+### The assumption was wrong, and measuring is what showed it
+
+V23 has been carried since D-028 as "order placement needs a `trading`-scope token; the
+current one is view-only". It was never tested. It is **false**.
+
+A 0.01-lot EURUSD market order on the demo returned:
+
+```
+executionType: 2        errorCode: None
+order.orderId: 30377429   orderStatus: 1   volume: 100000
+position.positionId: 39579531
+open positions after the attempt: 2
+```
+
+**The order was accepted and a position opened.** The token can trade. V23 closes as a
+non-issue — not because the scope was upgraded, but because it was never the limitation.
+
+### …and the first live order exposed two bugs
+
+**1. `submit_order` treats ORDER_ACCEPTED as a fill.** It awaits the execution event, checks
+for `ORDER_REJECTED` or an `errorCode`, and otherwise assumes a fill. But
+`executionType = 2` is **ORDER_ACCEPTED**, and an accepted order is not a filled one: the
+acceptance event carries `position.price = 0.0`, `position.volume = 0`, and no deal. The
+fill arrives in a **later** event. The adapter then raises
+`ValueError: a successful OrderResult must carry ticket and fill_price` — an exception from
+inside a code path that believes it succeeded.
+
+Two things wrong there, and the second matters more than the first: it does not handle the
+accepted-then-filled sequence, **and it raises rather than returning `success=False` with a
+reason**. Phase 6's engine needs to distinguish "not yet filled" from "rejected" from
+"filled", and a raised ValueError collapses all three.
+
+**2. Position prices parse wrongly.** The reconciliation read the open position as
+`open_price = 1e-05` for EURUSD. That is not a EURUSD price. This path had never been
+exercised with a real position — the smoke test ran against an empty book and reported
+"0 positions, 0 issues", which was true and useless.
+
+Both are recorded rather than fixed here: they need a design pass on the execution-event
+state machine, not a patch.
+
+### Housekeeping
+
+The probe left **two 0.01-lot positions** on the demo. Both were closed and the closure
+**verified by re-reading** the book rather than trusting the close calls (R-12.2), which is
+the same discipline that would have caught bug 1 earlier.
+
+### The actual blocker
+
+**G-6 requires ≥ 100 executed paper trades AND ≥ 3 months.** That is wall-clock time, and it
+cannot be compressed, parallelised, or reasoned around. It is a genuinely hard blocker in the
+sense that no amount of work in a session clears it.
+
+Two further gates that are real but *not* the current blocker, since the first one stops us:
+a VPS deployment (Phase 6 says "on the VPS") would need access to the Oracle Cloud host, and
+both adapter bugs above need fixing before any paper run could start.
+
+### The uncomfortable summary
+
+Phase 6 cannot begin, but not for the reason we believed for months. The token was always
+fine; the execution path underneath it is not. **Had we not measured, we would have told the
+user to go and obtain a new token — solving a problem that did not exist while the real one
+sat untouched one layer down.**
