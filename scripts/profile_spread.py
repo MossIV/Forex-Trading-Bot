@@ -95,14 +95,35 @@ def main() -> int:
             before = store.total_samples()
 
             deadline = time.monotonic() + args.seconds
+            last_event = time.monotonic()
+            stalled_warned = False
             while time.monotonic() < deadline:
+                # Flush on a TIME basis, not on message arrival. A first version checked
+                # this only after receiving an event, so when the feed went quiet after
+                # 30s nothing was written for the rest of the run — samples sat in memory
+                # while the store looked idle.
+                if pending and time.monotonic() - last_flush >= FLUSH_SECONDS:
+                    store.record(pending)
+                    pending = []
+                    last_flush = time.monotonic()
+                    print(f"  ... {sum(counters.values())} samples, {utcnow():%H:%M:%S} UTC")
+
                 remaining = deadline - time.monotonic()
                 try:
                     message = adapter._client.await_message(
                         MorePayload.SPOT_EVENT, timeout=max(0.5, min(remaining, 5.0))
                     )
                 except OpenApiError:
+                    # A quiet feed is normal between ticks, but a *sustained* silence is
+                    # worth saying out loud rather than reporting as a successful run.
+                    if not stalled_warned and time.monotonic() - last_event > 90:
+                        print(f"  ... feed quiet for "
+                              f"{time.monotonic() - last_event:.0f}s "
+                              f"(market may be closed, or the subscription dropped)")
+                        stalled_warned = True
                     continue
+                last_event = time.monotonic()
+                stalled_warned = False
 
                 payload = message.get("payload") or {}
                 symbol = by_id.get(payload.get("symbolId"))

@@ -2328,3 +2328,92 @@ measured better (a session profile, V29) or avoided (the R-4.4 filter, live-only
 
 Recorded in the trial ledger: **7 configurations**. The count is honest, including the ones
 that failed.
+
+---
+
+## D-044 — Spread profiling: the infrastructure works, the feed does not cooperate
+
+**Date:** 2026-10-04
+**Status:** Store built and scheduled. **The rollover bucket is still unmeasured.**
+
+### What was built
+
+`costs/spread_profile.py` — an accumulating, session-bucketed store (21 tests). Repeat short
+runs build a profile instead of resetting it, which is the only way to characterise a session
+without running for a week. It **reports its own coverage gaps** rather than averaging over
+them, and breaks the rollover window (20:00–22:00 UTC) out separately because that is the
+bucket R-4.4 cares about.
+
+Two scheduled jobs fill it. Cron schedules are **local** time, which is what made the first
+schedule wrong:
+
+| Job | Schedule | Coverage |
+|---|---|---|
+| rollover (`9bc86cde5f7f`) | `50 9 * * *` = 20:50 UTC (NZDT) / 21:50 (NZST) | hours 20–21 |
+| quiet (`b293986e18ab`) | `10 */2 * * *`, `no_agent`, local delivery | the other 22 hours |
+
+The first rollover schedule was `50 20 * * *`, which the runner interpreted as **local** —
+`next_run_at` came back as `20:50+13:00`, i.e. 07:50 UTC, nowhere near the rollover. Both DST
+cases of the corrected schedule land inside the 20:00–22:00 window, so it cannot drift out.
+
+### Two bugs, one of them mine and one of them the market's
+
+**1. Mine: the flush fired only on message arrival.** A version checked the flush deadline
+*after* receiving an event, so when the feed went quiet at 30s nothing was written for the
+rest of a 600s run — 325 samples sat in memory while the store looked idle and the script
+appeared to be working. A run that *looks* like it measured ten minutes and actually measured
+thirty seconds is worse than a run that fails. Fixed by checking on a time basis, and by
+warning when the feed is silent for 90s rather than reporting a successful run.
+
+**2. The feed's: the spot stream stalls after roughly a minute.** Reproduced twice:
+
+```
+... 201 samples, 07:44:45 UTC
+... 537 samples, 07:45:15 UTC
+... feed quiet for 90s (market may be closed, or the subscription dropped)
+```
+
+The market was open (07:44 UTC, London). The stream delivers ~500 events in 60s and then
+stops, sharply — not a taper, which would suggest a genuinely quiet market. Every run so far
+therefore yields about **one minute** of 1Hz data per symbol, not the duration requested. The
+sampler now says so out loud instead of implying a longer sample.
+
+Cause not yet established. Candidates are a dropped subscription, a server-side stream
+timeout, or the client's receive path after a large burst. Recorded rather than guessed at.
+
+### What the data does say, and what it does not
+
+One minute at 07:44 UTC (London open) against the cost model's Asian-session figures:
+
+| pair | London (n≈30) | Asian (cost model) |
+|---|---|---|
+| EURUSD | 1.10 | 1.10 |
+| GBPUSD | 1.20 | 1.20 |
+| USDJPY | 1.20 | 1.20 |
+| AUDUSD | 1.20 | 1.20 |
+| USDCAD | 1.20 | 1.30 |
+| EURJPY | 1.60 | 1.60 |
+
+**Five of six agree exactly**, so the cost model's spreads are corroborated across two
+sessions rather than resting on one calm reading. That is a genuine, if modest, improvement
+in confidence — and it is *not* the thing that was needed.
+
+**The rollover bucket remains empty.** It is the widest-spread hour of the day by hypothesis,
+the window R-4.4 forbids trading in, and the moment swap is charged. Every cost figure in the
+model still describes the two calmest hours measured and none of the worst one. Until the
+scheduled job fills that bucket, **the recorded spread remains a floor on cost, not an
+average** — which is exactly the caveat V29 raised and this work has not yet cleared.
+
+### A resolution limit worth stating
+
+The store keys on `(symbol, second)`, while the feed is sub-second, so ~73% of events collapse
+into an upsert. This does **not** bias the per-hour median — it retains the last quote of each
+second, which is a consistent 1Hz sample — but it is why 537 counted events yield 177 stored
+rows. Sub-second resolution would raise the count without changing the answer, so it is
+documented rather than fixed.
+
+### Nothing has been fed back into the cost model
+
+Deliberate. The spreads it would change are the ones already corroborated, and the one bucket
+that might actually move them — the rollover — has no data yet. Updating the model now would
+be changing a number on the strength of a measurement that says the number is fine.
