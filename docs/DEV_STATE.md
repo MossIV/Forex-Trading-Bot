@@ -76,6 +76,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-026** | ✅ **BROKER CONFIRMED: FIX API is a retail exclusion at BlackBull** ("not available to retail clients, including demo accounts"); account is active. **Policy, not a toggle.** Pivot: **(A) cTrader Open API** — a *user-authorized OAuth* model, documented as available to anyone with a cTID — verify first; **(B) change broker (IG)** has a documented retail REST API. | 2026-10-04 |
 | **D-027** | ✅ **Transport: hand-rolled JSON over TLS (port 5036), NOT Spotware's OpenApiPy SDK.** The SDK hard-pins five deps and broke `service_identity`; our H4/D1 volume gains nothing from protobuf. `broker/openapi_protocol.py` built, **framing-agnostic** because JSON-over-TCP framing is undocumented. SDK retained as a message-definition oracle. | 2026-10-04 |
 | **D-028** | ✅ **V20/V21 ANSWERED — cTrader Open API WORKS on the BlackBull demo.** Account list returned; TLS 1.3. **Pivot approved.** Framing settled empirically as **`raw`** (concatenated JSON, no delimiter) — *neither* documented candidate was right. `permissionScope: 1` is view-only → **V23** needed before orders. | 2026-10-04 |
+| **D-029** | ✅ **V7 ANSWERED: minimum lot is 0.01** — the D-013 capital plan stands unchanged. **Scope is demo-only (no live money):** tax ruling and the clone/FSP check are **deferred**, not dropped. Open question: Phase 6 as broker-demo trading vs simulated fills. | 2026-10-04 |
 
 ---
 
@@ -162,18 +163,23 @@ Phase 1a (credential-free) is **complete**, and live Open API access is **confir
 
 | # | Item | Why it matters |
 |---|---|---|
-| **V7** | **Minimum lot size** (is it 0.01?) | The whole D-013 capital plan rests on 0.01 lots. A larger minimum breaks it again. **Ask BlackBull; the docs do not state it.** |
+| **V7** | ✅ **ANSWERED (D-029)** — minimum lot is **0.01**. The D-013 capital plan (NZD 1,700 / 3,400) stands unchanged. | — |
 | **V9** | Which entity holds the account | FMA FSP403326 vs the Seychelles FSA arm — different protections. The account list said `brokerTitleShort: BlackBull Markets`, which is consistent but not definitive. |
-| **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). |
-| **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before depositing. |
-| **V13** | Does the demo grant extend to live? | Re-check when a live account is opened. |
+| **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). **Note: demo swap tables may differ from live.** |
+| **V11** | Confirm `blackbull.com` + **FSP403326** | **DEFERRED** until a deposit is contemplated — but do NOT skip it when money is about to move. |
+| **V13** | Does the demo grant extend to live? | **Deferred** (demo-only scope). Re-check when a live account is opened. |
 | **V17** | **Symbol ids are broker-specific** | Obtain via **Security List Request**, never assume `EURUSD`. Affects every market-data request and order. |
 | **V19** | ~~Is TRADE-before-QUOTE a hard requirement?~~ | **Moot** — that was a FIX-specific requirement; the Open API has no such ordering. |
 | **V22** | If pivoting to IG: does IG Australia open accounts for NZ residents? | **Not needed** (D-028). Kept in reserve. |
-| **V23** | **Obtain a `trading`-scope token** | `permissionScope: 1` = view-only. Needed before any order. |
-| **V24** | Is the demo account enabled for **trading** (not just viewing)? | Confirm once the scope is upgraded. |
+| **V23** | **Obtain a `trading`-scope token** ← **now higher priority** | `permissionScope: 1` = view-only. Required to trade the demo (D-029). Playground → select `trading`. |
+| **V24** | Is the demo enabled for **trading**, not just viewing? | Confirm once the scope is upgraded. |
+| **V25** | **What is the demo account's balance?** | The demo must mirror the D-013 sizing basis (NZD 1,700 → 3,400), or the soak test proves nothing about live viability. Read it in the client layer. |
+| **V26** | **Does the demo model slippage or requotes?** | Demo fills are typically idealised, so results **overstate live performance**. Any demo P&L needs that discount stated. |
 
-**Answered:** V8, V12, V14, V15, V16, V18, V20, V21 — see the decisions table in §3.
+**Answered:** V7, V8, V12, V14, V15, V16, V18, V20, V21 — see §3.
+
+**Deferred (demo-only scope, D-029):** the NZ tax ruling (D-012.1), V11, V13, V22, V24.
+**Not dropped** — they come back the moment a funded account is contemplated.
 
 **Current state: the pivot is APPROVED and working.** Next is the Open API session/client layer
 and adapter. See **D-028**.
@@ -192,6 +198,9 @@ and adapter. See **D-028**.
 - **Capital:** paper **NZD 1,700**, live target **NZD 3,400** (D-013). NZD/USD ≈ 0.5842.
 - **Other accounts held:** Interactive Brokers (paper applied), MetaTrader 5 demo.
 - **Locale:** New Zealand. OANDA unavailable. NZD is the reporting currency.
+- **Scope: DEMO ONLY — no live money at this point** (D-029). The tax ruling and the clone/FSP
+  check are deferred until a funded account is contemplated. D-013's figures remain the sizing
+  basis so the demo mirrors the eventual live size.
 - **Python:** **settled — 3.11.15** via uv-managed CPython, `.venv` at repo root. (`python3` is
   not on PATH and `python` resolves to 3.14.x, so always invoke `.venv/Scripts/python.exe`.)
 - **Tests:** `.venv/Scripts/python.exe -m pytest` from repo root.
@@ -250,10 +259,14 @@ Forex-Trading-Bot/
    live-data pull through it to close **G-1**.
 3. **Phase 2** (`Strategy` ABC + registry + reference strategies, signal-logging only) needs no
    broker access and can run in parallel.
-4. **V7 (minimum lot size)** — ask BlackBull; the docs do not state it and the D-013 capital plan
-   depends on 0.01.
-5. **V23 (`trading`-scope token)** — needed before order placement, not before the adapter.
-6. **Book the NZ tax ruling** (D-012.1) — needed before live money.
+4. **V23 (`trading`-scope token)** — **higher priority now** (D-029): required to trade the demo.
+   Playground → select the `trading` scope rather than `accounts`.
+5. **V25 / V26** — read the demo balance in the client layer, and establish whether demo fills
+   model slippage. The demo must mirror the D-013 sizing basis to be worth anything.
+6. **Decide the Phase 6 shape** — broker-demo trading vs our own simulated fills (D-029
+   recommends the former, keeping `PaperBrokerAdapter` for offline work).
+7. **Deferred until a funded account exists:** the NZ tax ruling (D-012.1), V11 (clone/FSP check),
+   V13, V22, V24. **Not dropped** — see D-029.
 
 ---
 

@@ -1187,3 +1187,59 @@ The same protection applies to `clientSecret`.
 - **V23 — obtain a `trading`-scope token** before any order placement. `accounts` is view-only.
 - **V24 — confirm the demo account is enabled for trading** (not just viewable) once scope is
   upgraded.
+
+---
+
+## D-029 — V7 answered; scope is **demo-only** (no live money). Phase 6 reframed.
+
+**Date:** 2026-10-04
+**Status:** Accepted. **V7 answered by the user.** Two consequences and one open question.
+
+### V7 — minimum lot size is **0.01**
+
+Confirmed by the user from BlackBull. **The D-013 capital plan stands unchanged**: the 0.01-lot
+arithmetic (paper NZD 1,700 → H4 only; live NZD 3,400 → H4 + D1) is valid. This was the last
+outstanding item that could have invalidated a locked decision, and it did not.
+
+### Scope: demo account only — **no live money at this point**
+
+Consequences, in order of importance:
+
+1. **The tax ruling (D-012.1) is DEFERRED, not dropped.** There is no taxable event on a demo
+   account and no real money to declare. It becomes necessary the moment a funded account is
+   opened — and forex is caught by the financial arrangements rules *regardless of intent*, so it
+   must be done before real money, not after. Revisit then; not a blocker now.
+2. **V11 (confirm `blackbull.com` + FSP403326) is deferred until a deposit is contemplated.** The
+   FMA clone warning matters when money moves. **Do not skip it on that day** — it is exactly the
+   check that stops a wire going to an impostor.
+3. **V13 / V22 / V24 deferred**: all concerned with live-account behaviour.
+4. **D-013's figures remain the SIZING BASIS even on demo.** The demo must mirror the eventual
+   live size (NZD 1,700 → 3,400), or the soak test proves nothing about live viability. A demo
+   account funded with an arbitrary balance would produce position sizes that transfer to nothing.
+5. **V23 (trading-scope token) RISES in priority** — see the reframe below.
+
+### Open question: what *is* Phase 6 now?
+
+The spec's Phase 6 is "paper trading" — our own `PaperBrokerAdapter` simulating fills against live
+data. But a **broker demo account** is available, which is a different and arguably better thing.
+
+| Option | What it exercises | What it cannot |
+|---|---|---|
+| **A. Our own simulated fills** (as specced) | Strategy → risk → state pipeline; fully controllable and offline | **Not the real order path.** No submission, fills, partial fills, rejects, or reconnect behaviour |
+| **B. Trade the broker's demo account** | The **entire** pipeline end-to-end through the real API — order submission, fills, error handling, session recovery | Demo fills are typically **idealised** (no slippage, no requotes), so results **overstate live performance** |
+
+**Recommendation: B, with A retained.** Trading the demo exercises the parts most likely to break
+in production — the order path — which simulation cannot test at all. `PaperBrokerAdapter` stays
+for offline work and backtesting.
+
+**The caveat is not optional.** Because demo fills are kind, the Phase 3 cost model must still
+assume pessimistic slippage and spread, and **the go/no-go for live money must not rest on demo
+results looking good.** Demo proves the plumbing works; it does not prove the strategy is
+profitable.
+
+### New verification items
+
+- **V25 — what is the demo account's balance?** Needed to confirm it can mirror the D-013 sizing
+  basis. Read it via the account/trader info request as part of the client layer.
+- **V26 — does the demo server model slippage or requotes at all?** If it fills perfectly at
+  quoted price, every demo P&L figure needs that discount stated alongside it.
