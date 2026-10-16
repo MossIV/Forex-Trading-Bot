@@ -11,6 +11,12 @@ unearned edge.
 """
 
 from costs.model import PRESETS, AccountPreset, CostModel, FxRates, UnknownCurrency
+from costs.spread_profile import (
+    DEFAULT_PROFILE_PATH,
+    HourProfile,
+    SpreadProfile,
+    SpreadSample,
+)
 from costs.symbol_costs import (
     CommissionType,
     DayOfWeek,
@@ -28,4 +34,8 @@ __all__ = [
     "FxRates",
     "UnknownCurrency",
     "PRESETS",
+    "SpreadProfile",
+    "SpreadSample",
+    "HourProfile",
+    "DEFAULT_PROFILE_PATH",
 ]
