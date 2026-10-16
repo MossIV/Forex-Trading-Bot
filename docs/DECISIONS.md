@@ -1716,3 +1716,72 @@ No spread value is measured yet; they come from BlackBull's published "spreads f
 figures and third-party measurements of typical conditions. They are named, overridable,
 and the backtest reports which set it used. Calibrating them against the broker's live
 spot feed is **V29**.
+
+---
+
+## D-037 — OD-5 decided; broker bar history fetched (**B**); cache provenance fixed
+
+**Date:** 2026-10-04
+**Status:** Accepted. 502 tests passing.
+
+### OD-5 — no headline account default
+
+The user's account type is **undecided**, and the demo's own configuration matches no
+published BlackBull schedule. Therefore the backtester **runs ECN Standard and ECN Prime
+side by side and reports both**, with no headline figure. Break-even win rate differs
+between them by 3 percentage points (52.5% vs 55.5%, spec §2.4), so picking one silently
+would be picking the answer.
+
+### B — the broker's own bars are now the backtest source
+
+`scripts/fetch_broker_history.py` pulls trendbars into the local cache. Measured depth:
+
+| | bars | span |
+|---|---|---|
+| H4 | 8,492–8,508 per pair | 2021-04-16 → 2026-10-16 (~5.5y, server cap) |
+| D1 | 6,018–6,061 per pair | 2005-01-01 → 2026-10-14 (floor applied) |
+
+**Off-grid: 0 on every series** — so backtest/live grid parity (D-034) is now
+**structural** rather than merely checked: there is no resampling step in the loop.
+
+The D1 archive reaches back to **1989**, which is a trap. Nothing before the euro's
+introduction in 1999 is a real traded EURUSD rate, so a `--since` floor defaults to
+2005-01-01. A judgement call, recorded rather than silently truncated.
+
+### The cache was mixing two bar grids
+
+First B run reported `written 6061, cached 7326` for EURUSD D1. The extra **1,265 bars
+were old Yahoo D1 bars at 23:00 UTC**, coexisting with the broker's at 21:00/22:00 because
+the key was `(symbol, timeframe, ts)` and **the timestamps differ**. `read()` merged them
+into one series carrying two different bar grids.
+
+Off-grid count confirmed it exactly: **1,265** — the same number.
+
+Fixed by adding a `source` column with the key `(symbol, timeframe, source, ts)`, defaulting
+reads to `broker`. A migration rebuilds pre-`source` tables, attributing existing rows to
+`legacy-unattributed` — **preserved but never returned by a default read**, so
+contaminated data cannot reach a backtest. 14 tests cover the behaviour and the migration.
+
+### Two kinds of "unexpected gap", only one of which is a fault
+
+The integrity checker flagged ~20 unexpected gaps per series. They are not one thing:
+
+- **Market holidays.** D1's cluster on 25–26 Dec, 1 Jan and Thanksgiving. The checker has
+  no holiday calendar, so these are *expected* in reality and misreported as faults.
+- **A genuine archive hole.** H4 has an identical gap on **all six pairs**:
+
+  ```
+  2023-04-04 21:00 -> 2023-04-18 05:00   (79 bars, 13 days)
+  ```
+
+  Identical to the minute across EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD and EURJPY. Six
+  currency pairs do not stop trading for 13 days at the same instant — this is a
+  **server-side archive gap**, not a market closure. GBPUSD has a second one
+  (2023-04-25 → 2023-05-08, 76 bars).
+
+**Consequence for Phase 4:** the validator MUST treat these windows as hard boundaries —
+no position may span one, and no walk-forward split may cross one. A trade held across a
+79-bar hole would be scored against a 13-day price jump that never happened.
+
+Opened as **V30** (enumerate the archive gaps) and **V31** (holiday calendar for the
+integrity checker, so real holiday gaps stop being reported as faults).

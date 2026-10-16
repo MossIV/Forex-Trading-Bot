@@ -21,30 +21,66 @@ from pathlib import Path
 
 from core.contracts import Candle, Timeframe
 
-__all__ = ["OHLCVCache", "DEFAULT_CACHE_PATH"]
+__all__ = ["OHLCVCache", "DEFAULT_CACHE_PATH", "DEFAULT_SOURCE", "LEGACY_SOURCE"]
 
 DEFAULT_CACHE_PATH = "data/cache/ohlcv.sqlite"
+
+#: The canonical source. Reads default to this, so a foreign-provider series can sit in
+#: the same store without ever being silently mixed into a broker-backed backtest.
+DEFAULT_SOURCE = "broker"
+
+#: Rows from a pre-``source`` cache. Their provenance is unknown, and a Yahoo bar at
+#: 00:00 UTC and a broker bar at 21:00 UTC are DIFFERENT timestamps — so they coexist
+#: under a (symbol, timeframe, ts) key and read() merged them into one series with two
+#: different bar grids in it. That contamination is what this column exists to prevent.
+LEGACY_SOURCE = "legacy-unattributed"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS ohlcv (
     symbol    TEXT    NOT NULL,
     timeframe TEXT    NOT NULL,
+    source    TEXT    NOT NULL,   -- 'broker', 'yahoo', ...
     ts        INTEGER NOT NULL,   -- epoch seconds, UTC
     open      REAL    NOT NULL,
     high      REAL    NOT NULL,
     low       REAL    NOT NULL,
     close     REAL    NOT NULL,
     volume    REAL    NOT NULL,
-    PRIMARY KEY (symbol, timeframe, ts)
+    PRIMARY KEY (symbol, timeframe, source, ts)
 ) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_ohlcv_symbol_tf_ts ON ohlcv (symbol, timeframe, ts);
+CREATE INDEX IF NOT EXISTS idx_ohlcv_lookup ON ohlcv (symbol, timeframe, source, ts);
+"""
+
+#: Rebuild a pre-source cache, attributing every existing row to LEGACY_SOURCE. The rows
+#: are preserved but never returned by a default read, so contaminated data cannot
+#: silently reach a backtest.
+_MIGRATE_V1 = f"""
+DROP INDEX IF EXISTS idx_ohlcv_symbol_tf_ts;
+ALTER TABLE ohlcv RENAME TO ohlcv_legacy;
+CREATE TABLE ohlcv (
+    symbol    TEXT    NOT NULL,
+    timeframe TEXT    NOT NULL,
+    source    TEXT    NOT NULL,
+    ts        INTEGER NOT NULL,
+    open      REAL    NOT NULL,
+    high      REAL    NOT NULL,
+    low       REAL    NOT NULL,
+    close     REAL    NOT NULL,
+    volume    REAL    NOT NULL,
+    PRIMARY KEY (symbol, timeframe, source, ts)
+) WITHOUT ROWID;
+INSERT INTO ohlcv (symbol, timeframe, source, ts, open, high, low, close, volume)
+    SELECT symbol, timeframe, '{LEGACY_SOURCE}', ts, open, high, low, close, volume
+    FROM ohlcv_legacy;
+DROP TABLE ohlcv_legacy;
+CREATE INDEX IF NOT EXISTS idx_ohlcv_lookup ON ohlcv (symbol, timeframe, source, ts);
 """
 
 _UPSERT = """
-INSERT INTO ohlcv (symbol, timeframe, ts, open, high, low, close, volume)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT (symbol, timeframe, ts) DO UPDATE SET
+INSERT INTO ohlcv (symbol, timeframe, source, ts, open, high, low, close, volume)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (symbol, timeframe, source, ts) DO UPDATE SET
     open   = excluded.open,
     high   = excluded.high,
     low    = excluded.low,
@@ -73,8 +109,24 @@ class OHLCVCache:
         if self.path.parent != Path(""):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path))
+        # Migration must run BEFORE the schema script: _SCHEMA's CREATE INDEX references
+        # `source`, which fails outright against a pre-source table.
+        self._migrate_if_needed()
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+
+    def _migrate_if_needed(self) -> None:
+        """Bring a pre-``source`` cache up to the current schema.
+
+        Detected by the absence of the column rather than a version table: the schema is
+        small and the presence of the column is unambiguous. On a brand-new database
+        ``table_info`` returns nothing, so this is a no-op.
+        """
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(ohlcv)")}
+        if not columns:
+            return                      # fresh database; _SCHEMA will build it
+        if "source" not in columns:
+            self._conn.executescript(_MIGRATE_V1)
 
     # ------------------------------------------------------------------ #
     # Context manager / lifecycle
@@ -93,11 +145,14 @@ class OHLCVCache:
     # Writes
     # ------------------------------------------------------------------ #
 
-    def upsert(self, candles: list[Candle]) -> int:
+    def upsert(self, candles: list[Candle], source: str = DEFAULT_SOURCE) -> int:
         """Insert or update ``candles``. Returns the number of rows written.
 
         Idempotent: re-writing an overlapping window overwrites rather than
         duplicating, which is what keeps incremental updates safe to retry.
+
+        ``source`` is required knowledge, not decoration — a series with no provenance
+        cannot be checked for grid consistency.
         """
         if not candles:
             return 0
@@ -105,6 +160,7 @@ class OHLCVCache:
             (
                 c.symbol,
                 c.timeframe.value,
+                source,
                 _to_epoch(c.timestamp),
                 float(c.open),
                 float(c.high),
@@ -118,6 +174,26 @@ class OHLCVCache:
             self._conn.executemany(_UPSERT, rows)
         return len(rows)
 
+    def sources(self, symbol: str, timeframe: Timeframe) -> list[str]:
+        """Every source present for a series — for diagnosing contamination."""
+        return [
+            row[0]
+            for row in self._conn.execute(
+                "SELECT DISTINCT source FROM ohlcv WHERE symbol = ? AND timeframe = ? "
+                "ORDER BY source",
+                (symbol.upper(), timeframe.value),
+            )
+        ]
+
+    def purge(self, symbol: str, timeframe: Timeframe, source: str) -> int:
+        """Delete one source's rows for a series. Returns rows deleted."""
+        with self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM ohlcv WHERE symbol = ? AND timeframe = ? AND source = ?",
+                (symbol.upper(), timeframe.value, source),
+            )
+        return cursor.rowcount
+
     # ------------------------------------------------------------------ #
     # Reads
     # ------------------------------------------------------------------ #
@@ -129,10 +205,16 @@ class OHLCVCache:
         start: datetime | None = None,
         end: datetime | None = None,
         limit: int | None = None,
+        source: str = DEFAULT_SOURCE,
     ) -> list[Candle]:
-        """Read cached bars, oldest first, optionally within [start, end]."""
-        clauses = ["symbol = ?", "timeframe = ?"]
-        params: list[object] = [symbol.upper(), timeframe.value]
+        """Read cached bars, oldest first, optionally within [start, end].
+
+        Filtered by ``source`` by default. Reading a series across mixed sources is how
+        two different bar grids end up interleaved in one backtest, and the result looks
+        like ordinary data rather than a fault.
+        """
+        clauses = ["symbol = ?", "timeframe = ?", "source = ?"]
+        params: list[object] = [symbol.upper(), timeframe.value, source]
         if start is not None:
             clauses.append("ts >= ?")
             params.append(_to_epoch(start))
@@ -162,26 +244,31 @@ class OHLCVCache:
             for row in self._conn.execute(sql, params)
         ]
 
-    def last_timestamp(self, symbol: str, timeframe: Timeframe) -> datetime | None:
-        """Newest cached bar time — the anchor for an incremental fetch."""
+    def last_timestamp(
+        self, symbol: str, timeframe: Timeframe, source: str = DEFAULT_SOURCE
+    ) -> datetime | None:
+        """Newest cached bar time for a source — the anchor for an incremental fetch."""
         row = self._conn.execute(
-            "SELECT MAX(ts) FROM ohlcv WHERE symbol = ? AND timeframe = ?",
-            (symbol.upper(), timeframe.value),
+            "SELECT MAX(ts) FROM ohlcv WHERE symbol = ? AND timeframe = ? AND source = ?",
+            (symbol.upper(), timeframe.value, source),
         ).fetchone()
         return _from_epoch(row[0]) if row and row[0] is not None else None
 
-    def count(self, symbol: str, timeframe: Timeframe) -> int:
+    def count(self, symbol: str, timeframe: Timeframe, source: str = DEFAULT_SOURCE) -> int:
         row = self._conn.execute(
-            "SELECT COUNT(*) FROM ohlcv WHERE symbol = ? AND timeframe = ?",
-            (symbol.upper(), timeframe.value),
+            "SELECT COUNT(*) FROM ohlcv WHERE symbol = ? AND timeframe = ? AND source = ?",
+            (symbol.upper(), timeframe.value, source),
         ).fetchone()
         return int(row[0])
 
-    def coverage(self, symbol: str, timeframe: Timeframe) -> tuple[datetime | None, datetime | None, int]:
+    def coverage(
+        self, symbol: str, timeframe: Timeframe, source: str = DEFAULT_SOURCE
+    ) -> tuple[datetime | None, datetime | None, int]:
         """Return ``(first, last, bars)`` for a series."""
         row = self._conn.execute(
-            "SELECT MIN(ts), MAX(ts), COUNT(*) FROM ohlcv WHERE symbol = ? AND timeframe = ?",
-            (symbol.upper(), timeframe.value),
+            "SELECT MIN(ts), MAX(ts), COUNT(*) FROM ohlcv "
+            "WHERE symbol = ? AND timeframe = ? AND source = ?",
+            (symbol.upper(), timeframe.value, source),
         ).fetchone()
         if not row or row[2] == 0:
             return None, None, 0
