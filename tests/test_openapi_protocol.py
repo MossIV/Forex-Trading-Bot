@@ -328,10 +328,10 @@ class TestRawFramer:
 
     def test_a_nested_object_does_not_split_the_frame(self):
         framer = MessageFramer(Framing.RAW)
-        blob = envelope(2150, {"ctidTraderAccount": [{"ctidTraderAccountId": 49141317}]})
+        blob = envelope(2150, {"ctidTraderAccount": [{"ctidTraderAccountId": 99990001}]})
         messages = framer.feed(blob)
         assert len(messages) == 1
-        assert messages[0]["payload"]["ctidTraderAccount"][0]["ctidTraderAccountId"] == 49141317
+        assert messages[0]["payload"]["ctidTraderAccount"][0]["ctidTraderAccountId"] == 99990001
 
     def test_non_ascii_content_does_not_corrupt_the_stream(self):
         """Regression: consumed offsets were computed in CHARACTERS but deleted in
