@@ -233,6 +233,92 @@ class TestNewlineFramer:
             framer.feed(b"x" * 32)
 
 
+class TestRawFramer:
+    """cTrader's actual JSON-over-TCP framing: concatenated JSON, no delimiter.
+
+    Established by observation against demo.ctraderapi.com:5036, not from docs.
+    """
+
+    def test_single_object_with_no_delimiter(self):
+        framer = MessageFramer(Framing.RAW)
+        messages = framer.feed(envelope(payload={"clientId": "a"}))
+        assert len(messages) == 1
+        assert messages[0]["payload"]["clientId"] == "a"
+
+    def test_two_objects_concatenated(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = envelope(2101) + envelope(2150)
+        assert [m["payloadType"] for m in framer.feed(blob)] == [2101, 2150]
+
+    def test_three_objects_with_no_separators(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = envelope(2101) + envelope(2150) + envelope(51)
+        assert [m["payloadType"] for m in framer.feed(blob)] == [2101, 2150, 51]
+
+    def test_object_split_across_chunks(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = envelope(payload={"clientId": "split"})
+        cut = len(blob) // 2
+        assert framer.feed(blob[:cut]) == []
+        messages = framer.feed(blob[cut:])
+        assert len(messages) == 1
+        assert messages[0]["payload"]["clientId"] == "split"
+
+    def test_two_objects_arriving_in_one_chunk_then_a_third_split(self):
+        framer = MessageFramer(Framing.RAW)
+        first, second = envelope(2101), envelope(2150)
+        third = envelope(51)
+        assert [m["payloadType"] for m in framer.feed(first + second + third[:5])] == [2101, 2150]
+        assert [m["payloadType"] for m in framer.feed(third[5:])] == [51]
+
+    def test_byte_at_a_time(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = envelope(payload={"clientId": "drip"})
+        collected = []
+        for i in range(len(blob)):
+            collected.extend(framer.feed(blob[i : i + 1]))
+        assert len(collected) == 1
+        assert collected[0]["payload"]["clientId"] == "drip"
+
+    def test_leading_whitespace_is_tolerated(self):
+        framer = MessageFramer(Framing.RAW)
+        messages = framer.feed(b"\n  " + envelope(2101))
+        assert len(messages) == 1
+
+    def test_incomplete_object_waits_rather_than_guessing(self):
+        framer = MessageFramer(Framing.RAW)
+        assert framer.feed(b'{"payloadType":2101,"payload":{"a":') == []
+        assert framer.pending_bytes > 0
+
+    def test_non_object_value_is_counted_not_returned(self):
+        framer = MessageFramer(Framing.RAW)
+        messages = framer.feed(b"[1,2,3]" + envelope(2101))
+        assert [m["payloadType"] for m in messages] == [2101]
+        assert framer.bad_messages == 1
+
+    def test_object_without_payload_type_is_counted_bad(self):
+        framer = MessageFramer(Framing.RAW)
+        messages = framer.feed(b'{"hello":"world"}' + envelope(2101))
+        assert [m["payloadType"] for m in messages] == [2101]
+        assert framer.bad_messages == 1
+
+    def test_raw_is_the_default_framing(self):
+        # Settled empirically; the default must not silently drift back to a guess.
+        assert Framing.DEFAULT == Framing.RAW
+        assert MessageFramer().framing == Framing.RAW
+
+    def test_raw_frame_sends_bare_json(self):
+        data = b'{"payloadType":2100}'
+        assert frame(data, Framing.RAW) == data
+
+    def test_a_nested_object_does_not_split_the_frame(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = envelope(2150, {"ctidTraderAccount": [{"ctidTraderAccountId": 49141317}]})
+        messages = framer.feed(blob)
+        assert len(messages) == 1
+        assert messages[0]["payload"]["ctidTraderAccount"][0]["ctidTraderAccountId"] == 49141317
+
+
 class TestPayloadNames:
     def test_known_types_have_names(self):
         assert payload_name(2100) == "ProtoOAApplicationAuthReq"

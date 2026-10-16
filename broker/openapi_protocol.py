@@ -68,6 +68,11 @@ MASKED_KEYS: frozenset[str] = frozenset(
 
 MASK = "***"
 
+#: Sentinel meaning "one frame was consumed but it was not a message".
+#: Distinguishes "skip and keep parsing" from None, which means "need more bytes" —
+#: conflating the two stalls the loop and delays everything behind the bad frame.
+_SKIP = object()
+
 
 class PayloadType:
     """Payload type integers for the messages this bot uses.
@@ -107,17 +112,34 @@ def payload_name(payload_type: int) -> str:
 
 
 class Framing(str):
-    """Framing strategy for messages on the socket."""
+    """Framing strategy for messages on the socket.
 
+    ``RAW`` is what cTrader's JSON-over-TCP actually uses, established
+    empirically on 2026-10-04 rather than taken from documentation: the server
+    replies with **concatenated JSON objects and no delimiter at all** — no
+    length prefix (the first byte is ``{``, which decodes as an absurd length)
+    and no newline (a 73-byte reply contained no LF). Objects are framed by
+    parsing them.
+
+    ``LENGTH`` and ``NEWLINE`` are retained: LENGTH is what the official SDK uses
+    for *protobuf* on port 5035, and NEWLINE is the other conventional choice, so
+    keeping both makes the assumption explicit and testable rather than implicit.
+    """
+
+    RAW = "raw"
     LENGTH = "length"
     NEWLINE = "newline"
+
+    #: Settled by observation against demo.ctraderapi.com:5036.
+    DEFAULT = RAW
 
     @classmethod
     def parse(cls, value: str) -> str:
         normalised = (value or "").strip().lower()
-        if normalised not in (cls.LENGTH, cls.NEWLINE):
+        if normalised not in (cls.RAW, cls.LENGTH, cls.NEWLINE):
             raise OpenApiProtocolError(
-                f"unknown framing {value!r}; expected {cls.LENGTH!r} or {cls.NEWLINE!r}"
+                f"unknown framing {value!r}; expected one of "
+                f"{cls.RAW!r}, {cls.LENGTH!r}, {cls.NEWLINE!r}"
             )
         return normalised
 
@@ -179,9 +201,14 @@ def decode_message(raw: bytes | str) -> dict[str, Any]:
     return decoded
 
 
-def frame(data: bytes, framing: str = Framing.LENGTH) -> bytes:
-    """Apply the socket framing to an already-encoded message."""
+def frame(data: bytes, framing: str = Framing.DEFAULT) -> bytes:
+    """Apply the socket framing to an already-encoded message.
+
+    ``RAW`` is a no-op: cTrader's JSON-over-TCP expects the bare JSON object.
+    """
     framing = Framing.parse(framing)
+    if framing == Framing.RAW:
+        return data
     if framing == Framing.LENGTH:
         return LENGTH_PREFIX.pack(len(data)) + data
     return data + b"\n"
@@ -204,7 +231,7 @@ class MessageFramer:
     a caller can tell "no data" apart from "garbage data".
     """
 
-    framing: str = Framing.LENGTH
+    framing: str = Framing.DEFAULT
     max_message_size: int = MAX_MESSAGE_SIZE
     _buffer: bytearray = field(default_factory=bytearray, repr=False)
     bad_messages: int = 0
@@ -227,14 +254,26 @@ class MessageFramer:
             raw = self._take_one()
             if raw is None:
                 break
+            if raw is _SKIP:
+                self.bad_messages += 1
+                continue
+            if isinstance(raw, dict):        # RAW framing decodes in place
+                if "payloadType" in raw:
+                    messages.append(raw)
+                else:
+                    self.bad_messages += 1
+                continue
             try:
                 messages.append(decode_message(raw))
             except OpenApiProtocolError:
                 self.bad_messages += 1
         return messages
 
-    def _take_one(self) -> bytes | None:
-        """Pop one complete frame, or None if more bytes are needed."""
+    def _take_one(self) -> bytes | dict[str, Any] | object | None:
+        """Pop one complete frame, None if more bytes are needed, or _SKIP."""
+        if self.framing == Framing.RAW:
+            return self._take_raw()
+
         if self.framing == Framing.LENGTH:
             if len(self._buffer) < LENGTH_PREFIX.size:
                 return None
@@ -261,6 +300,42 @@ class MessageFramer:
         raw = bytes(self._buffer[:index])
         del self._buffer[: index + 1]
         return raw
+
+    def _take_raw(self) -> dict[str, Any] | object | None:
+        """Frame by parsing.
+
+        cTrader's JSON-over-TCP sends concatenated JSON objects with no delimiter,
+        so the only reliable boundary is the end of a complete JSON value. A
+        whitespace-tolerant raw decoder handles that; anything incomplete simply
+        waits for more bytes.
+
+        Returns ``_SKIP`` for a complete-but-non-object value, so the caller keeps
+        parsing instead of stalling as if it needed more data.
+        """
+        try:
+            text = self._buffer.decode("utf-8")
+        except UnicodeDecodeError:
+            # A multi-byte character is split across reads; wait for the rest.
+            return None
+
+        stripped = text.lstrip()
+        if not stripped:
+            del self._buffer[:]
+            return None
+
+        try:
+            value, end = json.JSONDecoder().raw_decode(stripped)
+        except json.JSONDecodeError:
+            if len(self._buffer) > self.max_message_size:
+                raise OpenApiProtocolError(
+                    "no complete JSON object within the size limit; "
+                    "the framing assumption is probably wrong"
+                )
+            return None
+
+        consumed = (len(text) - len(stripped)) + end
+        del self._buffer[:consumed]
+        return value if isinstance(value, dict) else _SKIP
 
     def messages(self) -> Iterator[dict[str, Any]]:
         """Drain everything currently buffered."""

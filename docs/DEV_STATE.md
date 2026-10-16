@@ -5,9 +5,9 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 1 — Foundations, in progress.** Core, data layer, and the full FIX
-protocol + session layers built and tested (156 passing). Logon is well-formed against the live
-engine; blocked on an account-side credential (**V15**).
+**Current phase:** **Phase 1 — Foundations.** Core, data layer, and the **Open API protocol +
+OAuth layers** built and tested (234 passing). **Live Open API access CONFIRMED** on the demo
+account (D-028). Next: the Open API session/adapter layer.
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -75,6 +75,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-025** | ✅ **DEFINITIVE: Spotware's own `ctrader-fix` library fails identically** (`RET_ACCOUNT_DISABLED`, both sessions, both casings). The client is **exonerated**; the account is the fault. Kept as a diagnostic oracle (`scripts/fix_reference_probe.py`), not adopted — Twisted-based, stale, undeclared `pyOpenSSL`. | 2026-10-04 |
 | **D-026** | ✅ **BROKER CONFIRMED: FIX API is a retail exclusion at BlackBull** ("not available to retail clients, including demo accounts"); account is active. **Policy, not a toggle.** Pivot: **(A) cTrader Open API** — a *user-authorized OAuth* model, documented as available to anyone with a cTID — verify first; **(B) change broker (IG)** has a documented retail REST API. | 2026-10-04 |
 | **D-027** | ✅ **Transport: hand-rolled JSON over TLS (port 5036), NOT Spotware's OpenApiPy SDK.** The SDK hard-pins five deps and broke `service_identity`; our H4/D1 volume gains nothing from protobuf. `broker/openapi_protocol.py` built, **framing-agnostic** because JSON-over-TCP framing is undocumented. SDK retained as a message-definition oracle. | 2026-10-04 |
+| **D-028** | ✅ **V20/V21 ANSWERED — cTrader Open API WORKS on the BlackBull demo.** Account list returned; TLS 1.3. **Pivot approved.** Framing settled empirically as **`raw`** (concatenated JSON, no delimiter) — *neither* documented candidate was right. `permissionScope: 1` is view-only → **V23** needed before orders. | 2026-10-04 |
 
 ---
 
@@ -177,14 +178,14 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 | **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
 | **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Now supported via `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD`. Demoted from cause to precaution (D-023). |
 | **V19** | **Is the TRADE-before-QUOTE order a hard requirement?** | Now implemented (D-024), but it does **not** change the current failure, so it can't be confirmed until a session establishes. Ask alongside the `RET_ACCOUNT_DISABLED` escalation. |
-| **V20** | **Is cTrader Open API available to BlackBull RETAIL clients?** ← **decisive** | Different access model from FIX (user-authorized OAuth, not broker-provisioned), so it may not be gated the same way. Ask, and test the OAuth flow. |
-| **V21** | **Does the Open API OAuth flow accept a BlackBull demo account?** | Testable directly — register an app and attempt authorisation. |
-| **V22** | **If pivoting to IG:** does IG Australia open accounts for NZ residents, and is the API on by default? | Fallback broker with a documented retail REST API. |
+| **V20** | ✅ **ANSWERED (D-028)** — cTrader Open API **IS** available to BlackBull retail clients. | — |
+| **V21** | ✅ **ANSWERED (D-028)** — the OAuth/Playground token works on the demo account; account list returned. | — |
+| **V22** | **If pivoting to IG:** does IG Australia open accounts for NZ residents? | **No longer needed** (D-028). Kept in reserve. |
+| **V23** | **Obtain a `trading`-scope token** | `permissionScope: 1` = view-only. Order placement needs the `trading` scope — a re-issue, not a code change. |
+| **V24** | Is the demo account enabled for **trading** (not just viewing)? | Confirm once the scope is upgraded. |
 
-**Current lead: V20 — is cTrader Open API available to BlackBull retail clients?** FIX is a
-confirmed retail exclusion (D-026). The Open API uses a **user-authorized OAuth** model rather than
-a broker-provisioned entitlement, so it may not be gated the same way — but it must be **tested,
-not assumed** (D-018). Fallback: change broker to one with a documented retail API (IG).
+**Current state: the pivot is APPROVED and working.** Next is the Open API adapter
+(session/client layer → `BrokerAdapter`). See **D-028**.
 
 ---
 
@@ -308,6 +309,10 @@ strategies, signal-logging only) and Phase 3's cost-model scaffolding.
 | 2026-10-04 | Agent | Recorded **D-026**: FIX is a **policy exclusion, not a toggle**. Assessed pivot options — **(A) cTrader Open API** is a *user-authorized OAuth* model documented as available to anyone with a cTID, so it may not be gated the same way; **(B) IG** publishes a retail REST API as fallback; (C) MT5 rejected (Windows-only, breaks D-007). Opened **V20–V22**. Note: the `BrokerAdapter` ABC keeps the pivot to one adapter — but the FIX layers are real, contained sunk cost, stated plainly. |
 | 2026-10-04 | User | Chose **option B** — hand-rolled JSON transport for the Open API. |
 | 2026-10-04 | Agent | Measured the official SDK rather than assuming: `ctrader-open-api` 0.9.2 hard-pins five deps (`protobuf==3.20.1`, `pyOpenSSL==24.1.0`, `Twisted==24.3.0`, …); installing it downgraded protobuf and **broke `service_identity`**, degrading TLS verification. Repaired the venv. Built `broker/openapi_protocol.py` — **framing-agnostic** (JSON-over-TCP framing is undocumented, so both candidates are supported and tested), a buffering `MessageFramer`, payload types read from the SDK's generated classes, and recursive secret redaction. 40 new tests; suite **202 passing**. Rewrote `scripts/openapi_probe.py` onto the shared protocol layer. Recorded **D-027**. |
+| 2026-10-04 | User | Pointed at the account-authentication docs section. |
+| 2026-10-04 | Agent | Read the docs rather than inferring from the OAuth standard: the token endpoint is **GET with query params**, not POST with a body — both scripts were wrong. URL confirmed. Also found that a refusal can return **HTTP 200 with `errorCode`**. Centralised into `broker/openapi_auth.py` with a GET/POST fallback (the docs contradict themselves between the code exchange and the refresh). 19 tests; 221 passing. Surfaced the **Playground**, which issues a token for your own cTID with no redirect URI or OAuth dance. |
+| 2026-10-04 | User | Added the Playground access + refresh tokens to `.env`. |
+| 2026-10-04 | Agent | First live run: `length` framing decoded an absurd size (2,065,854,561; first byte `0x7B` = `{`) and `newline` found no delimiter in a 73-byte reply. Inspected the raw bytes: **raw concatenated JSON, no delimiter at all**. Implemented `Framing.RAW`. Found and fixed a real bug where a non-object JSON value stalled the parser and silently delayed every message behind it. **THE DECISIVE RUN SUCCEEDED**: application authenticated, account list returned, BlackBull demo identified, TLS 1.3. **V20/V21 ANSWERED.** Noted `permissionScope: 1` = view-only → **V23**. Recorded **D-028**. Suite **234 passing**. |
 
 ---
 

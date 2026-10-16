@@ -101,8 +101,10 @@ def main() -> int:
                         help="OAuth authorisation code to exchange for an access token (valid 1 minute).")
     parser.add_argument("--redirect-uri", default=os.environ.get("OPENAPI_REDIRECT_URI", ""),
                         help="Redirect URI registered for the app (required for the code exchange).")
-    parser.add_argument("--framing", choices=["length", "newline"], default="length",
-                        help="TCP framing. 'length' = 4-byte big-endian prefix (default).")
+    parser.add_argument("--framing", choices=[Framing.RAW, Framing.LENGTH, Framing.NEWLINE],
+                        default=Framing.DEFAULT,
+                        help="TCP framing. 'raw' = concatenated JSON, no delimiter "
+                             "(what cTrader actually does; default).")
     parser.add_argument("--timeout", type=float, default=10.0)
     args = parser.parse_args()
 

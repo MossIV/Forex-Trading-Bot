@@ -1108,3 +1108,82 @@ Twisted transport is not used.
   50.0.2) and the suite re-verified at 202 passing.
 - **Framing remains unverified** until a live connection is possible — that is the first thing the
   probe will settle.
+
+---
+
+## D-028 — ✅ V20/V21 ANSWERED: the cTrader Open API WORKS. Pivot approved.
+
+**Date:** 2026-10-04
+**Status:** Accepted. **The pivot is viable.** FIX is dead for retail; the Open API is not.
+
+### The result
+
+`scripts/openapi_probe.py` authenticated the application and returned the account list:
+
+```json
+{"payloadType": 2150, "payload": {
+    "ctidTraderAccount": [{
+        "brokerTitleShort": "BlackBull Markets",
+        "ctidTraderAccountId": <id>,
+        "isLive": false,
+        "traderLogin": <login>
+    }],
+    "permissionScope": 1
+}}
+```
+
+**Reproducible, on both runs.** The account is the BlackBull demo, `isLive: false`. This is the
+access FIX refused (D-026) and the Open API grants — because the access model is different:
+**user-authorised OAuth via a cTID**, not a broker-provisioned entitlement.
+
+Both endpoints were reached with **TLS 1.3**.
+
+> Account ids are deliberately not committed here. The adapter discovers
+> `ctidTraderAccountId` from this account-list response at runtime, which is the correct design
+> anyway — it is not a constant to hardcode.
+
+### Framing settled empirically — and it matched NEITHER documented candidate
+
+The cTrader docs do not state the JSON-over-TCP framing. Both plausible options were implemented
+and tested, and **both were wrong**:
+
+| Candidate | Evidence against |
+|---|---|
+| `length` (4-byte prefix — what the SDK uses for *protobuf* on 5035) | Decoded a length of **2,065,854,561**; the first byte was `0x7B` = `{` |
+| `newline` | A 73-byte reply contained **no LF and no CR** |
+| **`raw`** — concatenated JSON, no delimiter | ✅ **The actual behaviour.** Objects are framed by parsing them |
+
+`Framing.RAW` is now the default, with `raw_decode` doing whitespace-tolerant framing. The
+framing-agnostic design is what made this a ten-minute discovery instead of a guessing game — the
+probe *said* "the framing assumption is probably wrong" both times rather than hanging.
+
+### A bug this surfaced
+
+A complete-but-non-object JSON value (e.g. a stray array) consumed itself and returned `None`,
+which the parse loop read as "need more bytes" — so it **stalled and silently delayed every
+message behind it**. Fixed with an explicit `_SKIP` sentinel that separates "skip this and keep
+parsing" from "wait for more data". A test pins it.
+
+### The redaction layer earned its place
+
+The account-list response **echoes the access token back**. Without `redact()`, that token would
+have been printed to the terminal and into this transcript on every run. It came out as `***`.
+The same protection applies to `clientSecret`.
+
+### Consequence: GO
+
+1. **Build the Open API adapter.** `broker/openapi_protocol.py` (234 tests total) and
+   `broker/openapi_auth.py` are done; next is the session/client layer and `BrokerAdapter`.
+2. **`permissionScope: 1` is view-only.** The Playground token was issued with the `accounts`
+   scope. **Trading operations will need the `trading` scope** — a re-issue, not a code change.
+   Tracked as **V23**.
+3. **V22 (pivot to IG) is no longer needed.** Kept on file in case Open API access is withdrawn.
+4. The FIX layers (`fix_protocol.py`, `fix_session.py`, ~600 lines, 60 tests) are now definitively
+   unused for live trading. Retained: correct, tested, and only valuable again with a FIX-capable
+   account.
+
+### New verification items
+
+- **V23 — obtain a `trading`-scope token** before any order placement. `accounts` is view-only.
+- **V24 — confirm the demo account is enabled for trading** (not just viewable) once scope is
+  upgraded.
