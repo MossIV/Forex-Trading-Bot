@@ -24,13 +24,23 @@ from core.contracts import Timeframe
 
 
 class FakeSock:
-    """Scripted stand-in for a TLS socket."""
+    """Scripted stand-in for a TLS socket.
 
-    def __init__(self, incoming: bytes = b"", eof_after_drain: bool = False) -> None:
+    ``block_after_drain`` models the behaviour a real socket has and a naive fake
+    does not: once the script is empty, ``recv`` **blocks** for the timeout it was
+    given rather than raising at once. Without this, tests cannot catch a
+    "waits out the whole timeout after the data has arrived" bug — which is exactly
+    the bug that made every live request take 15 seconds.
+    """
+
+    def __init__(self, incoming: bytes = b"", eof_after_drain: bool = False,
+                 block_after_drain: bool = False) -> None:
         self.sent: list[bytes] = []
         self.incoming = bytearray(incoming)
         self.closed = False
         self.eof_after_drain = eof_after_drain
+        self.block_after_drain = block_after_drain
+        self.timeout = 1.0
 
     def sendall(self, data: bytes) -> None:
         self.sent.append(data)
@@ -38,7 +48,10 @@ class FakeSock:
     def recv(self, bufsize: int) -> bytes:
         if not self.incoming:
             if self.eof_after_drain:
-                return b""
+                return b""          # peer closed
+            if self.block_after_drain:
+                import time as _time
+                _time.sleep(self.timeout)   # a real socket blocks for its timeout
             raise socket.timeout()
         chunk = bytes(self.incoming[:bufsize])
         del self.incoming[:bufsize]
@@ -48,7 +61,7 @@ class FakeSock:
         self.closed = True
 
     def settimeout(self, value: float) -> None:
-        pass
+        self.timeout = value
 
 
 def client_with(*server_messages: tuple[int, dict]) -> tuple[OpenApiClient, FakeSock]:
@@ -164,6 +177,29 @@ class TestTransport:
         messages = client.receive(0.2)
         assert [m["payloadType"] for m in messages] == [MorePayload.TRADER_RES]
         assert sock.sent, "a heartbeat should have been sent back"
+
+    def test_a_response_does_not_wait_out_the_full_timeout(self):
+        """Regression: a real socket BLOCKS when idle. Passing the whole remaining
+        budget as the socket timeout made every request wait out the full timeout
+        *after* its data had already arrived — every live call took exactly 15.02s
+        and `authenticate` took 45s.
+
+        The fake blocks like a real socket here, which is what makes this test able
+        to catch the bug at all.
+        """
+        import time
+
+        client, sock = client_with((MorePayload.TRADER_RES, {"trader": {"balance": 1}}))
+        sock.block_after_drain = True
+        client.request_timeout = 5.0
+        client.ctid_trader_account_id = 999
+
+        started = time.monotonic()
+        trader = client.get_trader()
+        elapsed = time.monotonic() - started
+
+        assert trader["balance"] == 1
+        assert elapsed < 1.0, f"took {elapsed:.2f}s; must not wait out the 5s timeout"
 
 
 # --------------------------------------------------------------------------- #

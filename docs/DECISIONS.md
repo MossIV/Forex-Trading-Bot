@@ -1374,3 +1374,65 @@ including one that *guards the guard* (asserting the test envelope is genuinely 
   resampling produces. **Backtest/live parity depends on aligning these**, and a silent offset
   would make a backtested edge unverifiable in live. The Phase 3 backtester must pin a single
   alignment convention.
+
+---
+
+## D-032 — `OpenApiAdapter` built; **G-1 CLOSED**; a serious latency bug found
+
+**Date:** 2026-10-04
+**Status:** Accepted. **G-1's adapter requirement met.** 305 tests passing.
+
+### The result
+
+`scripts/adapter_smoke.py` — a **broker-agnostic** contract test, reusable for any adapter —
+passes every check against the live broker:
+
+| Area | Result |
+|---|---|
+| Interface | is a `BrokerAdapter`, has a name |
+| Connection | `connect()`, `is_connected()`, `health().is_usable` |
+| Account | **balance 1996.06 NZD**, equity, margin 0.00, free margin, margin level |
+| Symbol info | all 6 pairs resolved; **`min_lot` 0.01 on every pair**, step 0.01, contract 100,000 |
+| Per-symbol correctness | USD-quoted digits 5 / pip 0.0001; JPY-cross digits 3 / pip 0.01; **EURJPY max_lot 100 vs 150 elsewhere** |
+| Historical data | H4 99 bars and D1 99 bars, time-ordered, OHLC coherent |
+| Positions / reconciliation | 0 open, clean |
+
+The per-symbol variation (EURJPY's lower `max_lot`) is read from the API rather than assumed —
+exactly what the adapter is supposed to do.
+
+### A serious latency bug, found by timing rather than by failing
+
+The first smoke run hung. Timing each step showed *every* request taking **exactly 15.02s**:
+
+```
+authenticate()  45.01s   (3 x 15s)
+get_symbols()   15.02s
+get_trader()    15.01s
+```
+
+**Cause:** `receive()` was handed the entire remaining budget as the *socket* timeout. A real
+socket **blocks** when idle, so after the response arrived it sat there until the full 15 seconds
+expired. Every request cost 15s and the pipeline would have taken minutes per cycle.
+
+**Fix:** wait the full timeout only for the *first* byte, then a short idle period (0.25s) once
+data has started — which still reassembles a message split across packets.
+
+**After:** 0.5–1.9s per call; the whole connect sequence went from ~135s to ~9s.
+
+**Why the unit tests missed it:** the fake socket raised `socket.timeout` immediately when empty,
+so `receive` returned fast and the blocking behaviour never occurred. The fake now models real
+socket semantics (`block_after_drain`), and a test asserts a response does not wait out the
+timeout. **The lesson generalises: a fake that is kinder than reality hides real bugs.**
+
+### A design flaw fixed in the same pass
+
+`connect()` originally fetched full symbol records for **all 2714 symbols in batches of 100** —
+28 round trips for data needed by six pairs, which is what made the smoke test appear to hang.
+Now: one request for the symbol *index*, and full records loaded **lazily** per symbol (or
+pre-warmed in a single batched call for a known universe).
+
+### Order placement remains unexercised
+
+`submit_order` / `modify_position` / `close_position` are implemented and unit-tested against a
+fake client, but **cannot be run live** — the current token is `permissionScope: 1` (view-only),
+so **V23 (trading scope) is the gate** before the order path is proven.

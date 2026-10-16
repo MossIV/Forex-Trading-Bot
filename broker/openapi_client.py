@@ -222,14 +222,30 @@ class OpenApiClient:
             raise OpenApiConnectionError("not connected")
         self._sock.sendall(frame(encode_message(payload_type, payload), self.framing))
 
-    def receive(self, timeout: float | None = None) -> list[dict[str, Any]]:
-        """Read whatever arrives within ``timeout``; reply to heartbeats."""
+    def receive(self, timeout: float | None = None, idle_timeout: float = 0.25) -> list[dict[str, Any]]:
+        """Read messages, returning shortly after the stream goes quiet.
+
+        A real socket does **not** return immediately when there is nothing to read —
+        it blocks until its timeout expires. Passing the whole remaining budget as
+        the socket timeout therefore made every request wait out the full timeout
+        *after* its data had already arrived (observed: every call took exactly
+        15.02s, and ``authenticate`` took 45s = 3 × 15s).
+
+        So: wait up to the full ``timeout`` for the *first* byte, then only
+        ``idle_timeout`` more once data has started, which still reassembles a
+        message split across packets.
+        """
         if self._sock is None:
             raise OpenApiConnectionError("not connected")
         deadline = time.monotonic() + (timeout if timeout is not None else self.request_timeout)
         out: list[dict[str, Any]] = []
-        while time.monotonic() < deadline:
-            self._sock.settimeout(max(0.05, deadline - time.monotonic()))
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            remaining = deadline - now
+            wait = min(remaining, idle_timeout) if out else remaining
+            self._sock.settimeout(max(0.05, wait))
             try:
                 chunk = self._sock.recv(65536)
             except (socket.timeout, TimeoutError):

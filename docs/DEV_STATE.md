@@ -79,6 +79,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-029** | ✅ **V7 ANSWERED: minimum lot is 0.01** — the D-013 capital plan stands unchanged. **Scope is demo-only (no live money):** tax ruling and the clone/FSP check are **deferred**, not dropped. Open question: Phase 6 as broker-demo trading vs simulated fills. | 2026-10-04 |
 | **D-030** | ✅ **Phase 6 = trade the broker's demo account** (option B). Redirect URI `http://127.0.0.1:8080/callback` registered and matches `.env`. Trading-scope token now required (V23). Demo P&L **does not** demonstrate profitability — idealised fills. | 2026-10-04 |
 | **D-031** | ✅ **Open API client layer built; G-1's live-data requirement MET.** 199 real H4 candles from the broker. **V7 machine-confirmed** via `minVolume/lotSize` = 0.01; **V17** ids resolved; **V25** balance NZD 1,996.06 @ 1:20. Found and fixed a **serious framing bug** (char-vs-byte offsets left 3 stray bytes and killed every later request). Opened **V27** (H4 bar alignment differs from our Yahoo resampling). | 2026-10-04 |
+| **D-032** | ✅ **`OpenApiAdapter` built — G-1 CLOSED.** Full `BrokerAdapter` contract verified live: account, 6/6 symbols with min_lot 0.01, H4+D1 candles, clean reconciliation. Fixed a **15s-per-request latency bug** (socket timeout consumed the whole budget after data had arrived). **V23 (trading scope) is the gate** before the order path can be proven live. | 2026-10-04 |
 
 ---
 
@@ -112,11 +113,12 @@ gate passes.**
   - [x] **Open API session/client layer** (`broker/openapi_client.py`): session, account auth,
         symbol list, trendbars (delta-decoded), spot subscription — **verified live**
   - [x] **Historical data pulled from the REAL broker** — 199 H4 candles (D-031)
-  - [ ] **`OpenApiAdapter`** implementing `BrokerAdapter`
-  - [ ] Spot/trendbar feed wired into the data layer, end-to-end through the adapter *(G-1 final step)*
+  - [x] **`OpenApiAdapter`** implementing `BrokerAdapter` — **verified live** (D-032)
+  - [x] **Adapter contract smoke test** (`scripts/adapter_smoke.py`), broker-agnostic
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
-    *Historical + correlation: ✅ done. Live broker pull: ✅ done (read path). Adapter: ⬜.*
-  - **Test suite: 262 passing.**
+    *Historical ✅, correlation ✅, live broker pull through the adapter ✅ — **G-1 CLOSED**.*
+  - **Test suite: 305 passing.**
+  - *Not yet exercised live:* order placement (needs the `trading` scope — **V23**).
   - *Superseded FIX work, retained but unused for live:* `broker/fix_protocol.py`,
     `broker/fix_session.py`, `scripts/fix_probe.py`, `scripts/fix_reference_probe.py`,
     `scripts/dump_logon.py`.
@@ -326,6 +328,10 @@ Forex-Trading-Bot/
 | 2026-10-04 | User | Registered the redirect URI and chose **option B** for Phase 6 (trade the broker demo). |
 | 2026-10-04 | Agent | Verified the redirect URI matches `.env` exactly. Recorded **D-030**. Built **`broker/openapi_client.py`** (session, account auth, symbols, delta-decoded trendbars, spots) + 26 tests. The tests exposed a **real bug**: `await_message` returned on the first match and discarded the rest of the batch, so a reply arriving in the same TCP read as another was thrown away. Fixed. Then **ran live**: session OK, **199 real H4 candles**, symbol ids resolved, balance read. |
 | 2026-10-04 | Agent | Live run exposed a **second, subtler bug**: a 2714-symbol response left **exactly 3 stray bytes** and killed every later request. Cause: `_take_raw` used a **character** offset from `raw_decode` but deleted **bytes**, so multi-byte UTF-8 characters made them diverge. Proved on the same message — old formula consumed **65** vs **68** bytes. Fixed with byte-offset conversion + 3 regression tests (one guarding the guard, since `ensure_ascii=True` would have made the test vacuous). Also found `fromTimestamp: 0` is unserved and that trendbar requests are **paged** via `hasMore`. **G-1's live-data requirement met.** Recorded **D-031**; opened **V27** (H4 alignment). Suite **262 passing**. |
+| 2026-10-04 | User | Approved building the `OpenApiAdapter`. |
+| 2026-10-04 | Agent | Built **`broker/openapi_adapter.py`** (full `BrokerAdapter` contract: account, symbol info, OHLCV, positions, orders, amend, close) + `scripts/adapter_smoke.py`, a **broker-agnostic** contract test reusable for any adapter. 43 new tests. |
+| 2026-10-04 | Agent | The smoke test hung. Timing each step showed **every request taking exactly 15.02s** (authenticate 45s): `receive()` was given the whole remaining budget as the socket timeout, and a real socket **blocks** when idle — so it waited out the full timeout *after* the data had arrived. Fixed with a short idle period once data starts: 0.5–1.9s per call. The unit tests missed it because the fake socket raised instantly when empty; the fake now models real blocking behaviour, with a test asserting a response does not wait out the timeout. Also fixed a design flaw (connect fetched full records for all 2714 symbols = 28 round trips; now lazy). |
+| 2026-10-04 | Agent | **ADAPTER SMOKE PASSES FULLY against the live broker — G-1 CLOSED.** balance 1996.06 NZD, 6/6 symbols with `min_lot` 0.01, digits/pip correct per pair (EURJPY max_lot 100 vs 150 — read, not assumed), H4 + D1 candles ordered and coherent, clean reconciliation. Recorded **D-032**. Suite **305 passing**. Order placement remains unexercised pending **V23**. |
 
 ---
 
