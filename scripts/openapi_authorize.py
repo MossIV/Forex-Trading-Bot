@@ -154,8 +154,16 @@ def main() -> int:
         except Exception:  # noqa: BLE001 - browser opening is best-effort
             pass
 
-    server = HTTPServer((parsed.hostname, parsed.port), CallbackHandler)
+    try:
+        server = HTTPServer((parsed.hostname, parsed.port), CallbackHandler)
+    except OSError as exc:
+        print(f"  Cannot bind {parsed.hostname}:{parsed.port} -- {exc}")
+        print("  Something else is using that port. Either free it, or register a")
+        print("  different redirect URI in the portal and change OPENAPI_REDIRECT_URI to match.")
+        return 1
+
     server.timeout = args.timeout
+    print(f"  listening on {parsed.hostname}:{parsed.port} ...")
     while not _result:
         server.handle_request()
     server.server_close()
