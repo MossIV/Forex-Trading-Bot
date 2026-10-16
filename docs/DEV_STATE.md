@@ -5,12 +5,13 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 3 — Cost model + backtester** *(in progress)*. Phases 0–2 closed
-(**G-0, G-1, G-2 all passed**). The **cost model is built** (`costs/`) — spread, commission
-per side twice, and swap-as-cash with the triple-swap Wednesday, all from the broker's own
-measured symbol records (D-036). Next: fetch the broker's bar history into the cache
-(**B**), then the bar-replay backtester and the **G-3** hand-computation reconciliation.
-**Open decision: OD-5 (which account type to model).**
+**Current phase:** **Phase 4 — Validation harness** *(next)*. Phases 0–3 closed
+(**G-0, G-1, G-2, G-3 all passed**). Costs, broker bars, the bar-replay engine and the
+hand-computation reconciliation are all done, and spreads are now **measured** (V29) rather
+than assumed. Phase 3's headline finding: **gross +1,181.40 NZD but net NEGATIVE under every
+preset — costs exceed gross by 115–132%**, with swap 40–46% of all costs. So Phase 4 is
+about finding whether *any* configuration survives costs, not confirming one that looks
+promising. **OD-5 stays open: both presets reported, no headline figure.**
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -87,6 +88,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-034** | ✅ **Canonical bar grid = 17:00 America/New_York.** Resolves **V27**. Our H4 resampling matched the broker on **0 of 999** bars; now **788/999**. The broker anchors to the 5pm NY rollover, so the UTC offset moves twice a year on US DST dates — a fixed offset could never work. `core/bar_grid.py` declares it once; `resample_ohlcv` buckets onto it. **Rule: resample only from finer granularity, onto an explicitly anchored grid.** | 2026-10-04 |
 | **D-035** | ✅ **FIXED: silent 100× price error on every JPY pair.** `trendbars_to_candles` divided by `10 ** digits`; cTrader scales trendbar prices by a **fixed 100000**. Right for all 5-digit pairs by coincidence, wrong by 100× for JPY. Caught by D-034's parity check (USDJPY diff showed `15762.77`). **15762.771 → 0.00300** after the fix. An existing test had *encoded* the bug. **Lesson: a self-consistent system cannot detect its own scale errors.** | 2026-10-04 |
 | **D-036** | ✅ **Cost model built — V10 answered by measurement.** No swap table needed: the symbol record carries commission rate/type, `swapLong`/`swapShort`, `swapCalculationType` (PIPS), `swapRollover3Days` (**3 = Wednesday**) and `swapTime`. Also carries `scheduleTimeZone = America/New_York` with `startSecond = 61200` (17:00) — **independent confirmation of D-034**. Found the demo's commission config matches **no published account** (EURUSD $2.50/lot, other five $0) → **no default account preset**; OD-5 needs a decision. Caught a base-vs-quote currency bug in my own new code. 489 tests. | 2026-10-04 |
+| **D-038** | ✅ **Phase 3 complete — G-3 PASSED.** Bar-replay engine + hand-computed reconciliation (`|net - (gross - costs)|` = **0.00e+00** across 4,742 trades). Spreads **measured** from the live spot feed — spot prices use the same fixed ×100000 scale (D-035 again). FX conversion **derived** from broker quotes, not invented. Found a **swap sign bug** via the hand computation. **Headline: gross +1,181.40 NZD but net NEGATIVE under all three presets** — costs 115–132% of gross, swap 40–46% of costs. 531 tests. | 2026-10-04 |
 | **D-037** | ✅ **OD-5 decided (report both presets, no default); B done; cache provenance fixed.** Broker history now feeds the cache: **H4 8,492–8,508 bars/pair back to 2021-04-16, D1 ~6,050 back to 2005-01-01, off-grid 0** — so grid parity is **structural**, no resampling in the loop. Found the cache was **mixing two bar grids** (1,265 stale Yahoo D1 bars merged with the broker's) → added a `source` column with quarantine migration. Found **two kinds of gap**: market holidays (checker limitation, V31) and a genuine symbol-independent **13-day H4 archive hole** in Apr 2023 (V30). 502 tests. | 2026-10-04 |
 
 ---
@@ -136,9 +138,13 @@ gate passes.**
   - The gate is enforced *structurally*: the `Signal` contract refuses to construct a
     directional signal lacking SL/TP, so a strategy cannot emit one at all.
   - **Test suite: 395 passing.** Recorded **D-033**.
-- [ ] **Phase 3 — Cost model + backtester**: spread/commission/swap modelled.
-  - **Gate G-3:** backtest P&L reconciles against a hand-computed trade; triple-swap
-    Wednesday modelled.
+- [x] **Phase 3 — Cost model + backtester**: spread/commission/swap modelled from the
+  broker's own symbol records; bars replayed from the broker's own H4 history.
+  - **Gate G-3 ✅ PASSED** — a hand-computed trade reconciles line by line, and across
+    **4,742 real trades** `|net - (gross - spread - commission - swap)|` is **0.00e+00**.
+  - Triple-swap Wednesday exercised on real held-over trades.
+  - **Finding: gross +1,181.40 NZD, net NEGATIVE on every preset** (costs 115–132% of
+    gross; swap 40–46% of all costs). **531 tests.** Recorded **D-038**.
 - [ ] **Phase 4 — Validation harness**: purged walk-forward, CPCV, PBO, DSR, SPA, Monte
   Carlo, trial ledger.
   - **Gate G-4:** harness **fails** a deliberately overfit control strategy.
@@ -193,7 +199,7 @@ Phase 1a (credential-free) is **complete**, and live Open API access is **confir
 | **V26** | **Does the demo model slippage or requotes?** | Demo fills are typically idealised, so results **overstate live performance**. Any demo P&L needs that discount stated. |
 | **V27** | ✅ **ANSWERED (D-034)** — the grid is anchored at **17:00 America/New_York** (the 5pm FX rollover); the UTC hours move twice a year on **US DST dates**. Measured agreement: **0/999 → 788/999**. `core/bar_grid.py` is now the single anchor. | — |
 | **V28** | **Is the ORDER-price scale (``10 ** digits``) actually right?** | The same class of assumption just proved **wrong** for trendbars (D-035: fixed 100000, not ``10 ** digits``). Order prices cannot be checked until a `trading` token exists (V23). **Verify against a real fill**, do not assume the docs — the failure mode is silent and looks plausible. |
-| **V29** | **Modeled spreads are assumptions, not measurements.** | Current values come from BlackBull's published "spreads from" figures and third-party observations. The broker's live spot feed (`subscribe_spots`) can **measure** real bid/ask. Do this before any edge claim rests on the spread. |
+| **V29** | ✅ **ANSWERED (D-038)** — spreads **measured** from the live spot feed via `scripts/measure_spread.py`: EURUSD 1.10, GBPUSD 1.20, USDJPY 1.20, AUDUSD 1.20, USDCAD 1.30, EURJPY 1.60. My `ecn_standard` guesses were within 0.1 pip; my `demo_measured` guesses were **4× wrong**. Caveats: a *spot reading*, not a session profile, and ECN Prime's raw spreads remain assumed. | — |
 | **V30** | **Enumerate the broker's H4 archive gaps.** | An identical 13-day hole on **all six pairs** (2023-04-04 → 2023-04-18, 79 bars), plus a second on GBPUSD (2023-04-25 → 2023-05-08). Symbol-independent, so it is an archive property, not market closure. **No position may span one and no walk-forward split may cross one.** |
 | **V31** | **Market-holiday calendar for the integrity checker.** | D1's "unexpected" gaps cluster on 25–26 Dec, 1 Jan and Thanksgiving — real holidays the checker has no calendar for. Counting them as faults trains the reader to ignore the number. |
 
@@ -363,6 +369,11 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | **Caught a currency bug in my own new code before it ran**: I read `measurementUnits` as the quote currency, but it is the **base** (EUR for EURUSD, USD for USDJPY), so every EURUSD cost would have been denominated in EUR. The rule already existed in the adapter and my new code duplicated it *and got it wrong*. Extracted `core/pairs.split_pair`, used it in both, and added a cross-check that refuses to guess when the pair name and `measurementUnits` disagree. |
 | 2026-10-04 | Agent | Found the demo's commission config **matches no published BlackBull account** — EURUSD at $2.50/lot/side and the other five pairs at **zero**, while the published schedules are "no commission" (ECN Standard) or "$3.00/side" (ECN Prime). Five zero-commission FX pairs is not a product anyone sells, so the demo record looks **partially configured**. Therefore `CostModel` has **no default preset**; one of four must be named explicitly. Raised as **OD-5**. |
 | 2026-10-04 | Agent | Re-quantified R-4.2 with our own rates: a 5-night EURUSD long incl. a tripled Wednesday costs **≈7.1×** its spread+commission (cited as ~8×). Direction confirmed, magnitude close — but recorded as broker- and account-specific rather than universal. Opened **V29** (spreads are modelled assumptions, calibratable from the broker's live spot feed). Recorded **D-036**. Suite **489 passing**. |
+| 2026-10-04 | User | Chose: build the backtester **and** measure the spreads in the same pass, rather than one or the other. |
+| 2026-10-04 | Agent | Built **`scripts/measure_spread.py`** against the broker's live spot feed. Probed before coding: **spot prices use the same fixed ×100000 scale as trendbars** (D-035), so USDJPY bid reads `15788000` = 157.88 — `10 ** digits` would have repeated the identical 100× error. Measured medians: EURUSD 1.10, GBPUSD 1.20, USDJPY 1.20, AUDUSD 1.20, USDCAD 1.30, EURJPY 1.60. My `ecn_standard` guesses were within 0.1 pip; my `demo_measured` guesses were **4× wrong** (0.2–0.7 vs 1.1–1.6). Recorded as a *spot reading*, not a session profile. **V29 answered.** |
+| 2026-10-04 | Agent | Built **`backtest/`** — bar replay, bid/ask fills, spread + commission + swap, trade record. Two conventions chosen to be pessimistic: intrabar ambiguity **resolves to the stop**, and a round trip crosses the spread **once**. Sizing is an explicit placeholder for Phase 5. |
+| 2026-10-04 | Agent | **G-3 PASSED.** A hand-computed EURUSD trade reconciles line by line, and across **4,742 real trades** `|net - (gross - spread - commission - swap)|` is **0.00e+00** on every preset. The hand computation earned its keep by exposing a **sign bug**: `swap_cost` returns a signed cashflow, and subtracting it *added* the cost, turning a losing trade into `+134.85`. Fixed by making all three cost lines read uniformly (positive = money out), so a swap credit cannot flip sign and inflate results. |
+| 2026-10-04 | Agent | **Ran it over 5.5 years of the broker's own bars.** Gross **+1,181.40 NZD** but **net NEGATIVE under every preset**: −306.78 (ecn_standard), −174.94 (ecn_prime), −379.21 (demo_measured). **Costs exceed gross by 115–132%, and swap is 40–46% of all costs** on 3,656 of 4,742 trades held overnight — R-4.2's warning borne out across a whole book rather than one trade. FX conversion **derived** from the broker's own quotes (NZDUSD as a never-traded reference), refusing to substitute an assumed rate. Recorded **D-038**. Suite **531 passing**. |
 | 2026-10-04 | User | OD-5 answered: **"Run both, no headline default — report the two side by side."** The live account type is currently undecided. |
 | 2026-10-04 | Agent | Built **B** (`scripts/fetch_broker_history.py`): the broker's own trendbars into the local cache. **H4 8,492–8,508 bars per pair back to 2021-04-16** (server cap, ~5.5y) and **D1 ~6,050 back to 2005-01-01** — with the D1 archive actually reaching 1989, floored because pre-1999 "EURUSD" cannot be a real rate. **Off-grid 0 on every series**, so D-034's grid parity is now **structural**: there is no resampling step in the loop at all. |
 | 2026-10-04 | Agent | **The first B run exposed cache contamination.** `written 6061, cached 7326` for EURUSD D1 — the extra **1,265 bars were stale Yahoo D1 bars at 23:00 UTC** coexisting with the broker's at 21:00/22:00, because the key `(symbol, timeframe, ts)` treats them as different rows and `read()` merged them into one series carrying **two different bar grids**. The off-grid count confirmed it exactly: 1,265. Added a `source` column keyed into the primary key, defaulted reads to `broker`, and wrote a migration that preserves old rows as `legacy-unattributed` — visible to `sources()` but **never returned by a default read**. Without that, a backtest would have silently replayed two grids as one. |

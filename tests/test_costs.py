@@ -203,23 +203,24 @@ class TestFxRates:
 
 class TestSpread:
     def test_eurusd_round_trip_spread_in_account_currency(self):
-        # 1.0 pip x 10 USD/pip/lot x 1 lot = 10 USD ; x 1.70 = 17.00 NZD
-        assert model("ecn_standard").spread_cost("EURUSD", 1.0) == pytest.approx(17.00)
+        # MEASURED spread 1.10 pips (V29): 1.10 x 10 USD/pip/lot x 1 lot = 11.00 USD
+        # x 1.70 = 18.70 NZD
+        assert model("ecn_standard").spread_cost("EURUSD", 1.0) == pytest.approx(18.70)
 
     def test_a_round_trip_crosses_the_spread_once_not_twice(self):
         # The half-spread is paid on entry and the other half on exit — together ONE
         # full spread. Charging two full spreads is a common, quiet double-count.
         m = model("ecn_standard")
-        assert m.spread_cost_native("EURUSD", 1.0) == pytest.approx(10.0)
-        assert m.spread_cost_native("EURUSD", 1.0) != pytest.approx(20.0)
+        assert m.spread_cost_native("EURUSD", 1.0) == pytest.approx(11.0)
+        assert m.spread_cost_native("EURUSD", 1.0) != pytest.approx(22.0)
 
     def test_scales_with_size(self):
-        assert model().spread_cost_native("EURUSD", 0.5) == pytest.approx(5.0)
+        assert model().spread_cost_native("EURUSD", 0.5) == pytest.approx(5.50)
 
     def test_usdjpy_spread_uses_the_yen_pip_value(self):
-        # ecn_standard USDJPY = 1.1 pips x 1,000 JPY/pip x 1 lot = 1,100 JPY
-        # x 0.0110 = 12.10 NZD
-        assert model("ecn_standard").spread_cost("USDJPY", 1.0) == pytest.approx(12.10)
+        # MEASURED USDJPY spread 1.20 pips: 1.20 x 1,000 JPY/pip x 1 lot = 1,200 JPY
+        # x 0.0110 = 13.20 NZD
+        assert model("ecn_standard").spread_cost("USDJPY", 1.0) == pytest.approx(13.20)
 
     def test_override_wins_over_the_preset(self):
         m = model("ecn_standard", spread_override={"EURUSD": 2.5})
@@ -334,20 +335,20 @@ class TestSwap:
         weekdays = [0, 1, 2, 3, 4]
 
         # All three in the ACCOUNT currency (NZD), so the ratio is unit-free.
-        # demo measured: raw spread 0.2 pips -> 0.2 x 10 USD = 2.00 USD -> x1.70 = 3.40 NZD
-        #                commission 2.50 USD/lot/side -> 5.00 USD round trip -> 8.50 NZD
-        #                swap -0.71 x 10 x 7 night-units = -49.70 USD -> -84.49 NZD
+        # measured spread 1.10 pips -> 1.10 x 10 USD = 11.00 USD -> x1.70 = 18.70 NZD
+        # commission 2.50 USD/lot/side -> 5.00 USD round trip -> 8.50 NZD
+        # swap -0.71 x 10 x 7 night-units = -49.70 USD -> -84.49 NZD
         spread = m.spread_cost("EURUSD", 1.0)
         commission = m.commission_round_trip("EURUSD", 1.0, 100_000)
         swap = abs(m.swap_cost("EURUSD", 1.0, is_long=True, weekdays=weekdays))
 
-        assert spread == pytest.approx(3.40)
+        assert spread == pytest.approx(18.70)
         assert commission == pytest.approx(8.50)
         assert swap == pytest.approx(84.49)
 
         other = spread + commission
-        assert other == pytest.approx(11.90)
-        assert swap / other == pytest.approx(7.10, abs=0.02)
+        assert other == pytest.approx(27.20)
+        assert swap / other == pytest.approx(3.11, abs=0.02)
         assert swap > 2 * other, "swap must dominate, or R-4.2's warning is unfounded"
 
 

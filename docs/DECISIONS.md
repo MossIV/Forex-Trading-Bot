@@ -1785,3 +1785,112 @@ no position may span one, and no walk-forward split may cross one. A trade held 
 
 Opened as **V30** (enumerate the archive gaps) and **V31** (holiday calendar for the
 integrity checker, so real holiday gaps stop being reported as faults).
+
+---
+
+## D-038 — Phase 3 complete: **G-3 PASSED**, and costs exceed gross
+
+**Date:** 2026-10-04
+**Status:** Accepted. Phase 3 closed. 531 tests passing.
+
+### G-3 — the gate
+
+A hand-computed trade reconciles **line by line** against the engine:
+
+```
+EURUSD, 1 lot, LONG
+  entry mid 1.10000, spread 2.0 pips -> half = 0.00010
+  entry fill (ask)        1.10000 + 0.00010 = 1.10010
+  target mid              1.11000
+  exit fill (bid)         1.11000 - 0.00010 = 1.10990
+
+  units        = 100,000 per lot x 1 lot           = 100,000
+  gross        = (1.11000 - 1.10000) x 100,000     = 1,000.00 USD  -> 1,500.00 NZD
+  spread       = 2.0 pips x 10.0 USD/pip x 1 lot   =    20.00 USD  ->    30.00 NZD
+  commission   = 2.0 USD/lot/side x 2 sides        =     4.00 USD  ->     6.00 NZD
+  swap         = no rollover crossed               =     0.00
+  net                                                              = 1,464.00 NZD
+```
+
+And over **4,742 real trades**, `|net - (gross - spread - commission - swap)|` is
+**0.00e+00** — exactly zero, on every preset.
+
+### Two engine conventions chosen to be pessimistic
+
+- **Intrabar ambiguity resolves to the STOP.** When one H4 bar touches both the stop and
+  the target we cannot know which came first. Assuming the target flatters every result;
+  the stop is taken. This is the single largest honesty lever in a bar-based backtest.
+- **A round trip crosses the spread once.** Entry fills at the ask, exit at the bid, and
+  together those cost one full spread — not two.
+
+### The result: gross is positive, net is negative, under every preset
+
+```
+5.5 years, 6 pairs, 4,742 trades, 0.01 lots, 1,700 NZD
+
+preset           gross        costs        net     swap share of costs
+ecn_standard    +1,181.40    1,488.19    -306.78        42.0%
+ecn_prime       +1,181.40    1,356.34    -174.94        46.0%
+demo_measured   +1,181.40    1,560.61    -379.21        40.0%
+```
+
+**Costs exceed gross P&L by 115–132%.** The strategies produce a real positive gross and
+are still net-losing, which is precisely the mechanism the research described and the
+reason R-4.1 and R-4.2 exist.
+
+**Swap is 40–46% of all costs**, on 3,656 of 4,742 trades held overnight. R-4.2's warning
+was that a carry-negative EURUSD hold costs ~8× its spread+commission; across the whole
+book, carry is not a footnote — it is **the largest single cost after spread**.
+
+This is *not* a failure of the engine. Phase 2's strategies are reference implementations
+whose entire job was to prove the interface; nothing has yet filtered for cost, session,
+regime or turnover. What it does establish is that **no unfiltered H4 strategy from this
+starting point survives costs**, so Phase 4 must be about finding whether any
+configuration does — not about confirming one that looks promising.
+
+### Spreads are now measured, not invented (V29)
+
+`scripts/measure_spread.py` reads the broker's live spot feed:
+
+| pair | measured median | my earlier guess |
+|---|---|---|
+| EURUSD | 1.10 | 1.0 |
+| GBPUSD | 1.20 | 1.2 |
+| USDJPY | 1.20 | 1.1 |
+| AUDUSD | 1.20 | 1.2 |
+| USDCAD | 1.30 | 1.4 |
+| EURJPY | 1.60 | 1.5 |
+
+The `ecn_standard` guesses were within 0.1 pip on five of six. But my `demo_measured`
+guesses were **wrong by ~4×** (0.2–0.7 vs the actual 1.1–1.6) — caught only by measuring.
+
+**Spot prices use the same fixed ×100000 scale as trendbars** (D-035 again). USDJPY bid
+arrives as `15788000` = 157.88. Using `10 ** digits` here would have repeated the exact
+100× error on every JPY pair.
+
+Two caveats recorded in the code: this is a **spot reading, not a session profile** (the
+window was calm, so it is a floor on typical cost), and **ECN Prime's raw spreads remain
+assumed** — a spread-only demo cannot show them.
+
+### FX conversion is derived, not assumed
+
+The account is NZD while every pair quotes in USD/JPY/CAD. Rates are derived from the
+broker's own quotes (`NZD per USD = 1.7687` at time of run), including NZDUSD as a
+reference symbol that is never traded. `derive_fx_rates` refuses to run without NZDUSD
+rather than substituting an assumed rate, which would silently scale every P&L figure.
+
+### A sign bug, found by the hand computation
+
+`CostModel.swap_cost` returns a signed cashflow (negative = money out). The engine
+subtracted it, which *added* the cost and turned a losing trade into `+134.85`. Fixed by
+negating it, so that on a `Trade` **all three cost lines read the same way — positive is
+money out** — and a swap *credit* (a USDJPY long earns) cannot arrive with the opposite
+sign and inflate results. The G-3 hand computation is what exposed it: the identity held
+for spread and commission but not for swap.
+
+### What is explicitly NOT proven
+
+Sizing is a fixed placeholder (Phase 5 owns it). Slippage is not modelled at all (V26),
+so every figure is an **upper bound**. No walk-forward, no out-of-sample split, no CPCV,
+no deflated Sharpe — none exist until Phase 4. The April 2023 archive hole is skipped as
+an entry point rather than scored.

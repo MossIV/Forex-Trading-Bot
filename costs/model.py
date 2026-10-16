@@ -105,35 +105,50 @@ class AccountPreset:
         return float(self.spread_pips[symbol])
 
 
-#: Modelled spreads, in pips. These are **assumptions**, drawn from BlackBull's published
-#: "spreads from" figures and third-party measurements of typical conditions — not from
-#: our own data. They are expected to be calibrated against the broker's live spot feed
-#: (``scripts/measure_spread.py``) before any edge claim rests on them.
-_TYPICAL_SPREADS = {
-    "EURUSD": 1.0, "GBPUSD": 1.2, "USDJPY": 1.1,
-    "AUDUSD": 1.2, "USDCAD": 1.4, "EURJPY": 1.5,
+#: Spreads MEASURED from the broker's live spot feed (V29), median over a 150s sample.
+#: Converts the cost model's largest assumption into a measurement.
+#:
+#: MEASURED 2026-10-16 05:32 UTC on the demo. Caveats that matter:
+#:
+#:   * It is a SPOT READING, not a session profile. Spreads widen at rollover, around
+#:     news and at the weekly open — R-4.4 exists for exactly that reason.
+#:   * This window was CALM: p10 == median == p90 within 0.1 pip. It is therefore better
+#:     read as a FLOOR on typical cost than as a representative average.
+#:   * It measures the demo, which is a spread-only configuration (~zero commission).
+#:
+#: Before any edge claim rests on these, sample across a full week.
+_MEASURED_SPREADS = {
+    "EURUSD": 1.10, "GBPUSD": 1.20, "USDJPY": 1.20,
+    "AUDUSD": 1.20, "USDCAD": 1.30, "EURJPY": 1.60,
 }
 
-_RAW_SPREADS = {
-    "EURUSD": 0.2, "GBPUSD": 0.4, "USDJPY": 0.3,
-    "AUDUSD": 0.4, "USDCAD": 0.6, "EURJPY": 0.7,
-}
-
+#: Raw-spread account spreads. **Still ASSUMED** — and measurably so: the demo is a
+#: spread-only configuration, so an ECN Prime-style raw spread cannot be observed from
+#: it at all (that account's cost sits in the commission instead). Third-party reviews
+#: describe EURUSD raw spreads averaging ~0.16 pips, which these follow. Treat with more
+#: suspicion than the measured set above.
 _RAW_SPREADS_WITH_COMMISSION = {
     "EURUSD": 0.16, "GBPUSD": 0.30, "USDJPY": 0.25,
     "AUDUSD": 0.30, "USDCAD": 0.50, "EURJPY": 0.60,
 }
 
+
 PRESETS: dict[str, AccountPreset] = {
     "ecn_standard": AccountPreset(
         name="ecn_standard",
-        description="BlackBull ECN Standard: no commission on FX, cost is all in the spread.",
+        description=(
+            "BlackBull ECN Standard: no commission on FX, cost is all in the spread. "
+            "Spreads here are MEASURED (V29) and the demo behaves like this account."
+        ),
         commission_per_lot_per_side=0.0,
-        spread_pips=_TYPICAL_SPREADS,
+        spread_pips=_MEASURED_SPREADS,
     ),
     "ecn_prime": AccountPreset(
         name="ecn_prime",
-        description="BlackBull ECN Prime: raw spread plus US$3.00 per lot per side.",
+        description=(
+            "BlackBull ECN Prime: raw spread plus US$3.00 per lot per side. Spreads are "
+            "ASSUMED — a raw-spread account cannot be measured from a spread-only demo."
+        ),
         commission_per_lot_per_side=3.0,
         spread_pips=_RAW_SPREADS_WITH_COMMISSION,
     ),
@@ -146,13 +161,14 @@ PRESETS: dict[str, AccountPreset] = {
     "demo_measured": AccountPreset(
         name="demo_measured",
         description=(
-            "The demo account's OWN symbol records, unmodified. NOTE: measured, only "
-            "EURUSD carries a commission rate (US$2.50/lot/side) and the other five are "
-            "zero — which matches no published BlackBull account, so this configuration "
-            "looks incomplete. Use for backtest/demo parity, not for edge claims."
+            "The demo as it actually is: MEASURED spreads (V29) plus the demo's own "
+            "symbol-record commission. NOTE the commission is only present on EURUSD "
+            "($2.50/lot/side); the other five are zero, which matches no published "
+            "BlackBull account, so the record looks partially configured. Use for "
+            "backtest/demo parity, not for edge claims."
         ),
         commission_per_lot_per_side=None,
-        spread_pips=_RAW_SPREADS,
+        spread_pips=_MEASURED_SPREADS,
     ),
 }
 

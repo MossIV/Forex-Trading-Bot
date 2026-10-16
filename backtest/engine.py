@@ -1,0 +1,378 @@
+"""Bar-replay backtester — Phase 3's engine, and the thing G-3 has to prove.
+
+**What this is, precisely:** a replay loop that walks the broker's own bars, asks a
+strategy what it would do, sizes the position, fills at bid/ask, applies spread +
+commission + swap, and records the result. It proves the *arithmetic*.
+
+**What this deliberately is NOT:** a validation harness. Purged walk-forward, CPCV, PBO
+and deflated Sharpe are Phase 4. Numbers out of this engine are not evidence of edge and
+must not be read as such (D-001: the prior project's headline Sharpe was an artefact).
+
+Two conventions that decide whether results are honest, both chosen to be pessimistic:
+
+* **Intrabar ambiguity resolves to the STOP.** When one bar touches both the stop and
+  the target, we cannot know from H4 data which came first. Assuming the target flatters
+  every result, so the stop is taken. This is the single largest honesty lever in a
+  bar-based backtest.
+* **A round trip crosses the spread ONCE.** Entry fills at the ask and exit at the bid,
+  which together cost exactly one full spread — not two. Charging both sides is a common
+  and quiet double-count.
+
+Sizing is a **placeholder**. The risk manager (Phase 5) owns position sizing, correlated
+heat and the kill switch; until it exists this uses a fixed lot size so that Phase 3's
+numbers measure the engine rather than a made-up sizing rule.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Callable, Iterable, Mapping, Sequence
+
+from core.contracts import Candle, Direction, Signal, Timeframe
+from costs.model import CostModel, FxRates
+from costs.symbol_costs import SymbolCosts
+from strategies.base import Strategy
+
+__all__ = [
+    "BacktestConfig",
+    "Trade",
+    "BacktestResult",
+    "run_backtest",
+    "FixedLotSizing",
+]
+
+#: A gap longer than this is an archive hole or a holiday, not a market move. Trades
+#: spanning one are recorded as suspect rather than silently scored (V30).
+SUSPECT_GAP_HOURS = 60
+
+
+@dataclass(frozen=True)
+class BacktestConfig:
+    """Everything the engine needs that is not a strategy or a cost model."""
+
+    initial_balance: float = 1700.0
+    #: Lot size per trade. A PLACEHOLDER — Phase 5's risk manager replaces this.
+    fixed_lots: float = 0.01
+    #: Refuse to open a trade whose stop is tighter than this many pips (a sanity rail,
+    #: not risk management: a 0-pip stop produces an infinite position size).
+    min_stop_pips: float = 1.0
+    #: Skip a signal entirely if the bar-to-bar gap exceeds this (archival holes).
+    max_entry_gap_hours: float = SUSPECT_GAP_HOURS
+
+
+@dataclass
+class Trade:
+    """One completed round trip, with every cost component visible."""
+
+    symbol: str
+    strategy_id: str
+    direction: Direction
+    lots: float
+    entry_time: datetime
+    entry_mid: float
+    entry_fill: float
+    exit_time: datetime
+    exit_mid: float
+    exit_fill: float
+    stop_mid: float
+    target_mid: float
+    exit_reason: str                    # 'stop' | 'target' | 'end'
+    nights_held: list[int]              # Python weekdays, one per night
+    #: Cost lines. All three read the same way: **positive is money out, negative is
+    #: money in**, so `net = gross - spread - commission - swap` holds uniformly and a
+    #: swap credit cannot flip sign relative to the others.
+    gross: float
+    spread: float
+    commission: float
+    swap: float
+    net: float
+
+    def describe(self) -> str:
+        sign = "+" if self.net >= 0 else ""
+        return (
+            f"{self.entry_time:%Y-%m-%d %H:%M} {self.symbol:<7} "
+            f"{self.direction.value:<5} {self.lots:>5.2f} lots  "
+            f"{self.entry_fill:.5f} -> {self.exit_fill:.5f} ({self.exit_reason:<6}) "
+            f"net {sign}{self.net:>8.2f}"
+        )
+
+
+@dataclass
+class BacktestResult:
+    preset: str
+    trades: list[Trade] = field(default_factory=list)
+    balance_curve: list[tuple[datetime, float]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    bars_replayed: int = 0
+    signals_seen: int = 0
+    signals_skipped_in_position: int = 0
+
+    # ------------------------------------------------------------------ #
+    # Metrics
+    # ------------------------------------------------------------------ #
+
+    @property
+    def net(self) -> float:
+        return sum(t.net for t in self.trades)
+
+    @property
+    def gross(self) -> float:
+        return sum(t.gross for t in self.trades)
+
+    @property
+    def costs(self) -> float:
+        return sum(t.spread + t.commission + t.swap for t in self.trades)
+
+    @property
+    def wins(self) -> int:
+        return sum(1 for t in self.trades if t.net > 0)
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / len(self.trades) if self.trades else float("nan")
+
+    @property
+    def final_balance(self) -> float:
+        return self.balance_curve[-1][1] if self.balance_curve else float("nan")
+
+    def summary(self) -> str:
+        if not self.trades:
+            return (f"{self.preset}: no trades ({self.bars_replayed} bars, "
+                    f"{self.signals_seen} signals)")
+        return (
+            f"{self.preset:<14} trades={len(self.trades):<5} "
+            f"win={self.win_rate:>5.1%}  gross={self.gross:>9.2f}  "
+            f"costs={self.costs:>8.2f}  net={self.net:>9.2f}"
+        )
+
+
+#: Sizing is injectable so Phase 5 can drop the risk manager in without touching the engine.
+Sizing = Callable[[Signal, Candle, SymbolCosts, float], float]
+
+
+def FixedLotSizing(lots: float) -> Sizing:      # noqa: N802 — reads as a constructor
+    """The Phase 3 placeholder: every trade is the same size."""
+    def sizing(signal: Signal, candle: Candle, costs: SymbolCosts, equity: float) -> float:
+        return lots
+
+    return sizing
+
+
+def _nights_between(entry: datetime, exit: datetime, swap_minutes_utc: int) -> list[int]:
+    """Every swap rollover the position is held across, as Python weekdays.
+
+    Identified by the **rollover instant**, not by counting days: the broker charges at
+    ``swapTime`` (minutes past UTC midnight, measured as 1260 = 21:00 UTC), so a night is
+    the rollover that falls strictly after entry and no later than exit. Which weekday
+    that lands on is what decides whether the triple multiplier applies — getting this
+    wrong moves the tripled night to the wrong day while still producing a plausible total.
+    """
+    from datetime import timedelta
+
+    if exit <= entry:
+        return []
+    midnight = entry.replace(hour=0, minute=0, second=0, microsecond=0)
+    cursor = midnight + timedelta(minutes=swap_minutes_utc)
+    if cursor <= entry:
+        cursor += timedelta(days=1)
+    nights: list[int] = []
+    while cursor <= exit:
+        nights.append(cursor.weekday())
+        cursor += timedelta(days=1)
+    return nights
+
+
+def run_backtest(
+    candles_by_symbol: Mapping[str, Sequence[Candle]],
+    strategy: Strategy,
+    costs: CostModel,
+    config: BacktestConfig | None = None,
+    *,
+    sizing: Sizing | None = None,
+    fx: FxRates | None = None,
+) -> BacktestResult:
+    """Replay bars and simulate fills. One position per symbol at a time."""
+    config = config or BacktestConfig()
+    sizing = sizing or FixedLotSizing(config.fixed_lots)
+    fx = fx or costs.fx
+    result = BacktestResult(preset=costs.preset.name)
+    balance = config.initial_balance
+
+    for symbol in sorted(candles_by_symbol):
+        bars = list(candles_by_symbol[symbol])
+        if symbol not in costs.symbols:
+            result.warnings.append(f"{symbol}: no cost parameters; skipped entirely")
+            continue
+        symbol_costs = costs.symbols[symbol]
+        required = strategy.get_required_history_length()
+
+        open_trade: dict | None = None
+
+        for index in range(len(bars)):
+            bar = bars[index]
+            result.bars_replayed += 1
+
+            # ---- manage an open position ---------------------------------- #
+            if open_trade is not None:
+                hit_stop, hit_target = _touches(bar, open_trade)
+                if hit_stop or hit_target:
+                    # Pessimistic: if BOTH are touched on the same bar, take the stop.
+                    reason = "stop" if hit_stop else "target"
+                    exit_mid = open_trade["stop_mid"] if hit_stop else open_trade["target_mid"]
+                    _close_trade(open_trade, bar, exit_mid, reason, costs, fx, result)
+                    balance += open_trade["trade"].net
+                    result.balance_curve.append((bar.timestamp, balance))
+                    open_trade = None
+
+            # ---- look for a new entry ------------------------------------- #
+            if open_trade is not None:
+                continue
+            if index < required - 1:
+                continue
+            history = bars[: index + 1]
+
+            if index > 0:
+                gap_hours = (bar.timestamp - bars[index - 1].timestamp).total_seconds() / 3600
+                if gap_hours > config.max_entry_gap_hours:
+                    continue        # archival hole / holiday: do not enter across it
+
+            signals = strategy.on_bar(bar, history)
+            result.signals_seen += len(signals)
+            if not signals:
+                continue
+
+            signal = signals[0]
+            if signal.direction not in (Direction.LONG, Direction.SHORT):
+                continue
+            if signal.suggested_sl is None or signal.suggested_tp is None:
+                result.warnings.append(
+                    f"{symbol} {bar.timestamp:%Y-%m-%d}: signal without SL/TP; skipped"
+                )
+                continue
+
+            stop_pips = abs(bar.close - signal.suggested_sl) / symbol_costs.pip_size
+            if stop_pips < config.min_stop_pips:
+                result.warnings.append(
+                    f"{symbol} {bar.timestamp:%Y-%m-%d}: stop {stop_pips:.2f} pips is "
+                    f"tighter than min_stop_pips; skipped"
+                )
+                continue
+
+            lots = sizing(signal, bar, symbol_costs, balance)
+            if lots <= 0:
+                continue
+
+            half_spread = costs.spread_pips(symbol) * symbol_costs.pip_size / 2.0
+            is_long = signal.direction is Direction.LONG
+            entry_fill = bar.close + half_spread if is_long else bar.close - half_spread
+            open_trade = {
+                "signal": signal,
+                "is_long": is_long,
+                "lots": lots,
+                "entry_time": bar.timestamp,
+                "entry_mid": bar.close,
+                "entry_fill": entry_fill,
+                "stop_mid": signal.suggested_sl,
+                "target_mid": signal.suggested_tp,
+                "half_spread": half_spread,
+            }
+
+        # ---- close anything still open at the end of the series ----------- #
+        if open_trade is not None and bars:
+            last = bars[-1]
+            _close_trade(open_trade, last, last.close, "end", costs, fx, result)
+            balance += open_trade["trade"].net
+            result.balance_curve.append((last.timestamp, balance))
+
+    return result
+
+
+def _touches(bar: Candle, state: dict) -> tuple[bool, bool]:
+    """Which of the stop and target this bar reached."""
+    if state["is_long"]:
+        return bar.low <= state["stop_mid"], bar.high >= state["target_mid"]
+    return bar.high >= state["stop_mid"], bar.low <= state["target_mid"]
+
+
+def _close_trade(
+    state: dict,
+    bar: Candle,
+    exit_mid: float,
+    reason: str,
+    costs: CostModel,
+    fx: FxRates,
+    result: BacktestResult,
+) -> None:
+    """Compute the full P&L breakdown and append the trade.
+
+    The arithmetic, spelled out so it can be checked by hand (G-3):
+
+        gross_quote = (exit_mid - entry_mid) * base_units_per_lot * lots     [long]
+        spread      = spread_pips * pip_value_per_lot * lots
+        net         = fx(gross_quote) - fx(spread) - commission - swap
+
+    Entry fills at the ask and exit at the bid, so the two fills differ from the mids by
+    exactly one full spread — which is why `spread` is subtracted once, not twice.
+    """
+    symbol = state["signal"].symbol
+    symbol_costs = costs.symbols[symbol]
+    lots = state["lots"]
+    is_long = state["is_long"]
+
+    direction_sign = 1.0 if is_long else -1.0
+    units = symbol_costs.base_units_per_lot * lots
+
+    # `gross` is the TRUE gross, before any cost — so that `net = gross - spread -
+    # commission - swap` holds exactly, and `result.gross - result.costs == result.net`.
+    # Folding the spread into gross would make that identity false and invite a
+    # double-count by whoever reads it next.
+    gross_quote = (exit_mid - state["entry_mid"]) * direction_sign * units
+    spread_quote = costs.spread_pips(symbol) * symbol_costs.pip_value_per_lot * lots
+    gross_account = fx.convert(gross_quote, symbol_costs.quote_currency)
+    spread_account = fx.convert(spread_quote, symbol_costs.quote_currency)
+
+    exit_fill = exit_mid - state["half_spread"] if is_long else exit_mid + state["half_spread"]
+    notional_quote = state["entry_mid"] * units
+
+    commission = costs.commission_round_trip(symbol, lots, notional_quote)
+    nights = _nights_between(state["entry_time"], bar.timestamp,
+                             symbol_costs.swap_time_minutes_utc)
+    # `CostModel.swap_cost` returns a SIGNED cashflow (negative = money out). It is
+    # negated here so that every cost line on a Trade reads the same way — positive is
+    # money out, negative is money in — which makes `net = gross - spread - commission -
+    # swap` uniform and keeps a swap CREDIT (e.g. a USDJPY long) from arriving with the
+    # opposite sign to the other two and inflating the result.
+    swap = -costs.swap_cost(symbol, lots, is_long=is_long, weekdays=nights) if nights else 0.0
+    net = gross_account - spread_account - commission - swap
+
+    trade = Trade(
+        symbol=symbol,
+        strategy_id=state["signal"].strategy_id,
+        direction=state["signal"].direction,
+        lots=lots,
+        entry_time=state["entry_time"],
+        entry_mid=state["entry_mid"],
+        entry_fill=state["entry_fill"],
+        exit_time=bar.timestamp,
+        exit_mid=exit_mid,
+        exit_fill=exit_fill,
+        stop_mid=state["stop_mid"],
+        target_mid=state["target_mid"],
+        exit_reason=reason,
+        nights_held=nights,
+        gross=gross_account,
+        spread=spread_account,
+        commission=commission,
+        swap=swap,
+        net=net,
+    )
+    result.trades.append(trade)
+
+    held_hours = (bar.timestamp - state["entry_time"]).total_seconds() / 3600
+    if held_hours > SUSPECT_GAP_HOURS:
+        result.warnings.append(
+            f"{symbol} {state['entry_time']:%Y-%m-%d}: trade held {held_hours:.0f}h — "
+            f"check it does not span an archival gap (V30)"
+        )
+    state["trade"] = trade
