@@ -1506,7 +1506,7 @@ manager (Phase 5) disposes. Nothing can place an order until that layer exists.
 ## D-034 — The canonical bar grid: **17:00 America/New_York**
 
 **Date:** 2026-10-04
-**Status:** Accepted. Resolves **V27**. 450 tests passing.
+**Status:** Accepted. Resolves **V27**. 442 tests passing.
 
 ### The problem, measured
 
