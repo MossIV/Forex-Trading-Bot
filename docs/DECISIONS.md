@@ -1436,3 +1436,67 @@ pre-warmed in a single batched call for a known universe).
 `submit_order` / `modify_position` / `close_position` are implemented and unit-tested against a
 fake client, but **cannot be run live** — the current token is `permissionScope: 1` (view-only),
 so **V23 (trading scope) is the gate** before the order path is proven.
+
+---
+
+## D-033 — Phase 2 complete: **G-2 PASSED**
+
+**Date:** 2026-10-04
+**Status:** Accepted. Phase 2 closed. 395 tests passing.
+
+### Deliverables
+
+| Component | Purpose |
+|---|---|
+| `strategies/indicators.py` | SMA, EMA, true range, Wilder ATR, Bollinger, RSI, stdev — pure functions |
+| `strategies/base.py` | The `Strategy` ABC + a minimal `StrategyContext` |
+| `strategies/registry.py` | Module-path discovery (R-8.3) + config-driven construction |
+| `strategies/ma_crossover.py` | Reference 1: trend following, ATR-scaled SL/TP |
+| `strategies/bollinger_meanrev.py` | Reference 2: mean reversion, ATR-scaled SL/TP |
+| `strategies/ml_stub.py` | Reference 3: proves the interface takes a non-technical strategy |
+| `strategies/signal_log.py` | JSON-lines signal record + run summary |
+| `scripts/run_strategies.py` | Phase 2 runner — signal generation only, **no execution** |
+
+### The gate, passed against live broker data
+
+```
+6 symbols x 999 bars of real candles from BlackBull
+18 strategy instances
+6229 signals;  0 signals missing SL or TP
+by strategy: ma_crossover=226, bollinger_meanrev=711, ml_stub=5292
+by direction: long=3111, short=3118
+```
+
+### G-2 is enforced *structurally*, not merely checked
+
+The `Signal` contract refuses to construct a directional signal without `suggested_sl`
+and `suggested_tp`. So a strategy **cannot** emit one — the failure mode that produced a
+bot which ran happily and never traded in the prior project is now unreachable rather
+than merely detected.
+
+The `SignalLog` still carries its own check as defence in depth; the test for it has to
+*forge* a signal by bypassing the frozen dataclass, because the honest path is closed.
+
+### Two observations worth keeping
+
+- **`ma_crossover` emitted 226 signals across 6 symbols × 999 bars** — low turnover,
+  which is exactly the cost-robustness property the research predicted for a slow
+  trend signal on H4. Compare `ml_stub`'s 5,292: a signal on nearly every bar.
+- **The stub's volume is the point.** It fires constantly because it has no edge — it is
+  a plumbing test, not a strategy. Its 5,292 signals are a useful illustration of what
+  "no filter, no edge" looks like in signal counts, and a reminder that signal volume
+  must never be mistaken for opportunity.
+
+### Bugs found by the tests
+
+1. **`SignalLog.read_back()` raised on a closed handle** — the runner closes the log and
+   *then* verifies its own output, which is exactly the sequence a self-checking run uses.
+2. **The ML stub's default model emitted nothing.** It returned a raw return difference
+   (~0.001) which almost always fell under `min_confidence` (0.1). A stub that never
+   fires proves nothing about the interface it exists to exercise; the score is now
+   scaled.
+
+### Not in scope, deliberately
+
+No execution, no risk decisions, no position management. Strategies propose; the risk
+manager (Phase 5) disposes. Nothing can place an order until that layer exists.

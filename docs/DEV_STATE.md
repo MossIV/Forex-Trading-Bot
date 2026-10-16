@@ -5,9 +5,11 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 1 — Foundations.** Core, data layer, and the **Open API protocol +
-OAuth layers** built and tested (234 passing). **Live Open API access CONFIRMED** on the demo
-account (D-028). Next: the Open API session/adapter layer.
+**Current phase:** **Phase 3 — Cost model + backtester.** Phases 0–2 closed
+(**G-0, G-1, G-2 all passed**). Core, data layer, Open API protocol + client + adapter,
+and the strategy layer are built and verified — the adapter and the strategy run both
+exercise against **live BlackBull data**. Next: model spread/commission/swap so a
+backtest can be trusted before any edge claim is made.
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
@@ -80,6 +82,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-030** | ✅ **Phase 6 = trade the broker's demo account** (option B). Redirect URI `http://127.0.0.1:8080/callback` registered and matches `.env`. Trading-scope token now required (V23). Demo P&L **does not** demonstrate profitability — idealised fills. | 2026-10-04 |
 | **D-031** | ✅ **Open API client layer built; G-1's live-data requirement MET.** 199 real H4 candles from the broker. **V7 machine-confirmed** via `minVolume/lotSize` = 0.01; **V17** ids resolved; **V25** balance NZD 1,996.06 @ 1:20. Found and fixed a **serious framing bug** (char-vs-byte offsets left 3 stray bytes and killed every later request). Opened **V27** (H4 bar alignment differs from our Yahoo resampling). | 2026-10-04 |
 | **D-032** | ✅ **`OpenApiAdapter` built — G-1 CLOSED.** Full `BrokerAdapter` contract verified live: account, 6/6 symbols with min_lot 0.01, H4+D1 candles, clean reconciliation. Fixed a **15s-per-request latency bug** (socket timeout consumed the whole budget after data had arrived). **V23 (trading scope) is the gate** before the order path can be proven live. | 2026-10-04 |
+| **D-033** | ✅ **Phase 2 complete — G-2 PASSED.** `Strategy` ABC + module-path registry (R-8.3) + 3 reference strategies (trend, mean reversion, ML stub) + JSON-lines signal log + a no-execution runner. **6,229 signals over 6 symbols × 999 live bars, 0 missing SL/TP.** G-2 is enforced *structurally* — the `Signal` contract refuses to build a directional signal without stops, so the prior project's silent never-trades bug is unreachable. Found 2 bugs (log `read_back` on a closed handle; ML stub emitting nothing). **395 tests passing.** | 2026-10-04 |
 
 ---
 
@@ -122,9 +125,12 @@ gate passes.**
   - *Superseded FIX work, retained but unused for live:* `broker/fix_protocol.py`,
     `broker/fix_session.py`, `scripts/fix_probe.py`, `scripts/fix_reference_probe.py`,
     `scripts/dump_logon.py`.
-- [ ] **Phase 2 — Strategy + signals**: `Strategy` ABC, registry, 2 reference strategies,
-  signal logging only (no execution).
-  - **Gate G-2:** zero signals emitted without SL/TP.
+- [x] **Phase 2 — Strategy + signals**: `Strategy` ABC, registry, 3 reference strategies
+  (trend, mean reversion, ML stub), signal logging only (no execution).
+  - **Gate G-2 ✅ PASSED** — 6 symbols × 999 live bars, **6,229 signals, 0 without SL/TP.**
+  - The gate is enforced *structurally*: the `Signal` contract refuses to construct a
+    directional signal lacking SL/TP, so a strategy cannot emit one at all.
+  - **Test suite: 395 passing.** Recorded **D-033**.
 - [ ] **Phase 3 — Cost model + backtester**: spread/commission/swap modelled.
   - **Gate G-3:** backtest P&L reconciles against a hand-computed trade; triple-swap
     Wednesday modelled.
@@ -258,20 +264,19 @@ Forex-Trading-Bot/
 
 ## 9. Next actions
 
-1. **Build the Open API session/client layer** (`broker/openapi_client.py`): connect via TLS to
-   `demo.ctraderapi.com:5036`, application auth, `ProtoOAAccountAuthReq`, Security List Request
-   (symbol ids — **V17**), trendbar/spot market data, and reconnect-with-backoff.
-2. **Then `OpenApiAdapter`** (`broker/openapi_adapter.py`) implementing `BrokerAdapter`, and a
-   live-data pull through it to close **G-1**.
-3. **Phase 2** (`Strategy` ABC + registry + reference strategies, signal-logging only) needs no
-   broker access and can run in parallel.
-4. **V23 (`trading`-scope token)** — **higher priority now** (D-029): required to trade the demo.
-   Playground → select the `trading` scope rather than `accounts`.
-5. **V25 / V26** — read the demo balance in the client layer, and establish whether demo fills
-   model slippage. The demo must mirror the D-013 sizing basis to be worth anything.
-6. **Decide the Phase 6 shape** — broker-demo trading vs our own simulated fills (D-029
-   recommends the former, keeping `PaperBrokerAdapter` for offline work).
-7. **Deferred until a funded account exists:** the NZ tax ruling (D-012.1), V11 (clone/FSP check),
+1. ~~Build the Open API session/client layer~~ — **done** (`broker/openapi_client.py`, D-031).
+2. ~~Then `OpenApiAdapter` and a live-data pull to close G-1~~ — **done** (D-032).
+3. ~~Phase 2~~ — **done**, **G-2 PASSED** (D-033). The signal layer runs over live candles.
+4. **Phase 3 — cost model + backtester** is next: spread, commission and swap modelled, then
+   a bar-replay backtester. **V10 (swap tables)** and **V27 (H4 bar alignment)** both land
+   here — the backtester is worthless if its H4 grid differs from the broker's.
+5. **V23 (`trading`-scope token)** — needed to place any order at all (D-029, D-030). Not
+   urgent until Phase 6; nothing before the risk manager should be placing orders anyway.
+6. **V25 / V26** — demo balance read (done, D-031) and whether demo fills model slippage.
+   The demo must mirror the D-013 sizing basis to be worth anything.
+7. **Phase 6 shape** — already decided: broker demo (D-030), keeping `PaperBrokerAdapter`
+   for offline work.
+8. **Deferred until a funded account exists:** the NZ tax ruling (D-012.1), V11 (clone/FSP check),
    V13, V22, V24. **Not dropped** — see D-029.
 
 ---
@@ -332,6 +337,11 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | Built **`broker/openapi_adapter.py`** (full `BrokerAdapter` contract: account, symbol info, OHLCV, positions, orders, amend, close) + `scripts/adapter_smoke.py`, a **broker-agnostic** contract test reusable for any adapter. 43 new tests. |
 | 2026-10-04 | Agent | The smoke test hung. Timing each step showed **every request taking exactly 15.02s** (authenticate 45s): `receive()` was given the whole remaining budget as the socket timeout, and a real socket **blocks** when idle — so it waited out the full timeout *after* the data had arrived. Fixed with a short idle period once data starts: 0.5–1.9s per call. The unit tests missed it because the fake socket raised instantly when empty; the fake now models real blocking behaviour, with a test asserting a response does not wait out the timeout. Also fixed a design flaw (connect fetched full records for all 2714 symbols = 28 round trips; now lazy). |
 | 2026-10-04 | Agent | **ADAPTER SMOKE PASSES FULLY against the live broker — G-1 CLOSED.** balance 1996.06 NZD, 6/6 symbols with `min_lot` 0.01, digits/pip correct per pair (EURJPY max_lot 100 vs 150 — read, not assumed), H4 + D1 candles ordered and coherent, clean reconciliation. Recorded **D-032**. Suite **305 passing**. Order placement remains unexercised pending **V23**. |
+| 2026-10-04 | User | Approved starting Phase 2. |
+| 2026-10-04 | Agent | Built the **strategy layer**: `strategies/indicators.py` (SMA/EMA/ATR/Bollinger/RSI, pure functions returning `None` through warm-up), `strategies/base.py` (`Strategy` ABC + minimal `StrategyContext`), `strategies/registry.py` (module-path discovery — R-8.3), three reference strategies (**trend**, **mean reversion**, **ML stub**) each carrying ATR-scaled SL/TP, `strategies/signal_log.py`, and `scripts/run_strategies.py` (signal generation only, **no execution**). |
+| 2026-10-04 | Agent | **G-2 PASSED against live broker candles.** 6 symbols × 999 bars, 18 strategy instances, **6,229 signals, 0 missing SL/TP**. Split: ma_crossover 226, bollinger_meanrev 711, ml_stub 5,292; long 3,111 / short 3,118. |
+| 2026-10-04 | Agent | Wrote the tests expecting to *check* G-2 and found it is **enforced structurally instead**: the `Signal` contract refuses to construct a directional signal without SL/TP, so the prior project's silent never-trades bug is unreachable rather than merely detected. The test for the log's own (now redundant) check has to *forge* a signal by bypassing the frozen dataclass to reach it at all. |
+| 2026-10-04 | Agent | Two bugs found by the tests. (1) `SignalLog.read_back()` called `flush()` on a **closed** handle — and the runner closes the log and then verifies its own output, which is precisely the sequence a self-checking run uses. (2) The **ML stub's default model emitted nothing**: it returned a raw return difference (~0.001) that almost always fell under `min_confidence` (0.1). A stub that never fires proves nothing about the interface it exists to exercise; the score is now scaled. Also corrected one of my own tests (an EMA does not exceed an SMA across a *multi-bar* step change — the window drops old values wholesale while the EMA still converges). Recorded **D-033**. Suite **395 passing**. |
 
 ---
 
