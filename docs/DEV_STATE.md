@@ -93,27 +93,29 @@ gate passes.**
   - [x] Q19 resolved (capital) → D-013
   - [x] Q20 resolved (leverage) → D-014
   - [x] `SPECIFICATIONS.md` amended to v0.2 with D-001…D-014
-- [ ] **Phase 1 — Foundations** *(in progress — Phase 1a done, 1b pending)*
+- [ ] **Phase 1 — Foundations** *(in progress — protocol + OAuth layers done; adapter pending)*
   - [x] Repo scaffold, `pyproject.toml`, `.venv` on **Python 3.11.15**
   - [x] Core data contracts (`core/contracts.py`: Candle, Tick, Signal, OrderIntent,
         OrderResult, Position, AccountState, SymbolInfo, BrokerHealth)
   - [x] `BrokerAdapter` ABC (`broker/base_adapter.py`) with reconciliation helper
   - [x] Data layer: incremental SQLite cache, integrity checks, feed abstraction
         (Yahoo + synthetic), H4 resampling
-  - [x] Test suite — **96 tests passing**
   - [x] Universe correlation matrix measured → D-016; **pruned to 6 pairs** (user-confirmed)
-  - [x] **V8 answered → FIX 4.4** (D-019); all four endpoints verified reachable
-  - [x] **FIX protocol layer** built + tested (`broker/fix_protocol.py`)
-  - [x] Config scaffolding: `.env.example`, `config/config.example.yaml` — **no secrets**
-  - [x] **FIX session layer** built + tested (`broker/fix_session.py`): logon handshake,
-        heartbeat, TestRequest echo, clean logout, redacted logging
-  - [x] **Live probe run** (`scripts/fix_probe.py`) — engine responds; V12 + V14 answered
-  - [ ] **FIX logon accepted** — blocked on `RET_ACCOUNT_DISABLED` (see V15/V16)
-  - [ ] **FIX adapter** (`broker/fix_adapter.py`) implementing `BrokerAdapter`
-  - [ ] Live-data pull from the broker, end-to-end *(G-1 blocker)*
+  - [x] Broker chosen: **BlackBull Markets** (D-017); **FIX ruled out for retail** (D-026)
+  - [x] **Open API protocol layer** (`broker/openapi_protocol.py`); framing settled
+        empirically as `raw` (D-028)
+  - [x] **Open API OAuth layer** (`broker/openapi_auth.py`) — GET token endpoint
+  - [x] **Live Open API access CONFIRMED** on the demo (D-028): app auth + account list, TLS 1.3
+  - [ ] **Open API session/client layer** (`broker/openapi_client.py`): account auth,
+        security list, market data, tick stream, reconnect
+  - [ ] **`OpenApiAdapter`** implementing `BrokerAdapter`
+  - [ ] Live-data pull through the adapter, end-to-end *(G-1 blocker)*
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
-    *Historical + correlation: ✅ done. Live broker pull: ⬜ pending (account-side).*
-  - **Test suite: 156 passing.**
+    *Historical + correlation: ✅ done. Live broker pull: ⬜ pending.*
+  - **Test suite: 234 passing.**
+  - *Superseded FIX work, retained but unused for live:* `broker/fix_protocol.py`,
+    `broker/fix_session.py`, `scripts/fix_probe.py`, `scripts/fix_reference_probe.py`,
+    `scripts/dump_logon.py`.
 - [ ] **Phase 2 — Strategy + signals**: `Strategy` ABC, registry, 2 reference strategies,
   signal logging only (no execution).
   - **Gate G-2:** zero signals emitted without SL/TP.
@@ -136,56 +138,45 @@ gate passes.**
 
 ## 5. Blocked on: nothing
 
-**No blockers.** Phase 0 closed; Phase 1 can begin.
+**No blockers.** The broker-access saga is resolved: FIX is a retail exclusion (D-026), the
+cTrader Open API works (D-028), and live access is **confirmed**.
 
-**Resolved:** Q19 (capital) → **D-013**; Q20 (leverage) → **D-014**.
-
-- **Paper at NZD 1,700** — verified to support **H4 strategies only** (0.50–0.60% risk per
-  trade at the 0.01-lot minimum). A D1 signal at this size needs 1.06% risk, so the risk
-  manager must **refuse it** (new rule **R-10.15**) rather than oversize.
-- **Live at NZD 3,400** — supports **both H4 and D1**.
-
-**Outstanding but non-blocking:** the NZ tax ruling (D-012.1) is needed before live money,
-and Pepperstone onboarding (V2) is needed before Phase 1's broker adapter can be tested
-against a real account. Phase 1's data layer uses free Yahoo data and needs neither.
+**Outstanding but non-blocking:** the NZ tax ruling (D-012.1) is needed before live money, and
+`trading`-scope access (V23) is needed before order placement. Neither blocks the adapter or
+Phase 2.
 
 ---
 
 ## 5b. Phase 1 preconditions
 
-Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adapter).
+Phase 1a (credential-free) is **complete**, and live Open API access is **confirmed**.
 
 - [x] Python interpreter settled — **3.11.15** via uv-managed CPython, `.venv` at repo root.
 - [x] Data layer working against free Yahoo data (10,005 bars cached, 8 pairs × 5y).
-- [x] Broker chosen: **BlackBull Markets** (D-017).
-- [x] Interface confirmed: **FIX 4.4** (D-019); all four endpoints reachable.
-- [ ] **Password placed in `.env`** — by the user, never in chat or in git.
-- [ ] FIX session established end-to-end (proves the credentials work).
+- [x] Broker: **BlackBull Markets** (D-017; FMA FSP403326, ACTIVE).
+- [x] Interface: **cTrader Open API**, JSON over port 5036 (D-027/D-028).
+- [x] Open API credentials in `.env` (playground tokens) — **values never shown or committed**.
+- [ ] **`trading`-scope token** (V23) — only needed before order placement, not before the adapter.
 
 ### ⚠️ Still to verify — do NOT assume (D-018)
 
 | # | Item | Why it matters |
 |---|---|---|
-| **V7** | **Minimum lot size** (is it 0.01?) | The whole D-013 capital plan rests on 0.01 lots. A larger minimum breaks it again. |
-| **V9** | Which entity holds the NZ account | FMA FSP403326 vs the Seychelles FSA arm — different protections. |
+| **V7** | **Minimum lot size** (is it 0.01?) | The whole D-013 capital plan rests on 0.01 lots. A larger minimum breaks it again. **Ask BlackBull; the docs do not state it.** |
+| **V9** | Which entity holds the account | FMA FSP403326 vs the Seychelles FSA arm — different protections. The account list said `brokerTitleShort: BlackBull Markets`, which is consistent but not definitive. |
 | **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). |
-| **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before entering credentials. |
-| **V12** | ✅ **ANSWERED** — `TargetCompID` is `CSERVER`; the engine echoed it back. | — |
-| **V13** | Does the demo FIX grant extend to live? | May need re-provisioning on go-live. |
-| **V14** | ✅ **ANSWERED** — TLS works with default verification on the demo; no client cert or IP whitelist needed. | Verify again on live. |
-| **V15** | **Use the *FIX API* password, not the account password** — ✅ confirmed as the fault line, but the server now returns `RET_INVALID_DATA` (a credential verdict) rather than `RET_ACCOUNT_DISABLED`. | Regenerate/copy the FIX API password. |
-| **V16** | ✅ **ANSWERED BY THE BROKER** — FIX API is **not available to retail clients, including demo accounts**. The account itself is active. No toggle exists (D-026). | Pivot to cTrader Open API or another broker. |
-| **V17** | **Symbol ids are broker-specific** | Spotware's sample uses `EURUSD:WDqsoT`, not `EURUSD`. Obtain ids via **Security List Request** rather than assuming. Affects every market-data request and order. |
-| **V18** | **Price and trade have SEPARATE credential sets** | cTrader docs confirm it. Now supported via `BLACKBULL_FIX_QUOTE_PASSWORD` / `BLACKBULL_FIX_TRADE_PASSWORD`. Demoted from cause to precaution (D-023). |
-| **V19** | **Is the TRADE-before-QUOTE order a hard requirement?** | Now implemented (D-024), but it does **not** change the current failure, so it can't be confirmed until a session establishes. Ask alongside the `RET_ACCOUNT_DISABLED` escalation. |
-| **V20** | ✅ **ANSWERED (D-028)** — cTrader Open API **IS** available to BlackBull retail clients. | — |
-| **V21** | ✅ **ANSWERED (D-028)** — the OAuth/Playground token works on the demo account; account list returned. | — |
-| **V22** | **If pivoting to IG:** does IG Australia open accounts for NZ residents? | **No longer needed** (D-028). Kept in reserve. |
-| **V23** | **Obtain a `trading`-scope token** | `permissionScope: 1` = view-only. Order placement needs the `trading` scope — a re-issue, not a code change. |
+| **V11** | Confirm `blackbull.com` + **FSP403326** | The FMA lists `BlackBull FX` among **fake** platforms. Verify the FSP number before depositing. |
+| **V13** | Does the demo grant extend to live? | Re-check when a live account is opened. |
+| **V17** | **Symbol ids are broker-specific** | Obtain via **Security List Request**, never assume `EURUSD`. Affects every market-data request and order. |
+| **V19** | ~~Is TRADE-before-QUOTE a hard requirement?~~ | **Moot** — that was a FIX-specific requirement; the Open API has no such ordering. |
+| **V22** | If pivoting to IG: does IG Australia open accounts for NZ residents? | **Not needed** (D-028). Kept in reserve. |
+| **V23** | **Obtain a `trading`-scope token** | `permissionScope: 1` = view-only. Needed before any order. |
 | **V24** | Is the demo account enabled for **trading** (not just viewing)? | Confirm once the scope is upgraded. |
 
-**Current state: the pivot is APPROVED and working.** Next is the Open API adapter
-(session/client layer → `BrokerAdapter`). See **D-028**.
+**Answered:** V8, V12, V14, V15, V16, V18, V20, V21 — see the decisions table in §3.
+
+**Current state: the pivot is APPROVED and working.** Next is the Open API session/client layer
+and adapter. See **D-028**.
 
 ---
 
@@ -196,13 +187,14 @@ Phase 1a (credential-free) is **complete**. Remaining work is Phase 1b (the adap
 - **VPS:** Oracle Cloud ARM64, 2 vCPU / 12GB RAM. **At the exact Always-Free ceiling**
   (Oracle halved it from 4/24 on 15 Jun 2026, enforced 18 Aug 2026). Idle instances may be
   reclaimed — see R-14.2.
-- **Broker:** **BlackBull Markets** (D-017; FMA FSP403326, ACTIVE). Not yet opened.
+- **Broker:** **BlackBull Markets** (D-017; FMA FSP403326, ACTIVE). Demo active; **Open API
+  access confirmed** (D-028). Not yet funded.
 - **Capital:** paper **NZD 1,700**, live target **NZD 3,400** (D-013). NZD/USD ≈ 0.5842.
 - **Other accounts held:** Interactive Brokers (paper applied), MetaTrader 5 demo.
 - **Locale:** New Zealand. OANDA unavailable. NZD is the reporting currency.
-- **Python:** 3.11+ intended. `python3` is not on PATH; `python` → 3.14.7. **Confirm the
-  interpreter before Phase 1.** A `.venv` at repo root is the intended pattern.
-- **Tests:** `python -m pytest tests/ -v` from repo root.
+- **Python:** **settled — 3.11.15** via uv-managed CPython, `.venv` at repo root. (`python3` is
+  not on PATH and `python` resolves to 3.14.x, so always invoke `.venv/Scripts/python.exe`.)
+- **Tests:** `.venv/Scripts/python.exe -m pytest` from repo root.
 
 ---
 
@@ -251,18 +243,17 @@ Forex-Trading-Bot/
 
 ## 9. Next actions
 
-1. **User puts the FIX password in `.env`** (copy `.env.example`) — never in chat, never in git.
-2. **Build the FIX session state machine** (`broker/fix_session.py`): sequence numbers, Heartbeat,
-   TestRequest, ResendRequest, gap handling, reconnect with backoff. `simplefix` handles
-   encode/decode only — this is ours to write and is the main risk of D-019.
-3. **Then the FIX adapter** (`broker/fix_adapter.py`) implementing `BrokerAdapter`, and a live
-   data pull to close **G-1**. First connection also resolves **V12** (`TargetCompID` casing).
-4. **Verify V7** (minimum lot size) as soon as account docs are available — it is the one item
-   that can still invalidate D-013's capital plan.
-5. **Book the NZ tax ruling** (D-012.1) — needed before live money, not before the build.
-
-**Can proceed without broker credentials:** Phase 2 (Strategy ABC + registry + reference
-strategies, signal-logging only) and Phase 3's cost-model scaffolding.
+1. **Build the Open API session/client layer** (`broker/openapi_client.py`): connect via TLS to
+   `demo.ctraderapi.com:5036`, application auth, `ProtoOAAccountAuthReq`, Security List Request
+   (symbol ids — **V17**), trendbar/spot market data, and reconnect-with-backoff.
+2. **Then `OpenApiAdapter`** (`broker/openapi_adapter.py`) implementing `BrokerAdapter`, and a
+   live-data pull through it to close **G-1**.
+3. **Phase 2** (`Strategy` ABC + registry + reference strategies, signal-logging only) needs no
+   broker access and can run in parallel.
+4. **V7 (minimum lot size)** — ask BlackBull; the docs do not state it and the D-013 capital plan
+   depends on 0.01.
+5. **V23 (`trading`-scope token)** — needed before order placement, not before the adapter.
+6. **Book the NZ tax ruling** (D-012.1) — needed before live money.
 
 ---
 
