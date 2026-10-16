@@ -1243,3 +1243,134 @@ profitable.
   basis. Read it via the account/trader info request as part of the client layer.
 - **V26 — does the demo server model slippage or requotes at all?** If it fills perfectly at
   quoted price, every demo P&L figure needs that discount stated alongside it.
+
+---
+
+## D-030 — Phase 6 = **trade the broker's demo account** (option B), user-confirmed
+
+**Date:** 2026-10-04
+**Status:** Accepted. Also confirms the OAuth redirect URI is registered and matches.
+
+### Decision
+
+**Phase 6 trades the BlackBull demo account through the real Open API**, rather than using a
+locally simulated broker.
+
+`PaperBrokerAdapter` is **retained** for offline work — backtesting, CI, and development without
+a session — but it is no longer the Phase 6 mechanism.
+
+### Redirect URI — verified matching
+
+Registered in the portal as **`http://127.0.0.1:8080/callback`**, and `.env` carries the identical
+string. Confirmed by reading `.env`:
+
+```
+scheme: http | host: 127.0.0.1 | port: 8080 | path: /callback
+```
+
+Exact match matters: a `localhost`/`127.0.0.1` difference or a trailing slash is the most common
+cause of a redirect failure, and it presents as a generic OAuth error rather than naming the
+mismatch.
+
+### Consequences
+
+1. **V23 (trading-scope token) is now REQUIRED, not optional.** Phase 6 places real orders — on a
+   demo account, but through the live API. The current token is `permissionScope: 1` = view-only.
+2. **The order path becomes testable in Phase 1/2 terms far earlier.** Order submission, fills,
+   partial fills, rejects and session recovery can all be exercised as soon as the adapter exists
+   — that is the main benefit and the reason B was chosen.
+3. **Demo P&L does NOT demonstrate profitability.** Demo servers typically fill at the quoted
+   price with no slippage or requotes. Every demo result must carry that caveat, and the Phase 3
+   cost model must still assume pessimistic slippage. **A green demo equity curve is evidence the
+   plumbing works, not that the strategy makes money.**
+4. **G-6 is restated** for demo trading: ≥ 100 executed demo trades **and** ≥ 3 months, with the
+   idealised-fill caveat recorded alongside the results.
+5. **The demo balance must mirror the D-013 sizing basis** (V25), or the position sizes exercised
+   in Phase 6 transfer to nothing.
+
+### Payload types needed (read from the SDK's generated classes)
+
+Captured for the client layer: app auth 2100/2101, account auth 2102/2103, trader info
+2121/2122 (+ update event 2123), symbols list 2114/2115, symbol by id 2116/2117, subscribe spots
+2127/2128 (+ spot event 2131), trendbars 2137/2138, new order 2106, execution event 2126,
+order error event 2132, positions/deals 2183-2188, amend 2110, close 2111, cancel 2108,
+error 2142.
+
+---
+
+## D-031 — Open API client layer built; **G-1 satisfied**; a serious framing bug found and fixed
+
+**Date:** 2026-10-04
+**Status:** Accepted. **V7, V17 and V25 answered.** G-1's live-data requirement met.
+
+### The result
+
+`scripts/openapi_read.py` runs green end to end against the live demo: session established,
+account read, 2714 symbols listed, symbol ids resolved, and **199 real H4 candles** pulled from
+the broker and decoded into domain `Candle` objects.
+
+**This closes G-1's "live + historical data pulled reliably from the chosen broker"** — the data
+now comes from the real broker through the real API, not from the free Yahoo feed.
+
+### V7 — machine-confirmed, independently of the broker's word
+
+The symbol-by-id record carries the volume limits:
+
+```
+lotSize = 10,000,000      minVolume = 100,000      ->  0.01 lots
+```
+
+cTrader expresses volume in 1/100 base units, so `lotSize` is 100,000 units × 100 and
+`minVolume / lotSize` = **0.01**. The user's answer is now verified from the API itself, which is
+a stronger footing than a support message.
+
+### V17 — symbol ids are broker-specific (as feared)
+
+Resolved by Security List Request. Notably the names carry **no suffix** on BlackBull, so a naive
+`symbolName == "EURUSD"` match works here — but the ids are not sequential or alphabetical
+(EURJPY=3 but USDJPY=4), so they must be looked up, never inferred. Ids are deliberately not
+committed: they are discoverable at runtime, which is the correct design.
+
+### V25 — the demo account
+
+| Field | Value |
+|---|---|
+| balance | 199606 with `moneyDigits=2` → **NZD 1,996.06** |
+| leverage | `leverageInCents=2000` → **1:20** |
+| deposit asset | id 11 |
+
+Balance scaling is `10 ** moneyDigits`, **not** a hardcoded `/100`. The account is close enough to
+the D-013 paper basis (NZD 1,700) to exercise realistic position sizes, and 1:20 leverage is well
+inside the ≤30:1 assumption (D-014).
+
+### A serious framing bug, found and fixed
+
+**Symptom:** a 2714-symbol response left exactly **3 stray bytes** in the framer buffer, after
+which *every* subsequent request timed out — silently, with no error.
+
+**Cause:** `_take_raw` computed the consumed offset from `raw_decode`, which returns a
+**character** offset, but deleted that many **bytes** from the buffer. Any non-ASCII character
+(multi-byte in UTF-8) makes the two diverge. The symbol list contains many such names.
+
+**Proof, on the same message:** old formula consumed **65** vs **68** actual bytes — leaving
+exactly the 3 stray bytes observed. Same number, same symptom.
+
+**Fix:** convert the character offset to a byte offset before deleting. Three regression tests,
+including one that *guards the guard* (asserting the test envelope is genuinely multi-byte, since
+`encode_message` uses `ensure_ascii=True` and would otherwise make the test vacuous).
+
+### Two more live-only findings
+
+1. **`fromTimestamp: 0` is not served.** An epoch-0 window never returns. A lookback window is now
+   derived from `period × count`.
+2. **Large trendbar requests are PAGED.** The server replies with `hasMore: true` and part of the
+   range; the remainder needs `toTimestamp` walked back to the oldest bar received. Ignoring
+   `hasMore` returns a *partial* series that looks like a data gap.
+
+### New verification item
+
+- **V27 — H4 bar alignment differs between sources.** cTrader's H4 bars land on
+  **01:00 / 05:00 / 09:00 / 13:00 / 17:00 / 21:00 UTC**, not on the 00:00-aligned grid our Yahoo
+  resampling produces. **Backtest/live parity depends on aligning these**, and a silent offset
+  would make a backtested edge unverifiable in live. The Phase 3 backtester must pin a single
+  alignment convention.

@@ -77,6 +77,8 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-027** | ✅ **Transport: hand-rolled JSON over TLS (port 5036), NOT Spotware's OpenApiPy SDK.** The SDK hard-pins five deps and broke `service_identity`; our H4/D1 volume gains nothing from protobuf. `broker/openapi_protocol.py` built, **framing-agnostic** because JSON-over-TCP framing is undocumented. SDK retained as a message-definition oracle. | 2026-10-04 |
 | **D-028** | ✅ **V20/V21 ANSWERED — cTrader Open API WORKS on the BlackBull demo.** Account list returned; TLS 1.3. **Pivot approved.** Framing settled empirically as **`raw`** (concatenated JSON, no delimiter) — *neither* documented candidate was right. `permissionScope: 1` is view-only → **V23** needed before orders. | 2026-10-04 |
 | **D-029** | ✅ **V7 ANSWERED: minimum lot is 0.01** — the D-013 capital plan stands unchanged. **Scope is demo-only (no live money):** tax ruling and the clone/FSP check are **deferred**, not dropped. Open question: Phase 6 as broker-demo trading vs simulated fills. | 2026-10-04 |
+| **D-030** | ✅ **Phase 6 = trade the broker's demo account** (option B). Redirect URI `http://127.0.0.1:8080/callback` registered and matches `.env`. Trading-scope token now required (V23). Demo P&L **does not** demonstrate profitability — idealised fills. | 2026-10-04 |
+| **D-031** | ✅ **Open API client layer built; G-1's live-data requirement MET.** 199 real H4 candles from the broker. **V7 machine-confirmed** via `minVolume/lotSize` = 0.01; **V17** ids resolved; **V25** balance NZD 1,996.06 @ 1:20. Found and fixed a **serious framing bug** (char-vs-byte offsets left 3 stray bytes and killed every later request). Opened **V27** (H4 bar alignment differs from our Yahoo resampling). | 2026-10-04 |
 
 ---
 
@@ -107,13 +109,14 @@ gate passes.**
         empirically as `raw` (D-028)
   - [x] **Open API OAuth layer** (`broker/openapi_auth.py`) — GET token endpoint
   - [x] **Live Open API access CONFIRMED** on the demo (D-028): app auth + account list, TLS 1.3
-  - [ ] **Open API session/client layer** (`broker/openapi_client.py`): account auth,
-        security list, market data, tick stream, reconnect
+  - [x] **Open API session/client layer** (`broker/openapi_client.py`): session, account auth,
+        symbol list, trendbars (delta-decoded), spot subscription — **verified live**
+  - [x] **Historical data pulled from the REAL broker** — 199 H4 candles (D-031)
   - [ ] **`OpenApiAdapter`** implementing `BrokerAdapter`
-  - [ ] Live-data pull through the adapter, end-to-end *(G-1 blocker)*
+  - [ ] Spot/trendbar feed wired into the data layer, end-to-end through the adapter *(G-1 final step)*
   - **Gate G-1:** live + historical data pulled reliably; universe correlation measured.
-    *Historical + correlation: ✅ done. Live broker pull: ⬜ pending.*
-  - **Test suite: 234 passing.**
+    *Historical + correlation: ✅ done. Live broker pull: ✅ done (read path). Adapter: ⬜.*
+  - **Test suite: 262 passing.**
   - *Superseded FIX work, retained but unused for live:* `broker/fix_protocol.py`,
     `broker/fix_session.py`, `scripts/fix_probe.py`, `scripts/fix_reference_probe.py`,
     `scripts/dump_logon.py`.
@@ -168,13 +171,14 @@ Phase 1a (credential-free) is **complete**, and live Open API access is **confir
 | **V10** | Swap/rollover tables per pair | Needed for the Phase 3 cost model (R-4.2). **Note: demo swap tables may differ from live.** |
 | **V11** | Confirm `blackbull.com` + **FSP403326** | **DEFERRED** until a deposit is contemplated — but do NOT skip it when money is about to move. |
 | **V13** | Does the demo grant extend to live? | **Deferred** (demo-only scope). Re-check when a live account is opened. |
-| **V17** | **Symbol ids are broker-specific** | Obtain via **Security List Request**, never assume `EURUSD`. Affects every market-data request and order. |
+| **V17** | ✅ **ANSWERED (D-031)** — ids resolved via Security List Request (EURUSD=1, EURJPY=3, USDJPY=4, …). Names carry no suffix on BlackBull, but ids are non-sequential, so always look up. | — |
 | **V19** | ~~Is TRADE-before-QUOTE a hard requirement?~~ | **Moot** — that was a FIX-specific requirement; the Open API has no such ordering. |
 | **V22** | If pivoting to IG: does IG Australia open accounts for NZ residents? | **Not needed** (D-028). Kept in reserve. |
 | **V23** | **Obtain a `trading`-scope token** ← **now higher priority** | `permissionScope: 1` = view-only. Required to trade the demo (D-029). Playground → select `trading`. |
 | **V24** | Is the demo enabled for **trading**, not just viewing? | Confirm once the scope is upgraded. |
-| **V25** | **What is the demo account's balance?** | The demo must mirror the D-013 sizing basis (NZD 1,700 → 3,400), or the soak test proves nothing about live viability. Read it in the client layer. |
+| **V25** | ✅ **ANSWERED (D-031)** — balance 199606 with `moneyDigits=2` → **NZD 1,996.06**; leverage **1:20**. Close enough to the D-013 basis to exercise realistic sizing. | — |
 | **V26** | **Does the demo model slippage or requotes?** | Demo fills are typically idealised, so results **overstate live performance**. Any demo P&L needs that discount stated. |
+| **V27** | **H4 bar alignment differs between sources** | cTrader H4 bars land on **01:00/05:00/09:00/13:00/17:00/21:00 UTC**, not the 00:00 grid Yahoo resampling produces. **Backtest/live parity depends on pinning one convention** (Phase 3). |
 
 **Answered:** V7, V8, V12, V14, V15, V16, V18, V20, V21 — see §3.
 
@@ -317,6 +321,11 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | Read the docs rather than inferring from the OAuth standard: the token endpoint is **GET with query params**, not POST with a body — both scripts were wrong. URL confirmed. Also found that a refusal can return **HTTP 200 with `errorCode`**. Centralised into `broker/openapi_auth.py` with a GET/POST fallback (the docs contradict themselves between the code exchange and the refresh). 19 tests; 221 passing. Surfaced the **Playground**, which issues a token for your own cTID with no redirect URI or OAuth dance. |
 | 2026-10-04 | User | Added the Playground access + refresh tokens to `.env`. |
 | 2026-10-04 | Agent | First live run: `length` framing decoded an absurd size (2,065,854,561; first byte `0x7B` = `{`) and `newline` found no delimiter in a 73-byte reply. Inspected the raw bytes: **raw concatenated JSON, no delimiter at all**. Implemented `Framing.RAW`. Found and fixed a real bug where a non-object JSON value stalled the parser and silently delayed every message behind it. **THE DECISIVE RUN SUCCEEDED**: application authenticated, account list returned, BlackBull demo identified, TLS 1.3. **V20/V21 ANSWERED.** Noted `permissionScope: 1` = view-only → **V23**. Recorded **D-028**. Suite **234 passing**. |
+| 2026-10-04 | User | Confirmed the minimum lot is 0.01, and that the scope is demo-only (no live money). |
+| 2026-10-04 | Agent | Recorded **D-029**: V7 answered so the D-013 capital plan stands. Demo-only scope **defers** (does not drop) the tax ruling, the clone/FSP check and the live-account items; D-013 stays the sizing basis; V23 rises. Opened V25/V26. |
+| 2026-10-04 | User | Registered the redirect URI and chose **option B** for Phase 6 (trade the broker demo). |
+| 2026-10-04 | Agent | Verified the redirect URI matches `.env` exactly. Recorded **D-030**. Built **`broker/openapi_client.py`** (session, account auth, symbols, delta-decoded trendbars, spots) + 26 tests. The tests exposed a **real bug**: `await_message` returned on the first match and discarded the rest of the batch, so a reply arriving in the same TCP read as another was thrown away. Fixed. Then **ran live**: session OK, **199 real H4 candles**, symbol ids resolved, balance read. |
+| 2026-10-04 | Agent | Live run exposed a **second, subtler bug**: a 2714-symbol response left **exactly 3 stray bytes** and killed every later request. Cause: `_take_raw` used a **character** offset from `raw_decode` but deleted **bytes**, so multi-byte UTF-8 characters made them diverge. Proved on the same message — old formula consumed **65** vs **68** bytes. Fixed with byte-offset conversion + 3 regression tests (one guarding the guard, since `ensure_ascii=True` would have made the test vacuous). Also found `fromTimestamp: 0` is unserved and that trendbar requests are **paged** via `hasMore`. **G-1's live-data requirement met.** Recorded **D-031**; opened **V27** (H4 alignment). Suite **262 passing**. |
 
 ---
 

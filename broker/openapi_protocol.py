@@ -311,6 +311,13 @@ class MessageFramer:
 
         Returns ``_SKIP`` for a complete-but-non-object value, so the caller keeps
         parsing instead of stalling as if it needed more data.
+
+        **Offsets are computed in BYTES, not characters.** ``raw_decode`` returns a
+        *character* offset, but the buffer is bytes. Any non-ASCII character in a
+        message (multi-byte in UTF-8) makes the two diverge, and deleting the wrong
+        number of bytes leaves trailing garbage at the head of the buffer that never
+        parses again — silently corrupting every subsequent message. This was real:
+        a 2714-symbol response left 3 stray bytes and broke every later request.
         """
         try:
             text = self._buffer.decode("utf-8")
@@ -333,7 +340,9 @@ class MessageFramer:
                 )
             return None
 
-        consumed = (len(text) - len(stripped)) + end
+        # Character offset -> byte offset. Never delete by character count.
+        leading_whitespace = len(text) - len(stripped)
+        consumed = len(text[: leading_whitespace + end].encode("utf-8"))
         del self._buffer[:consumed]
         return value if isinstance(value, dict) else _SKIP
 

@@ -32,6 +32,21 @@ def envelope(payload_type: int = PayloadType.APPLICATION_AUTH_REQ, payload=None)
     return encode_message(payload_type, payload or {})
 
 
+def raw_utf8_envelope(payload_type: int, payload) -> bytes:
+    """An envelope with **raw** UTF-8, as the live server actually sends.
+
+    ``encode_message`` uses ``ensure_ascii=True``, so its output is pure ASCII and
+    would NOT reproduce the character/byte offset divergence. cTrader sends
+    multi-byte characters literally, so a faithful reproduction needs this.
+    """
+    body = json.dumps(
+        {"clientMsgId": "test", "payloadType": payload_type, "payload": payload},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return body.encode("utf-8")
+
+
 def length_framed(data: bytes) -> bytes:
     return LENGTH_PREFIX.pack(len(data)) + data
 
@@ -317,6 +332,45 @@ class TestRawFramer:
         messages = framer.feed(blob)
         assert len(messages) == 1
         assert messages[0]["payload"]["ctidTraderAccount"][0]["ctidTraderAccountId"] == 49141317
+
+    def test_non_ascii_content_does_not_corrupt_the_stream(self):
+        """Regression: consumed offsets were computed in CHARACTERS but deleted in
+        BYTES. A multi-byte UTF-8 character made the two diverge, leaving stray
+        bytes that permanently broke parsing. A 2714-symbol response (many with
+        non-ASCII names) triggered it against the live demo.
+
+        Uses raw UTF-8 (as the server sends), not \\u escapes.
+        """
+        framer = MessageFramer(Framing.RAW)
+        first = raw_utf8_envelope(2115, {"symbol": [{"symbolName": "US Tech 100™"}, {"symbolName": "Café"}]})
+        second = raw_utf8_envelope(2117, {"symbol": [{"symbolId": 1}]})
+        messages = framer.feed(first + second)
+        assert [m["payloadType"] for m in messages] == [2115, 2117]
+        assert framer.pending_bytes == 0, "nothing may be left stranded in the buffer"
+
+    def test_the_regression_test_would_actually_catch_the_bug(self):
+        # Guards the guard: the envelope must contain multi-byte characters, or the
+        # character/byte divergence is never exercised and the test is vacuous.
+        blob = raw_utf8_envelope(2115, {"symbolName": "US Tech 100™"})
+        assert len(blob) > len(blob.decode("utf-8")), "envelope must be multi-byte"
+
+    def test_emoji_and_cjk_do_not_corrupt_the_stream(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = (
+            raw_utf8_envelope(2115, {"note": "🍎 日本円 €"})
+            + raw_utf8_envelope(2101, {})
+            + raw_utf8_envelope(2150, {})
+        )
+        messages = framer.feed(blob)
+        assert [m["payloadType"] for m in messages] == [2115, 2101, 2150]
+        assert framer.pending_bytes == 0
+
+    def test_leading_whitespace_plus_non_ascii_still_frames(self):
+        framer = MessageFramer(Framing.RAW)
+        blob = b"  \n" + raw_utf8_envelope(2115, {"note": "naïve"}) + raw_utf8_envelope(2101, {})
+        messages = framer.feed(blob)
+        assert [m["payloadType"] for m in messages] == [2115, 2101]
+        assert framer.pending_bytes == 0
 
 
 class TestPayloadNames:

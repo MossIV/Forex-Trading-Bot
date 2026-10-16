@@ -483,8 +483,8 @@ it was good — but every phase now has a **gate**.
 | **3. Cost model + backtester** | Backtester replaying the same Strategy classes; spread/commission/swap model | **G-3** backtest P&L reconciles against a hand-computed trade; swap modelled incl. triple-Wednesday |
 | **4. Validation harness** | Purged walk-forward, CPCV, PBO, DSR, SPA, Monte Carlo, trial ledger | **G-4** harness runs end-to-end and *fails* a deliberately overfit control strategy |
 | **5. Risk manager** | Sizing, heat on correlated book, graduated kill-switch | **G-5** every veto condition fires in a unit test; risk-of-ruin tables reproduce |
-| **6. Paper trading** | Full pipeline, live data, simulated fills, on the VPS | **G-6** ≥ 100 executed paper trades AND ≥ 3 months; health verdict correct through a weekend + DST-free period |
-| **7. Live, minimal size** | Real money at minimum sizing, conservative halt thresholds | **G-7** phased ramp 10% → 25% → 50% → 100% with predetermined checks and **no re-optimisation after seeing results** |
+| **6. Demo trading** on the broker's **demo account** through the real API (option B, D-030) | **G-6** ≥ 100 executed demo trades AND ≥ 3 months; health verdict correct across a weekend; **idealised-fill caveat recorded with every result** |
+| **7. Live, minimal size**, phased 10% → 25% → 50% → 100%. | **G-7** ramp completed with predetermined checks; **no re-optimisation** after seeing results. **Out of scope while demo-only (D-029).** |
 
 **R-16.1** No phase may be entered before its predecessor's gate passes. [D]
 
