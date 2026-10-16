@@ -1894,3 +1894,98 @@ Sizing is a fixed placeholder (Phase 5 owns it). Slippage is not modelled at all
 so every figure is an **upper bound**. No walk-forward, no out-of-sample split, no CPCV,
 no deflated Sharpe — none exist until Phase 4. The April 2023 archive hole is skipped as
 an entry point rather than scored.
+
+---
+
+## D-039 — Phase 4 complete: **G-4 PASSED**, and no configuration survives
+
+**Date:** 2026-10-04
+**Status:** Accepted. Phase 4 closed.
+
+### The gate, and why it is inverted
+
+**G-4: the harness must FAIL a deliberately overfit control strategy.** A filter that
+passes everything is indistinguishable from no filter, so it is tested the only way a
+filter can be — point it at something already known to be worthless and confirm it says
+no. The control runs **first**; if it is not rejected, nothing the harness says about a
+real strategy is worth reading.
+
+Three controls, each attacking a different way a backtest lies:
+
+| Control | What it attacks |
+|---|---|
+| `noise_matrix` | The null. N pure-noise configurations; the best of them must not clear the bar. |
+| `planted_overfit_matrix` | One column fitted to the in-sample half by construction — no strategy machinery, so this tests the **statistics** alone. |
+| `NoiseStrategy` | A real `Strategy` with parameters, a grid, and no edge. The realistic end-to-end control. |
+
+### Built
+
+| Module | Role |
+|---|---|
+| `validation/metrics.py` | Sharpe, probabilistic Sharpe, **deflated** Sharpe, moments, drawdown |
+| `validation/ledger.py` | Every configuration ever tried — the prerequisite for deflation |
+| `validation/splits.py` | Purged walk-forward and CPCV, with purge and embargo |
+| `validation/pbo.py` | Probability of backtest overfitting, via CSCV |
+| `validation/montecarlo.py` | Bootstrap and trade-order shuffling |
+| `validation/controls.py` | The deliberately overfit things the harness must reject |
+| `validation/harness.py` | Thresholds declared up front, and a verdict |
+
+### The result: the control is rejected, and so is everything else
+
+```
+CONTROL (noise, 6 configs, 1,207 trades)
+  in-sample winner SR 0.049
+  [FAIL] deflated_sharpe  0.2342  (bar 0.95)
+  [FAIL] pbo              0.262   (bar 0.20)
+  -> G-4 CONTROL REJECTED as required
+
+ma_crossover   winner fast=8,slow=21   SR 0.017  OOS +10.58
+  [FAIL] deflated_sharpe  0.0711   [FAIL] pbo  0.726
+
+bollinger      winner period=20,std=2  SR 0.021  OOS -121.73
+  [FAIL] deflated_sharpe  0.0547   [FAIL] pbo  0.238   [FAIL] OOS SR -0.077
+```
+
+**Every real configuration fails, for the same reason the control does.** A raw Sharpe of
+0.017–0.021 is not slightly below the bar — it is statistically indistinguishable from
+selection noise, and the deflated Sharpe says so at 0.05–0.07 against a 0.95 bar.
+
+The `pbo` figures are the sharpest evidence: **ma_crossover's in-sample winner fell below
+the out-of-sample median in 73% of CSCV splits.** Picking the best configuration made it
+*worse* than picking at random, which is what overfitting looks like when it is measured
+rather than suspected.
+
+### The seven-configuration claim, reproduced
+
+Research doc 04's claim — that ~7 configurations can manufacture an in-sample Sharpe of 1.0
+— is not a loose warning. Worked through, it fixes the implied across-trial Sharpe spread:
+at sd = 0.72 the expected best of 7 is `0.72 x 1.3875 = 0.999`. It is asserted as a test.
+
+### Bugs the gate exposed
+
+1. **The control traded 6 times instead of ~1,200.** The pip heuristic was inverted
+   (`close > 20` for a 1.1-priced pair), making stops physically unreachable, so positions
+   never closed. The control was then rejected for *having no trades* — a **false pass**.
+   A gate that passes for the wrong reason is worse than one that fails, because it looks
+   like evidence.
+2. **Drawdown read 1801%.** Drawdown is a fraction of the peak, so it is meaningless
+   without the account base; it was being measured against 1.0 while returns were in NZD.
+   Both the control and the real strategies failed the check for a reason unrelated to the
+   strategy. Fixed by threading `initial_equity` through — and by making the equity curve
+   derive from the returns when none is supplied, since a check that **cannot** fail is
+   worse than no check.
+3. **The trial ledger was reset.** The buggy control runs recorded configurations whose
+   positions never closed — an artefact, not a trial of those configurations. Discarded
+   deliberately and stated, rather than left to dilute the across-trial variance. The
+   ledger's own rule is that trials are not forgotten; the exception is a trial that never
+   measured what it claimed to.
+
+### What this establishes
+
+The project now has a harness that **rejects**, which is what Phase 4 existed to produce.
+The Phase 2 strategies were reference implementations whose only job was proving the
+interface, and they do not have an edge — which is a finding, not a failure. Phase 5 can
+proceed on the risk layer, but **no strategy has yet earned the right to be sized by it**.
+
+Recorded: the honest position is that this design space has not produced a tradable edge,
+and nothing should go near live money until one survives this harness.

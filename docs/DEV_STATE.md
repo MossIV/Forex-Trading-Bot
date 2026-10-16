@@ -5,8 +5,8 @@ development session — human or agent — before touching code. It records wher
 is decided, what is blocked, and what happens next.
 
 **Last updated:** 2026-10-04
-**Current phase:** **Phase 4 — Validation harness** *(next)*. Phases 0–3 closed
-(**G-0, G-1, G-2, G-3 all passed**). Costs, broker bars, the bar-replay engine and the
+**Current phase:** **Phase 5 — Risk manager** *(next)*. Phases 0–4 closed
+(**G-0 through G-4 all passed**). Costs, broker bars, the bar-replay engine and the
 hand-computation reconciliation are all done, and spreads are now **measured** (V29) rather
 than assumed. Phase 3's headline finding: **gross +1,181.40 NZD but net NEGATIVE under every
 preset — costs exceed gross by 115–132%**, with swap 40–46% of all costs. So Phase 4 is
@@ -89,6 +89,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-035** | ✅ **FIXED: silent 100× price error on every JPY pair.** `trendbars_to_candles` divided by `10 ** digits`; cTrader scales trendbar prices by a **fixed 100000**. Right for all 5-digit pairs by coincidence, wrong by 100× for JPY. Caught by D-034's parity check (USDJPY diff showed `15762.77`). **15762.771 → 0.00300** after the fix. An existing test had *encoded* the bug. **Lesson: a self-consistent system cannot detect its own scale errors.** | 2026-10-04 |
 | **D-036** | ✅ **Cost model built — V10 answered by measurement.** No swap table needed: the symbol record carries commission rate/type, `swapLong`/`swapShort`, `swapCalculationType` (PIPS), `swapRollover3Days` (**3 = Wednesday**) and `swapTime`. Also carries `scheduleTimeZone = America/New_York` with `startSecond = 61200` (17:00) — **independent confirmation of D-034**. Found the demo's commission config matches **no published account** (EURUSD $2.50/lot, other five $0) → **no default account preset**; OD-5 needs a decision. Caught a base-vs-quote currency bug in my own new code. 489 tests. | 2026-10-04 |
 | **D-038** | ✅ **Phase 3 complete — G-3 PASSED.** Bar-replay engine + hand-computed reconciliation (`|net - (gross - costs)|` = **0.00e+00** across 4,742 trades). Spreads **measured** from the live spot feed — spot prices use the same fixed ×100000 scale (D-035 again). FX conversion **derived** from broker quotes, not invented. Found a **swap sign bug** via the hand computation. **Headline: gross +1,181.40 NZD but net NEGATIVE under all three presets** — costs 115–132% of gross, swap 40–46% of costs. 531 tests. | 2026-10-04 |
+| **D-039** | ✅ **Phase 4 complete — G-4 PASSED.** Deflated Sharpe, trial ledger, purged walk-forward + CPCV, PBO via CSCV, Monte Carlo, 3 controls. The noise control is **rejected** (DSR 0.234, PBO 0.262) — and **so is every real configuration**: ma_crossover DSR 0.071 / PBO 0.726, bollinger DSR 0.055 / PBO 0.238 / OOS −0.077. Selection made ma_crossover *worse* than random in 73% of splits. Found a **false-pass in the gate itself** (control rejected for having no trades) and a **1801% drawdown artefact**. | 2026-10-04 |
 | **D-037** | ✅ **OD-5 decided (report both presets, no default); B done; cache provenance fixed.** Broker history now feeds the cache: **H4 8,492–8,508 bars/pair back to 2021-04-16, D1 ~6,050 back to 2005-01-01, off-grid 0** — so grid parity is **structural**, no resampling in the loop. Found the cache was **mixing two bar grids** (1,265 stale Yahoo D1 bars merged with the broker's) → added a `source` column with quarantine migration. Found **two kinds of gap**: market holidays (checker limitation, V31) and a genuine symbol-independent **13-day H4 archive hole** in Apr 2023 (V30). 502 tests. | 2026-10-04 |
 
 ---
@@ -145,9 +146,13 @@ gate passes.**
   - Triple-swap Wednesday exercised on real held-over trades.
   - **Finding: gross +1,181.40 NZD, net NEGATIVE on every preset** (costs 115–132% of
     gross; swap 40–46% of all costs). **531 tests.** Recorded **D-038**.
-- [ ] **Phase 4 — Validation harness**: purged walk-forward, CPCV, PBO, DSR, SPA, Monte
-  Carlo, trial ledger.
-  - **Gate G-4:** harness **fails** a deliberately overfit control strategy.
+- [x] **Phase 4 — Validation harness**: deflated Sharpe, trial ledger, purged walk-forward
+  and CPCV, PBO via CSCV, Monte Carlo, and three controls.
+  - **Gate G-4 ✅ PASSED** — the noise control is rejected on deflation (DSR 0.234) and
+    PBO (0.262). Controls run FIRST: a filter that cannot reject is not a filter.
+  - **Finding: every real configuration fails too** — ma_crossover DSR 0.071 / PBO 0.726,
+    bollinger DSR 0.055 / PBO 0.238 / OOS -0.077. Picking the best configuration made
+    ma_crossover *worse* than random in 73% of splits. Recorded **D-039**.
 - [ ] **Phase 5 — Risk manager**: sizing, correlated-book heat, graduated kill-switch.
   - **Gate G-5:** every veto condition fires in a unit test; ruin tables reproduce.
 - [ ] **Phase 6 — Paper trading** on the VPS.
