@@ -918,7 +918,7 @@ The rejection is **identical to our own client's**, and the server's Logout is s
 byte-identical:
 
 ```
-8=FIX.4.4|9=114|35=5|34=1|49=CSERVER|50=TRADE|52=...|56=demo.blackbull.2145332|57=TRADE|58=RET_ACCOUNT_DISABLED|10=245
+8=FIX.4.4|9=114|35=5|34=1|49=CSERVER|50=TRADE|52=...|56=demo.blackbull.<login>|57=TRADE|58=RET_ACCOUNT_DISABLED|10=245
 ```
 
 **The vendor's own library cannot log on either.** Whatever is wrong, it is not our code.
@@ -981,7 +981,7 @@ Points 3 and 4 together are unusually strong: they show the failure is independe
 
 > *"FIX API access is not available to retail clients, including demo accounts. Therefore the
 > `RET_ACCOUNT_DISABLED` response is consistent with this access restriction. We can also confirm
-> that your demo account 2145332 is currently active."*
+> that your demo account <login> is currently active."*
 > — BlackBull Markets Customer Support
 
 **This is a policy, not a toggle.** There is no setting to enable; the entitlement is simply not
