@@ -101,6 +101,7 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-039** | ✅ **Phase 4 complete — G-4 PASSED.** Deflated Sharpe, trial ledger, purged walk-forward + CPCV, PBO via CSCV, Monte Carlo, 3 controls. The noise control is **rejected** (DSR 0.234, PBO 0.262) — and **so is every real configuration**: ma_crossover DSR 0.071 / PBO 0.726, bollinger DSR 0.055 / PBO 0.238 / OOS −0.077. Selection made ma_crossover *worse* than random in 73% of splits. Found a **false-pass in the gate itself** (control rejected for having no trades) and a **1801% drawdown artefact**. | 2026-10-04 |
 | **D-040** | ✅ **Phase 5 complete — G-5 PASSED.** Sizing from a risk budget (`risk/sizing.py`), correlation-adjusted heat with visible gaps (`risk/manager.py`), graduated kill-switch with hysteresis and a cooldown (`risk/killswitch.py`), ruin tables (`risk/ruin.py`). **Every `VetoCode` has a test and the enum is checked against the tested set** — a veto without a guarantee fails the suite. Ruin reproduces the hand-computed compounding result. No strategy has earned the right to be sized by it. | 2026-10-04 |
 | **D-041** | ⛔ **Phase 6 attempted — HARD BLOCKED on wall-clock time.** G-6 needs **≥ 100 paper trades AND ≥ 3 months**. **V23 was never the blocker**: a real 0.01-lot demo order was **accepted** (`executionType=2`, orderId returned, position opened) — assumed broken for months and never tested. The first live order exposed **two adapter bugs**: `submit_order` treats ORDER_ACCEPTED as a fill then *raises* instead of returning a failure, and position prices parse as `1e-05`. Probe positions were closed and verified by re-reading. | 2026-10-04 |
+| **D-042** | ✅ **Order execution fixed and verified live.** `submit_order` is a real state machine; `OrderResult` gained `OrderStatus` (the contract could not express accepted-but-not-filled, which is why it raised from a succeeding path). Going live exposed **three scaling bugs**: response prices are `double` (→ `1e-05`), request prices are decimal (a stop was sent at 109000 → `TRADING_BAD_STOPS`), and `ORDER_ERROR_EVENT` (2132) was never read so rejections looked like timeouts. `price_to_int`/`int_to_price` deleted. Live: fill_price 1.12319, broker agrees, 0 positions left open. 660 tests. | 2026-10-04 |
 | **D-037** | ✅ **OD-5 decided (report both presets, no default); B done; cache provenance fixed.** Broker history now feeds the cache: **H4 8,492–8,508 bars/pair back to 2021-04-16, D1 ~6,050 back to 2005-01-01, off-grid 0** — so grid parity is **structural**, no resampling in the loop. Found the cache was **mixing two bar grids** (1,265 stale Yahoo D1 bars merged with the broker's) → added a `source` column with quarantine migration. Found **two kinds of gap**: market holidays (checker limitation, V31) and a genuine symbol-independent **13-day H4 archive hole** in Apr 2023 (V30). 502 tests. | 2026-10-04 |
 
 ---
@@ -176,8 +177,11 @@ gate passes.**
     a weekend. The 3-month term cannot be compressed.
   - **V23 ✅ CLOSED as a non-issue (D-041)** — the token can trade; a demo order was
     accepted. It was assumed broken for months and never tested.
-  - **New: two adapter bugs** — `submit_order` treats ORDER_ACCEPTED as a fill and raises
-    rather than returning `success=False`; position prices parse as `1e-05`.
+  - **Adapter bugs ✅ FIXED (D-042)** — `submit_order` is now a real state machine
+    (`OrderStatus` with accepted/partial/timeout), and **three scaling bugs** were found
+    by going live: response prices are `double` not scaled ints, request prices are
+    decimal not `x10^digits`, and `ORDER_ERROR_EVENT` (2132) was never read. Verified
+    live: fill_price 1.12319, broker state agrees, book left clean.
   - **New:** VPS deployment needs access to the Oracle Cloud host.
 - [ ] **Phase 7 — Live, minimal size**, phased 10% → 25% → 50% → 100%.
   - **Gate G-7:** ramp completed with predetermined checks; **no re-optimisation** after

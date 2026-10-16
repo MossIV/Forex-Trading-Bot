@@ -2149,3 +2149,96 @@ Phase 6 cannot begin, but not for the reason we believed for months. The token w
 fine; the execution path underneath it is not. **Had we not measured, we would have told the
 user to go and obtain a new token — solving a problem that did not exist while the real one
 sat untouched one layer down.**
+
+---
+
+## D-042 — Order execution is now correct: the state machine, and three scaling bugs
+
+**Date:** 2026-10-04
+**Status:** Fixed and **verified against the live broker**. 660 tests passing.
+
+### What was asked
+
+Fix `submit_order` so the machine works properly before any strategy search. It turned out
+to be four defects, not one — and three of them were only findable by going live.
+
+### 1. The contract could not express the state that every order passes through
+
+`OrderResult` carried only success/failure. But cTrader reports `ORDER_ACCEPTED` (2) —
+"passed validation" — as a **distinct event** from `ORDER_FILLED` (3), and the accepted
+event genuinely carries `price = 0.0` because nothing has filled. The adapter treated
+acceptance as the outcome and raised `ValueError: a successful OrderResult must carry
+ticket and fill_price` — **from inside a path that believed it had succeeded**.
+
+Added `OrderStatus` (FILLED / PARTIAL / ACCEPTED / REJECTED / CANCELLED / EXPIRED /
+TIMEOUT / UNKNOWN) with `is_terminal` and `needs_reconciliation`. `success` is now True
+**only** for a full fill, and the contract rejects any other combination.
+
+`TIMEOUT` is deliberately *not* a failure: no terminal event means the order's fate is
+unknown, and reporting failure would be a claim we cannot support.
+
+### 2–4. Three scaling bugs, each invisible on its own
+
+Going live exposed what no unit test could have:
+
+| Field | What we assumed | What it is | Symptom |
+|---|---|---|---|
+| `position.price`, `deal.executionPrice` | `int`, ÷ 10^digits | **`double`**, decimal | `open_price = 1e-05` |
+| request `stopLoss` / `takeProfit` | `int`, × 10^digits | **`double`**, decimal | a stop at 109,000 |
+| validation errors | — | `ORDER_ERROR_EVENT` (2132) | rejections looked like timeouts |
+
+Measured, not inferred:
+
+```
+stopLoss = 109000  -> [ERROR 2132] TRADING_BAD_STOPS
+                      "should be < entry price. entry: 1.12262, SL: 109000.0"
+stopLoss = 1.09    -> [EXECUTION] filled, order.stopLoss = 1.09
+```
+
+The docs confirm it: `ProtoOAPosition.price`, `ProtoOAOrder.executionPrice` and
+`ProtoOADeal.executionPrice` are all declared **`double`**.
+
+**`ORDER_ERROR_EVENT` was declared in the adapter and never read.** A refused request was
+therefore indistinguishable from a broker that simply never answered — which is why the
+first sign of trouble was a *timeout*, the least informative failure available.
+
+`price_to_int` / `int_to_price` are gone. They were named for a convention that does not
+exist, and the test asserting their behaviour **encoded the bug** — the same pattern as
+D-035. They are replaced by `price_to_wire` / `wire_to_price`, which take no `digits`
+argument at all: removing the parameter removes the opportunity to get it wrong.
+
+### 5. Event routing
+
+Events are matched to the order they belong to rather than to whichever arrives first, so a
+concurrent submission cannot be credited with another's fill. Non-matching events are
+**parked, not dropped**. A terminal failure carrying no identity is adopted with the
+attribution flagged — swallowing a rejection and reporting a timeout is the worse error.
+
+### Live verification
+
+```
+status           : filled
+success          : True
+ticket           : 39580095
+fill_price       : 1.12319          <- a real EURUSD price
+events_seen      : 2                <- followed BOTH events
+positions after  : 1
+  ticket=39580095 EURUSD long size=0.01 open_price=1.12319   <- broker agrees
+PASS — reported FILLED and the position exists with that ticket
+cleanup: 0 open positions (clean)
+```
+
+Broker state agrees with the reported outcome, which is the only claim worth making.
+
+### The meta-pattern, stated plainly
+
+**This is the fourth time a scaling assumption has been wrong in this project** — trendbar
+prices (D-035), the bar grid (D-034), the demo's commission (D-036), and now prices in both
+directions. Every one was invisible to internal consistency and found only against an
+external reference. The lesson is not "check the docs"; it is that **a value can be
+plausible, self-consistent, and wrong**, and only an outside measurement settles it.
+
+### Housekeeping
+
+Every probe cleaned up after itself and **verified by re-reading the book**. Four positions
+were opened and closed across the investigation; the account ends with **0 open positions**.

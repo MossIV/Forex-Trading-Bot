@@ -39,8 +39,9 @@ view-only, so ``submit_order`` cannot be exercised live yet.
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from broker.base_adapter import BrokerAdapter
 from broker.openapi_client import OpenApiClient, OpenApiError, TRENDBAR_PERIOD, TIMEFRAME_PERIOD
@@ -54,6 +55,7 @@ from core.contracts import (
     Direction,
     OrderIntent,
     OrderResult,
+    OrderStatus,
     OrderType as DomainOrderType,
     Position,
     SymbolInfo,
@@ -69,8 +71,8 @@ __all__ = [
     "PositionStatusCode",
     "lots_to_volume",
     "volume_to_lots",
-    "price_to_int",
-    "int_to_price",
+    "price_to_wire",
+    "wire_to_price",
     "money_to_float",
 ]
 
@@ -109,6 +111,27 @@ class PositionStatusCode:
     ERROR = 4
 
 
+class OrderStatusCode:
+    ACCEPTED = 1
+    FILLED = 2
+    REJECTED = 3
+    EXPIRED = 4
+    CANCELLED = 5
+
+
+#: Execution events that settle an order. ORDER_ACCEPTED (2) is deliberately absent: it
+#: means "passed validation", not "done", and the fill arrives in a later event.
+TERMINAL_EXECUTION = frozenset({
+    ExecutionType.ORDER_FILLED,
+    ExecutionType.ORDER_REJECTED,
+    ExecutionType.ORDER_CANCELLED,
+    ExecutionType.ORDER_EXPIRED,
+})
+
+#: Execution events that are not about an order at all — account cashflows.
+UNRELATED_EXECUTION = frozenset({9, 10, 12})        # SWAP, DEPOSIT_WITHDRAW, BONUS_*
+
+
 class APIPayload:
     """Payload types this adapter uses beyond the protocol/client sets."""
 
@@ -136,6 +159,262 @@ GOOD_TILL_CANCEL = 2
 
 
 # --------------------------------------------------------------------------- #
+# Order state machine
+# --------------------------------------------------------------------------- #
+
+class _OrderTracker:
+    """Follows one order's execution events to a real conclusion.
+
+    Kept separate from the adapter so the whole state machine is testable against
+    synthetic event sequences, with no socket involved. Every branch below is one of the
+    ``ProtoOAExecutionType`` values, so a sequence the server can actually produce can be
+    replayed in a unit test.
+    """
+
+    def __init__(
+        self, *, client_order_id: str, requested_volume: int, lot_size: int,
+        digits: int, requested_size: float,
+    ) -> None:
+        self.client_order_id = client_order_id
+        self.requested_volume = requested_volume
+        self.lot_size = lot_size
+        self.digits = digits
+        self.requested_size = requested_size
+
+        self.order_id: int | None = None
+        self.ticket: int | None = None
+        self.accepted = False
+        self.filled_volume = 0
+        self.fill_price: float | None = None
+        self.execution_type = 0
+        self.error_code: str | None = None
+        self.error_description: str | None = None
+        self.events_seen = 0
+        self.terminal = False
+        #: True when an event was adopted without an identity to match it against.
+        self.attribution_assumed = False
+
+    # ------------------------------------------------------------------ #
+    # Routing
+    # ------------------------------------------------------------------ #
+
+    def belongs_to_us(self, body: Mapping[str, Any]) -> bool:
+        """Whether this event is about OUR order.
+
+        Matching matters: taking whichever event arrives first means a concurrent
+        submission's fill could be recorded against this order. ``clientOrderId`` is
+        preferred because it is the identifier we chose; ``orderId`` is the fallback once
+        the server has assigned one.
+
+        Before either is known, an event is adopted if it carries **any** trade identity —
+        an ``orderId``, a ``positionId`` or a ``dealId``. Requiring the ``order`` object
+        specifically would reject a fill that arrives with only its position, which is a
+        shape the server can produce.
+
+        A **terminal failure carrying no identity at all** is also adopted. That is an
+        assumption, and it is the deliberate one: swallowing a rejection and reporting a
+        timeout instead would hide a real failure behind a benign-sounding word. Whether
+        attribution was assumed is recorded on the tracker and surfaced in the result.
+        """
+        order = body.get("order") or {}
+        position = body.get("position") or {}
+        deal = body.get("deal") or {}
+
+        event_client_id = order.get("clientOrderId")
+        if event_client_id is not None:
+            return str(event_client_id) == self.client_order_id
+
+        event_order_id = order.get("orderId")
+        if self.order_id is not None:
+            return event_order_id == self.order_id
+
+        if event_order_id is not None:
+            return True
+        if position.get("positionId") is not None or deal.get("dealId") is not None:
+            return True
+
+        return int(body.get("executionType", 0)) in (
+            ExecutionType.ORDER_REJECTED,
+            ExecutionType.ORDER_CANCELLED,
+            ExecutionType.ORDER_EXPIRED,
+        )
+
+    # ------------------------------------------------------------------ #
+    # The machine
+    # ------------------------------------------------------------------ #
+
+    def observe(self, body: Mapping[str, Any]) -> bool:
+        """Feed one execution event in. Returns whether it belonged to this order."""
+        execution_type = int(body.get("executionType", 0))
+        if execution_type in UNRELATED_EXECUTION:            # SWAP / deposit / bonus
+            return False
+        if not self.belongs_to_us(body):
+            return False
+
+        self.events_seen += 1
+        self.execution_type = execution_type
+        order = body.get("order") or {}
+        position = body.get("position") or {}
+        deal = body.get("deal") or {}
+
+        if self.order_id is None and not order.get("orderId") \
+                and not order.get("clientOrderId"):
+            # Adopted without an identity to match on. Recorded, because a later event
+            # that *does* carry a different orderId could then contradict this one.
+            self.attribution_assumed = True
+
+        if self.order_id is None:
+            self.order_id = order.get("orderId")
+        ticket = position.get("positionId") or order.get("orderId")
+        if ticket is not None:
+            self.ticket = int(ticket)
+
+        self.error_code = body.get("errorCode") or order.get("errorCode") or self.error_code
+
+        if execution_type == ExecutionType.ORDER_ACCEPTED:
+            # Not terminal. The order exists and is executing; the fill is a later event.
+            self.accepted = True
+            return True
+
+        if execution_type == ExecutionType.ORDER_PARTIAL_FILL:
+            self.filled_volume += int(order.get("executedVolume") or 0)
+            self._capture_price(deal, position, order)
+            return True
+
+        if execution_type == ExecutionType.ORDER_FILLED:
+            executed = int(order.get("executedVolume") or 0)
+            self.filled_volume = executed or self.requested_volume
+            self._capture_price(deal, position, order)
+            self.terminal = True
+            return True
+
+        if execution_type in (ExecutionType.ORDER_REJECTED,
+                              ExecutionType.ORDER_CANCELLED,
+                              ExecutionType.ORDER_EXPIRED):
+            self.terminal = True
+            return True
+
+        if execution_type == ExecutionType.ORDER_REPLACED:
+            return True              # pending order amended; keep waiting
+
+        return True                  # ORDER_CANCEL_REJECTED and anything new
+
+    def observe_error(self, body: Mapping[str, Any]) -> None:
+        """A validation error arrived on ``ORDER_ERROR_EVENT`` (2132).
+
+        These carry no order identity, so attribution is assumed — but the alternative is
+        worse: an unread error channel makes a rejected request indistinguishable from a
+        broker that simply never answered. Measured example:
+
+            stopLoss = 109000 -> errorCode TRADING_BAD_STOPS
+                                 "should be < entry price. entry: 1.12262, SL: 109000.0"
+        """
+        self.error_code = str(body.get("errorCode") or self.error_code or "")
+        self.error_description = str(body.get("description") or self.error_description or "")
+        self.execution_type = ExecutionType.ORDER_REJECTED
+        self.attribution_assumed = True
+        self.events_seen += 1
+        self.terminal = True
+
+    def _capture_price(self, deal: Mapping[str, Any], position: Mapping[str, Any],
+                       order: Mapping[str, Any]) -> None:
+        """Take the fill price from the most trustworthy source available.
+
+        A ``deal`` is the actual execution, so it wins. Prices are read only when
+        non-zero: the acceptance event carries ``price = 0.0``, and a zero divided by the
+        scale would look like a plausible tiny price rather than the absence of one.
+        """
+        for candidate in (deal.get("executionPrice"), position.get("price"),
+                          order.get("executionPrice"), order.get("price")):
+            if candidate:
+                self.fill_price = wire_to_price(candidate)
+                return
+
+    # ------------------------------------------------------------------ #
+    # Result
+    # ------------------------------------------------------------------ #
+
+    @property
+    def status(self) -> OrderStatus:
+        et = self.execution_type
+        if et == ExecutionType.ORDER_FILLED:
+            return OrderStatus.FILLED
+        if et == ExecutionType.ORDER_REJECTED:
+            return OrderStatus.REJECTED
+        if et == ExecutionType.ORDER_CANCELLED:
+            return OrderStatus.CANCELLED
+        if et == ExecutionType.ORDER_EXPIRED:
+            return OrderStatus.EXPIRED
+        if et == ExecutionType.ORDER_PARTIAL_FILL:
+            return OrderStatus.PARTIAL
+        if self.accepted:
+            # Accepted but no terminal event arrived in time. NOT a failure: the order may
+            # still fill, so this demands reconciliation rather than a retry.
+            return OrderStatus.ACCEPTED
+        return OrderStatus.TIMEOUT
+
+    def to_result(self) -> OrderResult:
+        status = self.status
+        if status is OrderStatus.FILLED:
+            # A fill with no readable price is not something to report as success.
+            if self.fill_price is None:
+                return OrderResult(
+                    client_order_id=self.client_order_id,
+                    success=False,
+                    status=OrderStatus.TIMEOUT,
+                    ticket=self.ticket,
+                    requested_size=self.requested_size,
+                    events_seen=self.events_seen,
+                    error_msg=(
+                        "the order reported as filled but carried no readable fill price; "
+                        "reconcile against broker state before acting"
+                    ),
+                )
+            return OrderResult(
+                client_order_id=self.client_order_id,
+                success=True,
+                status=OrderStatus.FILLED,
+                ticket=self.ticket,
+                fill_price=self.fill_price,
+                filled_size=volume_to_lots(self.filled_volume or self.requested_volume,
+                                           self.lot_size),
+                requested_size=self.requested_size,
+                events_seen=self.events_seen,
+            )
+
+        if status in (OrderStatus.ACCEPTED, OrderStatus.PARTIAL):
+            return OrderResult(
+                client_order_id=self.client_order_id,
+                success=False,                     # not filled, so not "success"
+                status=status,
+                ticket=self.ticket,
+                fill_price=self.fill_price,
+                filled_size=volume_to_lots(self.filled_volume, self.lot_size),
+                requested_size=self.requested_size,
+                events_seen=self.events_seen,
+                error_msg=(
+                    f"order is {status.value} — accepted but not confirmed filled. "
+                    f"Reconcile against broker state; do NOT resubmit"
+                ),
+            )
+
+        detail = self.error_code or f"executionType={self.execution_type}"
+        if self.error_description:
+            detail = f"{detail}: {self.error_description}"
+        assumed = (" [attribution assumed: the event carried no order identity]"
+                   if self.attribution_assumed else "")
+        return OrderResult(
+            client_order_id=self.client_order_id,
+            success=False,
+            status=status,
+            ticket=self.ticket,
+            requested_size=self.requested_size,
+            events_seen=self.events_seen,
+            error_msg=f"order {status.value} ({detail}){assumed}",
+        )
+
+
+# --------------------------------------------------------------------------- #
 # Scaling helpers — deliberately module-level and independently testable
 # --------------------------------------------------------------------------- #
 
@@ -158,13 +437,35 @@ def volume_to_lots(volume: int, lot_size: int) -> float:
     return volume / lot_size
 
 
-def price_to_int(price: float, digits: int) -> int:
-    """Price -> scaled integer. ``digits`` is per-symbol and must not be assumed."""
-    return int(round(price * (10 ** digits)))
+def price_to_wire(price: float) -> float:
+    """A price as it goes on the wire: **decimal, unscaled**.
+
+    cTrader's price fields are ``double`` on both directions — ``ProtoOAPosition.price``,
+    ``ProtoOAOrder.executionPrice``, ``ProtoOADeal.executionPrice`` are all declared
+    ``double``, and the request fields behave the same way. Measured on the demo:
+
+        stopLoss = 1.09     -> accepted; reads back as 1.09
+        stopLoss = 109000   -> TRADING_BAD_STOPS: "should be < entry price.
+                               entry: 1.12262, SL: 109000.0"
+
+    The scaling assumption this replaces (``price x 10 ** digits``) produced a stop at
+    109,000 on a pair trading at 1.12 — accepted by nothing, and silent because the
+    rejection arrives on a payload type that nothing was reading.
+
+    Only ``relativeStopLoss``/``relativeTakeProfit`` use a fixed 1/100000 scale, and they
+    are not used here.
+    """
+    return float(price)
 
 
-def int_to_price(value: int, digits: int) -> float:
-    return value / (10 ** digits)
+def wire_to_price(value: float) -> float:
+    """A price as it arrives from the wire: **decimal, unscaled**.
+
+    Applying ``10 ** digits`` to a response field is the mirror of the same mistake, and it
+    is why positions read back as ``1e-05``: ``int(1.12254)`` is 1, and ``1 / 100000`` is a
+    plausible-looking tiny price rather than an obvious absence of one.
+    """
+    return float(value)
 
 
 def money_to_float(value: int, money_digits: int) -> float:
@@ -213,6 +514,9 @@ class OpenApiAdapter(BrokerAdapter):
         self._symbol_details: dict[int, dict[str, Any]] = {}   # id   -> full record
         self._assets_by_id: dict[int, dict[str, Any]] = {}
         self._account: dict[str, Any] = {}
+        #: Execution events that arrived while another order was being tracked. Parked
+        #: rather than discarded, so a concurrent caller still finds them.
+        self._parked_execution: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ #
     # Connection
@@ -443,10 +747,10 @@ class OpenApiAdapter(BrokerAdapter):
                     symbol=str(symbol_name),
                     direction=Direction.LONG if side == TradeSide.BUY else Direction.SHORT,
                     size=volume_to_lots(int(trade.get("volume", 0)), lot_size),
-                    open_price=int_to_price(int(raw.get("price", 0)), digits),
+                    open_price=wire_to_price(raw.get("price") or 0.0),
                     open_time=open_time,
-                    sl=int_to_price(int(stop_loss), digits) if stop_loss else None,
-                    tp=int_to_price(int(take_profit), digits) if take_profit else None,
+                    sl=wire_to_price(stop_loss) if stop_loss else None,
+                    tp=wire_to_price(take_profit) if take_profit else None,
                 ))
             except (KeyError, ValueError, TypeError):
                 continue
@@ -463,12 +767,24 @@ class OpenApiAdapter(BrokerAdapter):
         self._client._send(request_type, body)
         return self._client.await_message(response_type)
 
-    def submit_order(self, intent: OrderIntent) -> OrderResult:
-        """Submit an order and wait for its execution event.
+    def submit_order(
+        self, intent: OrderIntent, *, deadline_seconds: float = 10.0
+    ) -> OrderResult:
+        """Submit an order and follow its execution events to a real conclusion.
 
-        ``clientOrderId`` carries ``intent.client_order_id`` straight through, so
-        cTrader itself enforces the idempotency the execution engine relies on
-        (R-12.1) — a retry cannot double-fill.
+        ``clientOrderId`` carries ``intent.client_order_id`` straight through, so cTrader
+        itself enforces the idempotency the execution engine relies on (R-12.1) — a retry
+        cannot double-fill.
+
+        **This is a state machine, not a single await.** A market order produces more than
+        one execution event: ``ORDER_ACCEPTED`` (2) means "passed validation", and the fill
+        arrives later as ``ORDER_FILLED`` (3). Treating the acceptance as the outcome is
+        what previously produced a ``ValueError`` from a path that believed it had
+        succeeded — an accepted order has no fill price because nothing has filled.
+
+        Events are matched to this order rather than to whichever arrives first, so a
+        concurrent submission cannot be mistaken for this one's fill. Events belonging to
+        other orders are **parked**, not dropped, so the other caller still finds them.
         """
         record = self._symbol_record(intent.symbol)
         digits = int(record.get("digits", 5))
@@ -479,6 +795,8 @@ class OpenApiAdapter(BrokerAdapter):
             return OrderResult(
                 client_order_id=intent.client_order_id,
                 success=False,
+                status=OrderStatus.REJECTED,
+                requested_size=intent.size,
                 error_msg=f"size {intent.size} lots rounds to zero volume at step {step_volume}",
             )
 
@@ -493,43 +811,72 @@ class OpenApiAdapter(BrokerAdapter):
             "label": intent.strategy_id,
         }
         if intent.sl is not None:
-            payload["stopLoss"] = price_to_int(intent.sl, digits)
+            payload["stopLoss"] = price_to_wire(intent.sl)
         if intent.tp is not None:
-            payload["takeProfit"] = price_to_int(intent.tp, digits)
+            payload["takeProfit"] = price_to_wire(intent.tp)
         if intent.limit_price is not None:
-            payload["limitPrice"] = price_to_int(intent.limit_price, digits)
+            payload["limitPrice"] = price_to_wire(intent.limit_price)
 
+        tracker = _OrderTracker(
+            client_order_id=intent.client_order_id,
+            requested_volume=volume,
+            lot_size=lot_size,
+            digits=digits,
+            requested_size=intent.size,
+        )
         self._client._send(APIPayload.NEW_ORDER_REQ, payload)
 
-        try:
-            reply = self._client.await_message(APIPayload.EXECUTION_EVENT)
-        except OpenApiError as exc:
-            return OrderResult(
-                client_order_id=intent.client_order_id, success=False, error_msg=str(exc)
-            )
+        deadline = time.monotonic() + deadline_seconds
+        while not tracker.terminal:
+            if not self._await_our_event(tracker, deadline):
+                break                      # window closed with no further events for us
 
-        body = reply.get("payload") or {}
-        execution_type = int(body.get("executionType", 0))
-        error_code = body.get("errorCode")
-        if execution_type == ExecutionType.ORDER_REJECTED or error_code:
-            return OrderResult(
-                client_order_id=intent.client_order_id,
-                success=False,
-                error_code=None if error_code in (None, "") else hash(str(error_code)),
-                error_msg=str(error_code or f"executionType={execution_type}"),
-            )
+        return tracker.to_result()
 
-        position = body.get("position") or {}
-        order = body.get("order") or {}
-        ticket = position.get("positionId") or order.get("orderId")
-        fill_price = position.get("price") or order.get("executionPrice") or order.get("price")
-        return OrderResult(
-            client_order_id=intent.client_order_id,
-            success=True,
-            ticket=int(ticket) if ticket is not None else None,
-            fill_price=int_to_price(int(fill_price), digits) if fill_price is not None else None,
-            filled_size=volume_to_lots(volume, lot_size),
-        )
+    def _await_our_event(self, tracker: "_OrderTracker", deadline: float) -> bool:
+        """Consume events until one belongs to ``tracker``, or the deadline passes.
+
+        **Reads both channels.** Execution events (2126) carry fills; validation errors
+        arrive on ``ORDER_ERROR_EVENT`` (2132). Reading only the execution channel is what
+        made a rejected request look like silence — the request was refused and nothing
+        was listening on the channel that said so.
+
+        The park is **scanned, not popped**: popping an event, deciding it is not ours and
+        parking it again would spin forever. Events that are not ours are parked once, on
+        the way in, and left for whichever caller is actually waiting for them.
+
+        ``tracker.observe`` is safe to probe with — it returns ``False`` before mutating
+        anything when the event belongs to someone else.
+        """
+        for index, parked in enumerate(self._parked_execution):
+            if tracker.observe(parked):
+                self._parked_execution.pop(index)
+                return True
+
+        channels = (APIPayload.EXECUTION_EVENT, APIPayload.ORDER_ERROR_EVENT)
+        turn = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            payload_type = channels[turn % len(channels)]
+            turn += 1
+            try:
+                reply = self._client.await_message(
+                    payload_type, timeout=min(remaining, 1.0)
+                )
+            except OpenApiError:
+                continue                     # nothing on this channel yet; try the other
+            body = reply.get("payload") or {}
+            if payload_type == APIPayload.ORDER_ERROR_EVENT:
+                tracker.observe_error(body)
+                return True
+            if tracker.observe(body):
+                return True
+            self._park_execution(body)          # not ours — leave it for its own caller
+
+    def _park_execution(self, body: Mapping[str, Any]) -> None:
+        self._parked_execution.append(dict(body))
 
     def modify_position(self, ticket: int, sl: float | None = None, tp: float | None = None) -> bool:
         position = next((p for p in self.get_open_positions() if p.ticket == ticket), None)
@@ -538,9 +885,9 @@ class OpenApiAdapter(BrokerAdapter):
         digits = int(self._symbol_record(position.symbol).get("digits", 5))
         payload: dict[str, Any] = {"positionId": ticket}
         if sl is not None:
-            payload["stopLoss"] = price_to_int(sl, digits)
+            payload["stopLoss"] = price_to_wire(sl)
         if tp is not None:
-            payload["takeProfit"] = price_to_int(tp, digits)
+            payload["takeProfit"] = price_to_wire(tp)
         try:
             self._send_and_await(APIPayload.AMEND_POSITION_REQ, APIPayload.EXECUTION_EVENT, payload)
         except OpenApiError:

@@ -17,10 +17,10 @@ from broker.openapi_adapter import (
     OrderTypeCode,
     PositionStatusCode,
     TradeSide,
-    int_to_price,
+    wire_to_price,
     lots_to_volume,
     money_to_float,
-    price_to_int,
+    price_to_wire,
     volume_to_lots,
 )
 from broker.openapi_client import OpenApiError
@@ -157,15 +157,23 @@ class TestScaling:
         with pytest.raises(ValueError, match="step_volume"):
             lots_to_volume(1.0, 10_000_000, 0)
 
-    def test_prices_scale_by_digits_not_money_digits(self):
-        assert price_to_int(1.10234, 5) == 110234
-        assert price_to_int(110.234, 3) == 110234
-        assert int_to_price(110234, 5) == pytest.approx(1.10234)
-        assert int_to_price(110234, 3) == pytest.approx(110.234)
+    def test_prices_pass_through_unscaled(self):
+        """Prices are `double` on the wire, in BOTH directions — no 10**digits.
 
-    def test_digits_are_per_symbol(self):
-        # Same raw integer means different prices on a 5-digit and a 3-digit pair.
-        assert int_to_price(110234, 5) != int_to_price(110234, 3)
+        This test previously asserted the opposite (1.10234 -> 110234 and back), which
+        encoded the bug rather than catching it. Measured on the demo:
+            stopLoss = 1.09    -> accepted, reads back as 1.09
+            stopLoss = 109000  -> TRADING_BAD_STOPS ("should be < entry price.
+                                  entry: 1.12262, SL: 109000.0")
+        """
+        assert price_to_wire(1.10234) == pytest.approx(1.10234)
+        assert wire_to_price(1.10234) == pytest.approx(1.10234)
+
+    def test_digits_do_not_affect_price_conversion(self):
+        # The old helpers took `digits`; dropping it removes the opportunity to get it
+        # wrong. A 3-digit pair's price is still just its price.
+        assert wire_to_price(157.919) == pytest.approx(157.919)
+        assert price_to_wire(157.919) == pytest.approx(157.919)
 
     def test_money_uses_money_digits(self):
         assert money_to_float(199606, 2) == pytest.approx(1996.06)
@@ -314,7 +322,7 @@ class TestOpenPositions:
     def test_maps_trade_data_and_scales_prices(self):
         raw = [{
             "positionId": 777, "positionStatus": PositionStatusCode.OPEN,
-            "price": 110234, "stopLoss": 109000, "takeProfit": 115000, "usedMargin": 50000,
+            "price": 1.10234, "stopLoss": 1.09, "takeProfit": 1.15, "usedMargin": 50000,
             "tradeData": {"symbolId": 1, "volume": 100_000, "tradeSide": TradeSide.BUY,
                           "openTimestamp": 1_700_000_000_000},
         }]
@@ -373,7 +381,7 @@ class TestSubmitOrder:
         adapter, client = connected_adapter(replies={
             APIPayload.EXECUTION_EVENT: {"payload": {
                 "executionType": ExecutionType.ORDER_FILLED,
-                "position": {"positionId": 555, "price": 110250},
+                "position": {"positionId": 555, "price": 1.10250},
             }},
         })
         result = adapter.submit_order(market_intent())
@@ -386,15 +394,15 @@ class TestSubmitOrder:
         assert payload["orderType"] == OrderTypeCode.MARKET
         assert payload["tradeSide"] == TradeSide.BUY
         assert payload["volume"] == 100_000              # 0.01 lots
-        assert payload["stopLoss"] == 109000             # scaled by digits
-        assert payload["takeProfit"] == 115000
+        assert payload["stopLoss"] == pytest.approx(1.09)   # DECIMAL, unscaled
+        assert payload["takeProfit"] == pytest.approx(1.15)   # DECIMAL, unscaled
 
     def test_client_order_id_is_passed_through_for_idempotency(self):
         # R-12.1: cTrader enforces it server-side, so a retry cannot double-fill.
         adapter, client = connected_adapter(replies={
             APIPayload.EXECUTION_EVENT: {"payload": {
                 "executionType": ExecutionType.ORDER_FILLED,
-                "position": {"positionId": 1, "price": 110250}}},
+                "position": {"positionId": 1, "price": 1.10250}}},
         })
         adapter.submit_order(market_intent(cid="unique-abc"))
         assert client.last_payload_for(APIPayload.NEW_ORDER_REQ)["clientOrderId"] == "unique-abc"
@@ -408,7 +416,7 @@ class TestSubmitOrder:
         adapter, client = connected_adapter(replies={
             APIPayload.EXECUTION_EVENT: {"payload": {
                 "executionType": ExecutionType.ORDER_FILLED,
-                "position": {"positionId": 1, "price": 110000}}},
+                "position": {"positionId": 1, "price": 1.10000}}},
         })
         adapter.submit_order(intent)
         assert client.last_payload_for(APIPayload.NEW_ORDER_REQ)["tradeSide"] == TradeSide.SELL
@@ -442,15 +450,15 @@ class TestModifyAndClose:
         return [{"positionId": 42, "positionStatus": PositionStatusCode.OPEN, "price": 110000,
                  "tradeData": {"symbolId": 1, "volume": 100_000, "tradeSide": TradeSide.BUY}}]
 
-    def test_modify_sends_scaled_sl_and_tp(self):
+    def test_modify_sends_decimal_sl_and_tp(self):
         adapter, client = connected_adapter(positions=self._open(), replies={
             APIPayload.EXECUTION_EVENT: {"payload": {"executionType": ExecutionType.ORDER_REPLACED}},
         })
         assert adapter.modify_position(42, sl=1.085, tp=1.20) is True
         payload = client.last_payload_for(APIPayload.AMEND_POSITION_REQ)
         assert payload["positionId"] == 42
-        assert payload["stopLoss"] == 108500
-        assert payload["takeProfit"] == 120000
+        assert payload["stopLoss"] == pytest.approx(1.085)
+        assert payload["takeProfit"] == pytest.approx(1.20)
 
     def test_modify_unknown_ticket_returns_false(self):
         adapter, _ = connected_adapter(positions=self._open())

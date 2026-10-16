@@ -14,6 +14,7 @@ from core.contracts import (
     Direction,
     OrderIntent,
     OrderResult,
+    OrderStatus,
     OrderType,
     Position,
     Signal,
@@ -226,16 +227,29 @@ class TestOrderIntent:
 
 class TestOrderResult:
     def test_success_requires_ticket_and_fill(self):
+        # `status` must be explicit: ORDER_ACCEPTED (validated, awaiting fill) is a real
+        # state that is neither success nor failure, so the contract cannot infer intent.
         with pytest.raises(ValueError, match="must carry ticket and fill_price"):
-            OrderResult(client_order_id="cid-1", success=True)
+            OrderResult(client_order_id="cid-1", success=True, status=OrderStatus.FILLED)
 
     def test_failure_requires_error_message(self):
         with pytest.raises(ValueError, match="must carry error_msg"):
-            OrderResult(client_order_id="cid-1", success=False)
+            OrderResult(client_order_id="cid-1", success=False, status=OrderStatus.REJECTED)
 
     def test_valid_success(self):
-        result = OrderResult(client_order_id="cid-1", success=True, ticket=42, fill_price=1.1001)
+        result = OrderResult(client_order_id="cid-1", success=True,
+                             status=OrderStatus.FILLED, ticket=42, fill_price=1.1001)
         assert result.success and result.ticket == 42
+
+    def test_success_cannot_be_claimed_for_a_non_fill(self):
+        # Guards the exact bug that made the adapter raise: "accepted" is not "filled".
+        with pytest.raises(ValueError, match="contradicts status"):
+            OrderResult(client_order_id="cid-1", success=True, status=OrderStatus.ACCEPTED,
+                        ticket=42)
+
+    def test_status_defaults_to_unknown_which_is_not_a_failure_claim(self):
+        with pytest.raises(ValueError, match="must carry error_msg"):
+            OrderResult(client_order_id="cid-1", success=False)
 
 
 # --------------------------------------------------------------------------- #

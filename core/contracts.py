@@ -230,26 +230,92 @@ class OrderIntent:
             raise ValueError("strategy_id and signal_id are required")
 
 
+class OrderStatus(str, Enum):
+    """Where an order actually got to.
+
+    The contract used to carry only ``success``/``failure``, which **cannot express the
+    state every market order passes through**: validated and accepted, awaiting the fill.
+    cTrader reports that as ``ProtoOAExecutionType.ORDER_ACCEPTED`` (2) — a distinct event
+    from ``ORDER_FILLED`` (3) — and the accepted event genuinely carries no fill price,
+    because no fill has happened yet.
+
+    That gap is what made the adapter raise ``ValueError`` from inside a path it believed
+    was succeeding. Adding the state is the fix; the raise was only the symptom.
+    """
+
+    FILLED = "filled"          # fully executed; ticket and fill price known
+    PARTIAL = "partial"        # some volume executed, the remainder outstanding
+    ACCEPTED = "accepted"      # passed validation and executing; outcome not yet known
+    REJECTED = "rejected"      # refused by the server
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+    #: No terminal event arrived inside the deadline. This is **not** a failure — the
+    #: order may still fill — so it must not be recorded as one.
+    TIMEOUT = "timeout"
+    UNKNOWN = "unknown"
+
+    @property
+    def is_filled(self) -> bool:
+        return self is OrderStatus.FILLED
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the outcome is settled. ``ACCEPTED`` and ``PARTIAL`` are not."""
+        return self not in (OrderStatus.ACCEPTED, OrderStatus.PARTIAL)
+
+    @property
+    def needs_reconciliation(self) -> bool:
+        """States where the broker may hold a position we have not confirmed.
+
+        Every one of these MUST be resolved by reading broker state rather than by
+        assuming the submission failed (R-12.2).
+        """
+        return self in (OrderStatus.ACCEPTED, OrderStatus.PARTIAL, OrderStatus.TIMEOUT,
+                        OrderStatus.UNKNOWN)
+
+
 @dataclass(frozen=True, slots=True)
 class OrderResult:
-    """Outcome of a submission. Exactly one of success / failure must be explicit."""
+    """Outcome of a submission.
+
+    ``success`` is retained as the coarse signal (True only for a full fill), but
+    ``status`` is the one to branch on: "not filled yet" and "rejected" are different
+    situations that need different handling, and collapsing them is how an engine ends up
+    either ignoring a live position or retrying into a double fill.
+    """
 
     client_order_id: str
     success: bool
+    status: OrderStatus = OrderStatus.UNKNOWN
     ticket: int | None = None
     fill_price: float | None = None
     filled_size: float | None = None
+    requested_size: float | None = None
     error_code: int | None = None
     error_msg: str | None = None
+    #: How many execution events were consumed — useful when diagnosing a state machine.
+    events_seen: int = 0
     timestamp: datetime = field(default_factory=utcnow)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "timestamp", _require_utc(self.timestamp, "OrderResult.timestamp"))
-        if self.success:
+
+        if self.success != self.status.is_filled:
+            raise ValueError(
+                f"success={self.success} contradicts status={self.status.value}; "
+                f"success is True only for a full fill"
+            )
+
+        if self.status is OrderStatus.FILLED:
             if self.ticket is None or self.fill_price is None:
-                raise ValueError("a successful OrderResult must carry ticket and fill_price")
+                raise ValueError("a filled OrderResult must carry ticket and fill_price")
+        elif self.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIAL):
+            # A ticket is required — the order exists and has an identity — but a fill
+            # price is NOT, because no fill has occurred.
+            if self.ticket is None:
+                raise ValueError(f"an {self.status.value} OrderResult must carry a ticket")
         elif not self.error_msg:
-            raise ValueError("a failed OrderResult must carry error_msg")
+            raise ValueError(f"a {self.status.value} OrderResult must carry error_msg")
 
 
 @dataclass(frozen=True, slots=True)
