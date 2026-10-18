@@ -51,14 +51,39 @@ cleanly and collects nothing:
 
 ## Steps
 
-### 1. On the NAS — install and verify the toolchain
+### 1. On the NAS — get the repo
 
 ```bash
-git clone <repo-url> ~/Forex-Trading-Bot && cd ~/Forex-Trading-Bot
-uv venv --python 3.11 .venv
-.venv/bin/python -m pip install -e .        # or: uv sync
-.venv/bin/python -m pytest -q               # must be green before anything else
+git clone -b chore/nas-portable https://github.com/MossIV/Forex-Trading-Bot.git ~/Forex-Trading-Bot
+cd ~/Forex-Trading-Bot
 ```
+
+**The sampler needs Python 3.11+ and nothing else.** Verified by inspecting the import graph:
+the entire path — `spread_tick.py` → `sample_spread_quiet.py` → `profile_spread.py` →
+`broker/openapi_client.py` → `costs/spread_profile.py` — pulls in **zero third-party
+packages**. It uses only `socket`, `ssl`, `json`, `struct`, `sqlite3`, `subprocess`,
+`argparse` and friends. It does not even import `core/bar_grid.py`, so the `tzdata`/`ZoneInfo`
+concern does not apply to it.
+
+That means **no `uv`, no `pip install`, no virtualenv strictly required** for the job to run.
+A venv is still good hygiene, and `spread_tick.py` will use one if present:
+
+```bash
+uv venv --python 3.11 .venv      # optional
+```
+
+### 1b. Only if you want to run the test suite
+
+The *tests* need the real dependencies, which the sampler does not:
+
+```bash
+uv venv --python 3.11 .venv
+.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/python -m pytest -q      # expect ~699 passing
+```
+
+Worth doing if you want to confirm the checkout is intact, but it is not a precondition for
+sampling. Don't let a pandas install on a NAS become the thing that blocks the campaign.
 
 ### 2. On the NAS — confirm the sampler works before scheduling it
 
