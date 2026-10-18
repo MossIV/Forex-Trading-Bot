@@ -4,23 +4,30 @@
 development session — human or agent — before touching code. It records where we are, what
 is decided, what is blocked, and what happens next.
 
-**Last updated:** 2026-10-04
+**Last updated:** 2026-10-18
 **Current phase:** **Phase 6 — Paper trading** *(HARD BLOCKED)*. Phases 0–5 closed
-(**G-0 through G-5 all passed**).
+(**G-0 through G-5 all passed**); the order path is fixed and verified live (D-042).
 
 **The blocker is WALL-CLOCK TIME, not capability.** G-6 requires **≥ 100 executed paper
-trades AND ≥ 3 months**, which cannot be compressed.
+trades AND ≥ 3 months**, which cannot be compressed. A VPS deployment would also need
+access to the Oracle Cloud host.
 
-**V23 was never the blocker** — it was assumed for months and never tested. A real 0.01-lot
-demo order was **accepted** (D-041), so the token can trade. But the first live order also
-exposed **two genuine adapter bugs**: `submit_order` treats `executionType=2`
-(ORDER_ACCEPTED) as a fill and then *raises* instead of returning a failure, and position
-prices parse as `1e-05`. Both must be fixed before a paper run could start. Costs, broker bars, the bar-replay engine and the
-hand-computation reconciliation are all done, and spreads are now **measured** (V29) rather
-than assumed. Phase 3's headline finding: **gross +1,181.40 NZD but net NEGATIVE under every
-preset — costs exceed gross by 115–132%**, with swap 40–46% of all costs. So Phase 4 is
-about finding whether *any* configuration survives costs, not confirming one that looks
-promising. **OD-5 stays open: both presets reported, no headline figure.**
+**V23 was never the blocker.** It was assumed for months and never tested; a real 0.01-lot
+demo order was **accepted** (D-041), so the token can trade. The first live order instead
+exposed **three scaling bugs and a broken state machine**, all fixed and verified against
+the broker (D-042): `submit_order` treated ORDER_ACCEPTED as a fill and *raised* from a path
+that believed it had succeeded; response prices are `double`, not scaled integers (positions
+read back as `1e-05`); request prices are decimal, not `×10^digits` (a stop was sent at
+109,000); and `ORDER_ERROR_EVENT` was never read, so rejections looked like timeouts.
+
+**No strategy has earned the right to trade.** Phase 4's harness rejects every configuration
+tried, including the first net-positive one (D-043) — the carry filter turns swap from a
+272.65 cost into a 129.43 credit and moves net to +118.90, but with DSR 0.5041 the result is
+still indistinguishable from chance. Phase 3's headline finding stands: **gross +1,181.40 NZD
+but net NEGATIVE under every preset**, because costs were 115–132% of gross and swap was
+40–46% of those costs.
+
+**OD-5 stays open: both account presets are reported, no headline figure.**
 **Repo:** `D:\github\Forex-Trading-Bot` · branch `main` · commits pushed
 
 ---
