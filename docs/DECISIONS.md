@@ -2417,3 +2417,69 @@ documented rather than fixed.
 Deliberate. The spreads it would change are the ones already corroborated, and the one bucket
 that might actually move them — the rollover — has no data yet. Updating the model now would
 be changing a number on the strength of a measurement that says the number is fine.
+
+---
+
+## D-045 — The rollover is **not** the expensive hour, on the demo
+
+**Date:** 2026-10-18
+**Status:** Spread profile accumulating. **A negative result that weakens R-4.4's premise.**
+
+### The campaign has been running
+
+Two scheduled jobs have filled the profile since D-044. Coverage is now **8 of 24 hours**
+(07:00–20:00 UTC), 1,335 samples, from the quiet tick every two hours plus the rollover job.
+
+```
+EURUSD   07:00 n=26 median 1.10 | 09:00 n=25 1.10 | 11:00 n=19 1.10 | 13:00 n=28 1.10
+         15:00 n=27 1.10 | 17:00 n=26 1.10 | 19:00 n=12 1.10 | 20:00 n=20 1.10  <- rollover
+USDJPY   07:00 n=33 median 1.20 | 09:00 n=24 1.20 | 11:00 n=34 1.20 | 13:00 n=29 1.20
+         15:00 n=27 1.20 | 17:00 n=24 1.20 | 19:00 n=28 1.20 | 20:00 n=25 1.20  <- rollover
+```
+
+### The finding
+
+**Every hour from 07:00 to 20:00 UTC carries the same spread.** EURUSD is 1.10 in all
+eight; USDJPY is 1.20 in all eight. The **20:00 hour — the one adjacent to the rollover —
+is indistinguishable from the calm Asian and London hours.**
+
+R-4.4 forbids market orders in the rollover window on the grounds that spreads blow out
+there. **On this demo, they do not.** Measured worst case across all eight hours is 1.20
+on EURUSD and 1.30 on USDJPY — a fraction of a pip over the median.
+
+This is a negative result and it is worth stating as one: it does not *refute* R-4.4, it
+removes the measured basis for it. The rule may still be right for reasons the spread
+stream cannot show — slippage on thin liquidity, requotes, or the rollover being a moment
+where fills are poor rather than quotes being wide. But **"spread blows out at
+rollover" is not supported by any measurement we now hold.**
+
+### What this does and does not settle
+
+| | |
+|---|---|
+| ✅ Spreads are uniform 07:00–20:00 UTC | Supports a **single-value** spread in the cost model |
+| ✅ The 20:00 hour is not special | Weakens R-4.4's stated mechanism |
+| ❌ **21:00 UTC is not sampled** | That is our broker's measured `swapTime` (1260) |
+| ❌ **21:50–22:10 GMT is not sampled** | The exact window R-4.4 names |
+| ❌ Sunday/Saturday | Market closed; nothing to measure |
+| ❌ Live account | Demo spreads need not match live |
+
+The two windows that matter most are still missing, and they are 24 hours apart on the
+clock. The rollover job samples at 20:50 UTC, which lands in the **20:00** hour; the 21:00
+hour needs the job to start later or run longer.
+
+### A scheduling detail worth correcting
+
+R-4.4 names **21:50–22:10 GMT**, but our broker's measured swap time is **21:00 UTC**
+(`swapTime = 1260`, D-036/D-040). Those are nearly an hour apart, so the job is currently
+sampling the right *neighbourhood* but not necessarily the right *minute*. That tension was
+recorded in D-040 and is now concrete: the sampler should bracket **20:50–21:15 UTC**, not
+20:50–20:55.
+
+### One thing the schedule revealed
+
+The quiet tick reports `last_status: ok` while collecting **nothing at all** on a closed
+market. "The script ran without error" and "samples were collected" are different claims,
+and the job summary conflates them — which would read as a healthy campaign through an
+entire weekend. The tick now reports its per-run delta so a zero-collection run is visible
+rather than inferred from a coverage gap three days later.

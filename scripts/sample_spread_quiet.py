@@ -25,6 +25,19 @@ SECONDS = 480.0        # 8 minutes
 
 
 def main() -> int:
+    # Read the store BEFORE sampling, so the run can report what IT collected. The
+    # scheduled job summary otherwise says "ok" for a run that gathered nothing at all —
+    # which is what a closed market looks like, and it would read as a healthy campaign
+    # straight through a weekend.
+    from costs.spread_profile import DEFAULT_PROFILE_PATH, SpreadProfile
+
+    before = 0
+    try:
+        with SpreadProfile(DEFAULT_PROFILE_PATH) as store:
+            before = store.total_samples()
+    except Exception:  # noqa: BLE001
+        pass
+
     # Drive the existing sampler rather than duplicating its event handling. Reusing it
     # means the encoding traps it already handles (the fixed x100000 spot scale, and
     # relative events) stay handled in exactly one place.
@@ -36,20 +49,21 @@ def main() -> int:
         sampler_main()
     except SystemExit as exc:
         if exc.code not in (0, None):
-            print(f"spread sampler failed with exit {exc.code}")
+            print(f"spread tick failed with exit {exc.code}")
             return int(exc.code or 1)
     finally:
         sys.argv = argv
 
     # One line. The store is the deliverable; this is just proof the tick ran.
     try:
-        from costs.spread_profile import DEFAULT_PROFILE_PATH, SpreadProfile
-
         with SpreadProfile(DEFAULT_PROFILE_PATH) as store:
-            first, last, hours = store.coverage()
-            print(f"spread tick: {store.total_samples()} samples total, "
-                  f"{len(hours)}/24 hours covered, through "
-                  f"{last:%Y-%m-%d %H:%M} UTC")
+            _first, last, hours = store.coverage()
+            total = store.total_samples()
+            gathered = total - before
+            verdict = "collected" if gathered else "COLLECTED NOTHING (market closed?)"
+            print(f"spread tick: {verdict} — {gathered} samples this run, "
+                  f"{total} total, {len(hours)}/24 hours covered, "
+                  f"through {last:%Y-%m-%d %H:%M} UTC")
     except Exception as exc:  # noqa: BLE001
         print(f"spread tick: sampled, but the store summary failed: {type(exc).__name__}")
     return 0
