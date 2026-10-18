@@ -15,16 +15,33 @@ prints one line. All the analysis happens later, from the accumulated store.
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-SECONDS = 480.0        # 8 minutes
+#: Default sampling window. 8 minutes is long enough to build a bucket and short enough
+#: that a two-hourly tick is not constantly holding a connection open.
+DEFAULT_SECONDS = 480.0
 
 
-def main() -> int:
+def parse_seconds(argv: list[str] | None = None) -> float:
+    """Read ``--seconds`` from argv.
+
+    A first version ignored its own argv entirely and always used the constant, so a caller
+    passing ``--seconds 120`` would have silently got 480. A knob that does nothing is
+    worse than no knob, because it reads as working.
+    """
+    parser = argparse.ArgumentParser(description="One quiet spread sampling tick.")
+    parser.add_argument("--seconds", type=float, default=DEFAULT_SECONDS)
+    args, _unknown = parser.parse_known_args(argv)
+    return float(args.seconds)
+
+
+def main(argv: list[str] | None = None) -> int:
+    seconds = parse_seconds(argv)
     # Read the store BEFORE sampling, so the run can report what IT collected. The
     # scheduled job summary otherwise says "ok" for a run that gathered nothing at all —
     # which is what a closed market looks like, and it would read as a healthy campaign
@@ -43,8 +60,8 @@ def main() -> int:
     # relative events) stay handled in exactly one place.
     from scripts.profile_spread import main as sampler_main
 
-    argv = sys.argv
-    sys.argv = ["profile_spread.py", "--seconds", str(SECONDS)]
+    argv_saved = sys.argv
+    sys.argv = ["profile_spread.py", "--seconds", str(seconds)]
     try:
         sampler_main()
     except SystemExit as exc:
@@ -52,7 +69,7 @@ def main() -> int:
             print(f"spread tick failed with exit {exc.code}")
             return int(exc.code or 1)
     finally:
-        sys.argv = argv
+        sys.argv = argv_saved
 
     # One line. The store is the deliverable; this is just proof the tick ran.
     try:
