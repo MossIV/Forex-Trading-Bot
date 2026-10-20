@@ -29,6 +29,12 @@ from core.contracts import Timeframe, utcnow  # noqa: E402
 from scripts.market_session import UNIVERSE, load_env, load_market  # noqa: E402
 from strategies.compression_breakout import CompressionPullback  # noqa: E402
 
+#: Minimum trades for a verdict to mean anything. **This was missing from the first run**, and
+#: its absence produced a false pass: `box 2.0 ATR` was reported as ADMIT on **21 trades** —
+#: 0.6 per pair per year. Clearing a 6-fold test on 21 trades is luck, not evidence. Found by
+#: reading the output rather than the verdict column.
+MIN_TRADES = 60
+
 #: (label, params) — variants around the default, changing ONE axis at a time so a change in
 #: behaviour can be attributed to the axis that moved.
 VARIANTS: tuple[tuple[str, dict], ...] = (
@@ -65,10 +71,29 @@ class Score:
     def worst_fold_dd(self) -> float:
         return max(self.fold_dd) if self.fold_dd else 0.0
 
-    def admitted(self, balance: float, soft_halt: float = 0.10) -> bool:
-        return (self.trades > 0
+    def admitted(self, balance: float, soft_halt: float = 0.10,
+                 min_trades: int = MIN_TRADES) -> bool:
+        """Fold consistency, drawdown, **and enough trades to have an opinion at all**.
+
+        The sample-size rule is not decoration. Without it a 21-trade variant cleared the
+        fold test on the first run and was reported as admitted — a false pass of exactly the
+        kind the gate exists to prevent.
+        """
+        return (self.trades >= min_trades
                 and self.folds_positive > len(self.fold_nets) / 2
                 and self.worst_fold_dd < soft_halt)
+
+    @property
+    def concentration(self) -> float:
+        """Share of the total net carried by the single best fold.
+
+        High concentration means one period is doing the work, which is the D-049 signature
+        of a fitted parameter rather than a market effect.
+        """
+        total = sum(self.fold_nets)
+        if not self.fold_nets or total <= 0:
+            return 0.0
+        return max(self.fold_nets) / total
 
 
 def drawdown_fraction(nets: list[float], balance: float) -> float:
@@ -175,26 +200,33 @@ def main() -> int:
 
     print()
     admitted = [s for s in scores if s.admitted(args.balance)]
+    near = [s for s in scores if s.trades >= MIN_TRADES and not s.admitted(args.balance)]
     if not admitted:
-        print("  NO VARIANT ADMITTED. The pattern, as made mechanical, does not clear the gate")
-        print("  on this history. That is a result, not a dead end — it says the thresholds")
-        print("  tried are not where the edge is, or that there is no edge here at all.")
+        print(f"  NO VARIANT ADMITTED (>= {MIN_TRADES} trades, majority of folds positive,")
+        print("  no fold beyond the 10% soft halt).")
+        print()
+        print("  That is a result, not a dead end: on this history the pattern as made")
+        print("  mechanical does not clear the gate, and the thresholds tried are not where")
+        print("  an edge is — or there is no edge here to find.")
+        if near:
+            best = max(near, key=lambda s: s.net)
+            print(f"\n  closest to passing: {best.label} (net {best.net:.2f}, "
+                  f"folds+ {best.folds_positive}/{len(best.fold_nets)}, "
+                  f"worst DD {best.worst_fold_dd:.1%})")
     else:
-        print(f"  {len(admitted)} of {len(scores)} admitted:")
+        print(f"  {len(admitted)} of {len(scores)} admitted (>= {MIN_TRADES} trades):")
         for score in admitted:
             print(f"    {score.label:<18} net {score.net:>8.2f}  "
                   f"folds+ {score.folds_positive}/{len(score.fold_nets)}  "
-                  f"worst fold DD {score.worst_fold_dd:.1%}")
-        best = max(admitted, key=lambda s: s.net)
-        lead = best.net - scores[0].net
-        if lead > 0 and best.fold_nets:
-            best_fold = max(range(len(best.fold_nets)), key=lambda i: best.fold_nets[i])
-            share = best.fold_nets[best_fold] / sum(best.fold_nets) \
-                if sum(best.fold_nets) else 0.0
-            print(f"\n  best by net: {best.label} (+{lead:.2f} vs default). "
-                  f"Its single best fold carries {share:.0%} of its total.")
-            if share > 0.6:
-                print("  ⚠ concentrated — treat as fitted until the harness says otherwise.")
+                  f"worst fold DD {score.worst_fold_dd:.1%}  "
+                  f"concentration {score.concentration:.0%}")
+        flagged = [s for s in admitted if s.concentration > 0.6]
+        if flagged:
+            print()
+            for score in flagged:
+                print(f"  ⚠ {score.label}: its best single fold carries "
+                      f"{score.concentration:.0%} of the total. Treat as fitted until the")
+                print("    validation harness (CPCV, PBO, deflated Sharpe) says otherwise.")
 
     print(f"\ngenerated {utcnow():%Y-%m-%d %H:%M:%S} UTC")
     return 0

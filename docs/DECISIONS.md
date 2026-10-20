@@ -2880,3 +2880,107 @@ Concretely, any candidate must clear, before it is looked at:
 
 `scripts/policy_robustness.py` already does the first two for a given strategy and should be
 generalised rather than rewritten.
+
+---
+
+## D-050 — Strategy search: the compression-pullback pattern has no robust edge
+
+**Date:** 2026-10-20
+**Status:** Accepted. The pattern is **not tradeable as made mechanical**. Fourteen variants,
+twelve reject, and both survivors are suspect on their own output.
+
+### What was built
+
+`strategies/compression_breakout.py` — the pattern stated as four things that must happen in
+order: **chop** (Kaufman efficiency ratio low, box contained in ATR), **a decisive candle**
+(range ≫ ATR, real body, volume well above its recent average), **a correction** (entry on the
+retracement, not the breakout), and a **structural stop** beyond the impulse's origin.
+
+New indicators: `efficiency_ratio`, `rolling_high`, `rolling_low`, `volume_ratio`,
+`range_ratio`. Three self-reference guards, because a measure that includes the bar it judges
+shrinks its own reading: the volume baseline excludes the current bar, the compression box
+excludes the impulse bar, and the expansion ratio uses the ATR from *before* the impulse.
+
+23 tests, most of them asserting **silence** — no volume, no expansion, a doji, a trend, a
+pullback too shallow or too deep, an expired setup, a taken-out origin.
+
+### The search
+
+`scripts/strategy_search.py` — 14 variants, one axis moved at a time, scored on fold
+consistency and drawdown (never on whole-sample net, per D-049), with measured spreads and
+R-4.4 deferral throughout.
+
+| variant | trades | net | folds+ | worst DD | verdict |
+|---|---|---|---|---|---|
+| default | 195 | **−386.76** | 2/6 | 14.3% | reject |
+| expansion 1.5 | 256 | −453.66 | 2/6 | 18.1% | reject |
+| expansion 2.2 | 128 | −231.32 | 2/6 | 12.3% | reject |
+| volume 1.2 | 282 | −114.81 | 2/6 | 8.8% | reject |
+| volume 2.0 | 83 | +73.82 | 2/6 | 3.7% | reject |
+| chop 0.25 | 161 | −261.75 | 2/6 | 12.8% | reject |
+| chop 0.50 | 216 | −388.68 | 2/6 | 16.8% | reject |
+| box 2.0 ATR | 21 | +6.93 | 4/6 | 3.0% | ~~admit~~ **void, n=21** |
+| pullback 0.5–0.9 | 81 | +84.31 | 5/6 | 2.8% | admit, but concentrated |
+| wait 8 bars | 226 | −450.82 | 2/6 | 13.8% | reject |
+| rr 2.0 | 188 | −272.49 | 2/6 | 14.7% | reject |
+| rr 1.0 | 198 | −401.47 | 2/6 | 15.3% | reject |
+| no volume gate | 317 | −287.31 | 2/6 | 11.2% | reject |
+| no chop gate | 220 | −402.31 | 2/6 | 17.4% | reject |
+
+**The default — the faithful mechanical reading of the pattern — loses 386.76 NZD on 1,700,
+which is −23%, with a 14.3% fold drawdown against a 15% hard halt.**
+
+### The observation that settles it
+
+**Twelve of the fourteen variants are negative in folds 0, 1 AND 2.** The two exceptions are
+exactly the two that "passed". Across five and a half years the early sample is uniformly
+hostile to this pattern, whichever thresholds it is given, and the survivors are the ones that
+escaped that loss by chance rather than by design.
+
+A strategy whose *sign* is set by the era, and not by the setup, is not a strategy.
+
+### Both survivors fail on their own evidence
+
+**`box 2.0 ATR` cleared the fold test on 21 trades** — 0.6 per pair per year. Clearing a
+six-fold test on 21 observations is luck. It also has the *fewest* trades of any variant, and
+tightening the box from 3.0 to 2.0 ATR is a strange place to find an edge.
+
+**`pullback 0.5–0.9` is the better case and is still not enough**: 81 trades, positive in 5 of
+6 folds, worst fold drawdown 2.8%. But **its single best fold carries 73% of its total.** That
+is the D-049 signature of a fitted parameter, and my own script flagged it.
+
+### A flaw in my own gate, found by reading the output
+
+The first run reported **`box 2.0 ATR` as ADMIT on 21 trades.** The gate had fold consistency
+and drawdown and **no minimum sample**. Added as `MIN_TRADES = 60`, and the reason is recorded
+in the code — this is the third false pass this project has had to remove, and the first one
+that was mine rather than inherited.
+
+### What is worth keeping
+
+**Volume is not obviously noise, but it is not a clean signal either.** The volume gate is
+**non-monotonic** — 1.2 → −114.81, 1.5 → −386.76, 2.0 → **+73.82**, none → −287.31. A real
+effect would trend one way. This wanders, which is what sampling noise looks like at 83–317
+trades.
+
+**The one interpretable finding: a deeper correction is the most consistent improvement.**
+Widening the entry band from [0.236, 0.786] to [0.5, 0.9] turned −386.76 into +84.31 and took
+fold consistency from 2/6 to 5/6. That has a mechanism — entering deeper into the retracement
+gets a better price while the stop stays structural — and it is the only change in the grid
+that both helped and can be explained. **It is not yet evidence.** It has to survive the
+validation harness (CPCV, PBO, deflated Sharpe) before it means anything, and given the
+concentration it probably will not.
+
+### Where this leaves the search
+
+The pattern is not disproven as an idea. It is disproven **as implemented on H4 across these
+six pairs over this history**, which is a narrower and more honest claim. Two directions
+remain, and neither is another threshold sweep — that is how the 240-minute window got
+adopted-by-accident in the first place:
+
+1. **Put `pullback 0.5–0.9` through the harness.** Cheap, decisive, and the honest way to
+   close the one loose end. The prediction, stated in advance, is that it fails PBO.
+2. **Change the timeframe or the universe, not the thresholds.** The pattern's premise is that
+   a coiled market releases on volume. On H4 majors, that premise may simply not hold at
+   retail costs — and the same pattern on a different bar size or in a thinner cross is a
+   genuinely different test rather than a fitted variant of this one.
