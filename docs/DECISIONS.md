@@ -2422,8 +2422,14 @@ be changing a number on the strength of a measurement that says the number is fi
 
 ## D-045 — The rollover is **not** the expensive hour, on the demo
 
+> ⚠️ **SUPERSEDED BY D-046 — this conclusion is WRONG.**
+> It was drawn from hours 07:00–20:00; the rollover is **21:00 UTC**, which was not sampled.
+> Measured, hour 21 is **8–11× wider** than any calm hour. R-4.4's premise is confirmed.
+> The body below is **kept unaltered** so the reasoning that produced the error stays
+> visible — see D-046 for the measurement and the diagnosis.
+
 **Date:** 2026-10-18
-**Status:** Spread profile accumulating. **A negative result that weakens R-4.4's premise.**
+**Status:** ❌ **SUPERSEDED by D-046 — conclusion incorrect.** See D-046.
 
 ### The campaign has been running
 
@@ -2483,3 +2489,109 @@ market. "The script ran without error" and "samples were collected" are differen
 and the job summary conflates them — which would read as a healthy campaign through an
 entire weekend. The tick now reports its per-run delta so a zero-collection run is visible
 rather than inferred from a coverage gap three days later.
+
+---
+
+## D-046 — Correction: the rollover **IS** the expensive hour (supersedes D-045)
+
+**Date:** 2026-10-20
+**Status:** Accepted. **D-045's headline was wrong.** R-4.4's premise is confirmed on our own data.
+
+### The correction in one line
+
+D-045 concluded *"the rollover is not the expensive hour"* from data covering hours 07:00–20:00
+UTC. **The rollover is 21:00 UTC** — our broker's own measured `swapTime = 1260`. Measured now
+across all six pairs, **hour 21 is 8–11× wider** than any other sampled hour.
+
+### The measurement
+
+| pair | calm median | **hr 21 median** | hr 21 worst | n | ratio |
+|---|---|---|---|---|---|
+| EURUSD | 1.10 | **11.90** | 14.60 | 15 | **10.8×** |
+| GBPUSD | 1.20 | **11.30** | 15.00 | 9 | **9.4×** |
+| USDJPY | 1.20 | **9.20** | 17.00 | 11 | **7.7×** |
+| AUDUSD | 1.21 | **10.05** | 15.00 | 12 | **8.3×** |
+| USDCAD | 1.20 | **13.70** | 13.70 | 2 | **11.4×** |
+| EURJPY | 1.60 | **14.80** | 20.00 | 18 | **9.3×** |
+
+All six pairs. Median around **9×**. Read from the store, not from a job's prose summary.
+
+### The onset — new, and only visible after the merge
+
+```
+EURJPY   hr19  n=74  median  1.60  worst  1.80     calm
+         hr20  n=32  median  4.25  worst  7.80     widening begins
+         hr21  n=18  median 14.80  worst 20.00     rollover
+```
+
+The widening **starts at hour 20, not at 21** — it is already 2.7× by 20:00 and reaches ~9× an
+hour later. That came from merging the Windows store, which had hour 20 and the NAS did not.
+It also raises a question D-046 does not answer: whether the move begins *before* 20:00 at a
+smaller magnitude, or whether 20:00 is where it starts.
+
+### Why D-045 was wrong
+
+Its own table contained the answer:
+
+> ❌ **21:00 UTC is not sampled** | That is our broker's measured `swapTime` (1260)
+
+**It identified the gap, then drew a conclusion the gap forbade** — generalising from the
+20:00 bucket to the hour in question. Its rows are even labelled `<- rollover` against
+20:00, which is the error in miniature.
+
+The two hours are one apart and behave nothing alike: EURUSD is **1.10 at 20:00 and 11.90 at
+21:00**.
+
+The lesson is narrow and worth keeping:
+
+> **A flagged limitation does not license the headline above it.** If the decisive bucket is
+> missing, the finding is *"not yet measured"*, not *"measured absent"*.
+
+D-045's framing ("it does not refute R-4.4, it removes the measured basis for it") was
+carefully hedged — and still wrong, because the hedge was in the body and the negative claim
+was in the title and status line. **Where a claim sits matters as much as how it is
+qualified.**
+
+### What D-045 got right, and what survives
+
+The discipline was right even though the conclusion was not:
+
+- ✅ It flagged that 21:00 UTC was unsampled, and that it was the `swapTime`
+- ✅ It flagged that 21:50–22:10 GMT (R-4.4's exact window) was unsampled
+- ✅ It identified that the job was sampling 20:50 and would need to start later to reach
+  21:00 — which is exactly what was then fixed, and is why hour 21 exists at all
+- ✅ **Spreads are uniform across the calm hours.** That part stands: 07:00–19:00 really is
+  flat at ~1.1–1.2
+
+The claim that does **not** survive is one specific step further: that uniformity extends
+*through* the rollover. It does not.
+
+### Consequence — the cost model is optimistic at the rollover
+
+`CostModel` applies a **flat** spread per symbol. Any trade held across 21:00 UTC therefore
+pays roughly **9× the spread it was modelled at**, and the same instant is when **swap** is
+charged — so the widest spread and the carry bill arrive together.
+
+Every Phase 3 result involving a trade open at 21:00 UTC is **optimistic**. That does not
+invalidate the G-3 arithmetic (which reconciles exactly), but it does mean the modelled cost
+is wrong for that window, and Phase 3's headline — costs 115–132% of gross — is a **floor**,
+not an estimate.
+
+Two ways to close it, recorded for the next piece of work:
+
+- **Implement R-4.4's filter** — refuse entries in the window. `VetoCode.ROLLOVER_WINDOW`
+  already exists and is tested; the backtester needs the same rule or backtest and live
+  diverge. Cheapest, already specified, and it leaves G-3's single-spread identity intact.
+- **Model a time-varying spread** — generalises to news and events, but breaks the identity:
+  a round trip would cost an entry half-spread plus an exit half-spread rather than exactly
+  one full spread, so **the G-3 proof would have to be rebuilt**. More capable, more expensive.
+
+### What this changes in R-4.4's status
+
+R-4.4 was inherited from research, not from measurement. It now has **our own numbers behind
+it**, on our broker, on the demo. The rule was right for the reason it claimed.
+
+Still unverified, and worth stating rather than assuming: **21:50–22:10 GMT** — the exact
+window R-4.4 names — remains unsampled. We have 21:00–21:59. The two are nearly an hour apart
+(the D-040 tension between the spec's stated window and our broker's `swapTime`), so the
+window R-4.4 literally describes still has no data of its own.

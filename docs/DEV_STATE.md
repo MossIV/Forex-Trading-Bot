@@ -111,6 +111,9 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-042** | ✅ **Order execution fixed and verified live.** `submit_order` is a real state machine; `OrderResult` gained `OrderStatus` (the contract could not express accepted-but-not-filled, which is why it raised from a succeeding path). Going live exposed **three scaling bugs**: response prices are `double` (→ `1e-05`), request prices are decimal (a stop was sent at 109000 → `TRADING_BAD_STOPS`), and `ORDER_ERROR_EVENT` (2132) was never read so rejections looked like timeouts. `price_to_int`/`int_to_price` deleted. Live: fill_price 1.12319, broker agrees, 0 positions left open. 660 tests. | 2026-10-04 |
 | **D-043** | 🔬 **Strategy search — first net-positive configuration, still rejected.** Hypothesis-driven, not a sweep (a sweep raises the DSR bar for every other trial). The **carry filter** flips the sign: swap goes from a 272.65 cost to a **129.43 credit**, net −101.40 → **+118.90**. Honest negatives: the minimum-opportunity filter is a **no-op at 8× cost**, and the time stop **hurt**. Found a **methodology bug** — duplicate columns in CSCV corrupted the DSR (0.0284 → 0.5041 once excluded). Verdict still FAIL: DSR 0.5041 (coin flip), PBO 0.556. | 2026-10-04 |
 | **D-037** | ✅ **OD-5 decided (report both presets, no default); B done; cache provenance fixed.** Broker history now feeds the cache: **H4 8,492–8,508 bars/pair back to 2021-04-16, D1 ~6,050 back to 2005-01-01, off-grid 0** — so grid parity is **structural**, no resampling in the loop. Found the cache was **mixing two bar grids** (1,265 stale Yahoo D1 bars merged with the broker's) → added a `source` column with quarantine migration. Found **two kinds of gap**: market holidays (checker limitation, V31) and a genuine symbol-independent **13-day H4 archive hole** in Apr 2023 (V30). 502 tests. | 2026-10-04 |
+| **D-044** | ✅ **Accumulating session spread profile built and scheduled.** `costs/spread_profile.py` stores samples bucketed by hour-of-day UTC and **reports its own coverage gaps**. Two cron jobs fill it. Fixed the flush firing only on message arrival (325 samples sat unwritten in a 600s run), and found the spot feed **stalls after ~1 minute** — so every run yields ~1 min of data. **Rollover bucket still empty.** | 2026-10-04 |
+| **D-045** | ❌ **SUPERSEDED by D-046 — conclusion incorrect.** Claimed "the rollover is not the expensive hour" from hours 07:00–20:00. It sampled hour **20**; the rollover is hour **21**. Kept unaltered for the reasoning. | 2026-10-18 |
+| **D-046** | ⚠️ **CORRECTION — D-045's conclusion was WRONG.** Hour 21 UTC is **8–11× wider** across all six pairs (EURUSD 1.10 → 11.90). **R-4.4 confirmed on our own data.** Onset visible after the store merge: EURJPY 1.60 → 4.25 → 14.80 across hrs 19/20/21, so the widening **begins before** 21:00. **Consequence: the flat spread is a floor — Phase 3's cost figures are optimistic for any trade held at the rollover.** | 2026-10-20 |
 
 ---
 
@@ -237,7 +240,7 @@ Phase 1a (credential-free) is **complete**, and live Open API access is **confir
 | **V26** | **Does the demo model slippage or requotes?** | Demo fills are typically idealised, so results **overstate live performance**. Any demo P&L needs that discount stated. |
 | **V27** | ✅ **ANSWERED (D-034)** — the grid is anchored at **17:00 America/New_York** (the 5pm FX rollover); the UTC hours move twice a year on **US DST dates**. Measured agreement: **0/999 → 788/999**. `core/bar_grid.py` is now the single anchor. | — |
 | **V28** | **Is the ORDER-price scale (``10 ** digits``) actually right?** | The same class of assumption just proved **wrong** for trendbars (D-035: fixed 100000, not ``10 ** digits``). Order prices cannot be checked until a `trading` token exists (V23). **Verify against a real fill**, do not assume the docs — the failure mode is silent and looks plausible. |
-| **V29** | ✅ **ANSWERED (D-038)** — spreads **measured** from the live spot feed via `scripts/measure_spread.py`: EURUSD 1.10, GBPUSD 1.20, USDJPY 1.20, AUDUSD 1.20, USDCAD 1.30, EURJPY 1.60. My `ecn_standard` guesses were within 0.1 pip; my `demo_measured` guesses were **4× wrong**. Caveats: a *spot reading*, not a session profile, and ECN Prime's raw spreads remain assumed. | — |
+| **V29** | ✅ **ANSWERED, and extended (D-038 → D-046)** — spreads are now a **14/24-hour profile**, not a spot reading. Calm hours 1.1–1.6 pips; **hour 21 UTC is ~9× wider**, confirming R-4.4. The flat spread in `CostModel` is therefore **a floor, not an estimate** (D-046). ECN Prime's raw spreads remain assumed. | — |
 | **V30** | **Enumerate the broker's H4 archive gaps.** | An identical 13-day hole on **all six pairs** (2023-04-04 → 2023-04-18, 79 bars), plus a second on GBPUSD (2023-04-25 → 2023-05-08). Symbol-independent, so it is an archive property, not market closure. **No position may span one and no walk-forward split may cross one.** |
 | **V31** | **Market-holiday calendar for the integrity checker.** | D1's "unexpected" gaps cluster on 25–26 Dec, 1 Jan and Thanksgiving — real holidays the checker has no calendar for. Counting them as faults trains the reader to ignore the number. |
 
@@ -253,31 +256,68 @@ and adapter. See **D-028**.
 
 ## 5c. Spread profiling campaign (V29)
 
-The spread values in the cost model came from a **150s spot reading at 05:32 UTC** — the
-Asian session, the calmest of the day, with a p10/median/p90 band only 0.1 pip wide. It is a
-**floor on cost, not an average**, and the rollover window that R-4.4 exists to avoid was
-**never sampled at all**.
+The cost model's spreads came from a **150s spot reading at 05:32 UTC** — the Asian session,
+the calmest of the day, with a p10/median/p90 band only 0.1 pip wide. That is a **floor on
+cost, not an average**, and the hour it most needed to describe was missing.
 
-A single longer run cannot fix that. `costs/spread_profile.py` is a store that **accumulates**
-samples across repeated short runs, bucketed by hour-of-day UTC, and reports its own coverage
-gaps rather than averaging over them.
+`costs/spread_profile.py` is a store that **accumulates** samples across repeated short runs,
+bucketed by hour-of-day UTC, and reports its own coverage gaps rather than averaging over
+them. It now holds **14 of 24 hours**.
 
-Two scheduled jobs fill it (Hermes cron; **schedules are LOCAL time**, Pacific/Auckland):
+### The campaign runs on the NAS
 
-| Job | Schedule | What it does |
-|---|---|---|
-| `9bc86cde5f7f` rollover | `50 9 * * *` = **20:50 UTC** (NZDT) / 21:50 UTC (NZST) | 25-minute sample, LLM report. Both DST cases land inside the 20:00–22:00 rollover window. |
-| `b293986e18ab` quiet | `10 */2 * * *` | 8-minute script-only tick (`no_agent`), every 2 hours, `deliver: local`. Covers the other 22 hours. |
+Sampling moved off this machine, which is **no longer a sampler**:
 
-The launcher for the quiet job lives in the Hermes profile
-(`profiles/coding/scripts/spread_tick.py`) because cron requires a path relative to it; it
-is a **thin launcher** over the repo's `scripts/sample_spread_quiet.py`, so the event
-handling has one implementation rather than two that can drift.
+| | |
+|---|---|
+| **NAS store (live)** | `$HERMES_HOME/home/Forex-Trading-Bot/reports/spread_profile.sqlite` |
+| **This machine** | jobs `enabled=False`; store frozen at the 2026-10-16 weekend close |
+| **Jobs** | `9bc86cde5f7f` rollover (`55 9 * * *` local = ~20:55 UTC), `b293986e18ab` quiet (`10 */2 * * *`, `no_agent`) |
+| **Model** | `cron.model = deepseek/deepseek-v4.1-flash` — a fleet default, so changing the chat model no longer moves the schedule |
+| **Portability** | `scripts/spread_tick.py` resolves the repo from `__file__` and finds `Scripts/python.exe` or `bin/python` per platform. The sampler path needs **zero third-party packages**. |
+| **Runbook** | `docs/ops/nas-migration.md` |
 
-**Both jobs are read-only** — they do not modify the cost model and place no orders.
+Only one live sampler: the two machines hold **different** stores, and they never overlapped
+in time (verified — 0 shared timestamps), so there was never a double-fire. They were merged
+once with `scripts/spread_transfer.py` (idempotent, file-based — no lasting link).
 
-Nothing from the profile has been fed back into `costs/model.py` yet. That is a separate,
-deliberate step taken after seeing what the data says rather than assuming beforehand.
+### The finding: R-4.4 is confirmed (D-046)
+
+```
+pair     calm median   hour-21 median   worst    ratio
+EURUSD       1.10         11.90         14.60    10.8x
+GBPUSD       1.20         11.30         15.00     9.4x
+USDJPY       1.20          9.20         17.00     7.7x
+AUDUSD       1.21         10.05         15.00     8.3x
+USDCAD       1.20         13.70         13.70    11.4x
+EURJPY       1.60         14.80         20.00     9.3x
+```
+
+Hour 21 UTC is **~9× wider** than any calm hour. And it is not a cliff — the widening starts
+earlier, visible only after the merge:
+
+```
+EURJPY  hr19  1.60  ->  hr20  4.25  ->  hr21  14.80
+```
+
+**D-045's opposite conclusion was wrong** and is superseded by D-046. It sampled hour 20 and
+generalised to hour 21.
+
+### Still unsampled
+
+- **21:50–22:10 GMT** — the exact window R-4.4 names. We have 21:00–21:59, and the two are
+  nearly an hour apart (the D-040 tension between the spec's window and our `swapTime`)
+- **Even hours** 0, 2, 4, 6, 8, 12, 14, 16, 18, 22 — the quiet tick fires on odd hours by
+  design of its 2-hourly schedule
+- **Live account** — demo spreads need not match live
+
+### Consequence for the cost model
+
+`CostModel` applies a **flat** spread. A trade held across 21:00 UTC pays ~9× the modelled
+spread, at the same instant swap is charged. **Phase 3's "costs are 115–132% of gross" is
+therefore a floor, not an estimate.** Two fixes are recorded in D-046: implement R-4.4's
+filter (cheap, already specified, leaves G-3 intact) or model a time-varying spread
+(generalises, but breaks the single-spread identity G-3 proves).
 
 ---
 
@@ -437,6 +477,10 @@ Forex-Trading-Bot/
 | 2026-10-04 | Agent | **Caught a currency bug in my own new code before it ran**: I read `measurementUnits` as the quote currency, but it is the **base** (EUR for EURUSD, USD for USDJPY), so every EURUSD cost would have been denominated in EUR. The rule already existed in the adapter and my new code duplicated it *and got it wrong*. Extracted `core/pairs.split_pair`, used it in both, and added a cross-check that refuses to guess when the pair name and `measurementUnits` disagree. |
 | 2026-10-04 | Agent | Found the demo's commission config **matches no published BlackBull account** — EURUSD at $2.50/lot/side and the other five pairs at **zero**, while the published schedules are "no commission" (ECN Standard) or "$3.00/side" (ECN Prime). Five zero-commission FX pairs is not a product anyone sells, so the demo record looks **partially configured**. Therefore `CostModel` has **no default preset**; one of four must be named explicitly. Raised as **OD-5**. |
 | 2026-10-04 | Agent | Re-quantified R-4.2 with our own rates: a 5-night EURUSD long incl. a tripled Wednesday costs **≈7.1×** its spread+commission (cited as ~8×). Direction confirmed, magnitude close — but recorded as broker- and account-specific rather than universal. Opened **V29** (spreads are modelled assumptions, calibratable from the broker's live spot feed). Recorded **D-036**. Suite **489 passing**. |
+| 2026-10-20 | User | Provided a **read-only mount** of the NAS cron output and repo reports (`Y:\Ben\hermes\data\...`) instead of granting SSH — the same information, without handing over a shell. |
+| 2026-10-20 | Agent | **The mount overturned my own conclusion.** Hour 21 UTC is **8–11× wider** than calm hours across all six pairs. D-045 had said the rollover was *not* expensive — it had sampled hour **20** and generalised to hour **21**. D-045 even flagged `❌ 21:00 UTC is not sampled`, then led with the negative claim anyway. Recorded as **D-046**; D-045 kept unaltered and marked superseded, because the log's value is showing the reasoning that produced the error. |
+| 2026-10-20 | Agent | Merging the frozen local store recovered the **onset**: EURJPY 1.60 → 4.25 → 14.80 across hrs 19/20/21, so the widening **begins before 21:00**. A dry run against a copy of the NAS store first — which corrected my own claim that it would recover '147 rows, hour 20 only'. In fact **0 of 1,335 rows overlapped**: the samplers never sampled the same instant. |
+| 2026-10-20 | Agent | Recorded the **cost-model consequence**: `CostModel` uses a flat spread, so Phase 3's "costs are 115–132% of gross" is a **floor, not an estimate** for any trade held at the rollover. Two fixes recorded (R-4.4's filter, or a time-varying spread that breaks the G-3 identity). |
 | 2026-10-04 | User | Chose: build the backtester **and** measure the spreads in the same pass, rather than one or the other. |
 | 2026-10-04 | Agent | Built **`scripts/measure_spread.py`** against the broker's live spot feed. Probed before coding: **spot prices use the same fixed ×100000 scale as trendbars** (D-035), so USDJPY bid reads `15788000` = 157.88 — `10 ** digits` would have repeated the identical 100× error. Measured medians: EURUSD 1.10, GBPUSD 1.20, USDJPY 1.20, AUDUSD 1.20, USDCAD 1.30, EURJPY 1.60. My `ecn_standard` guesses were within 0.1 pip; my `demo_measured` guesses were **4× wrong** (0.2–0.7 vs 1.1–1.6). Recorded as a *spot reading*, not a session profile. **V29 answered.** |
 | 2026-10-04 | Agent | Built **`backtest/`** — bar replay, bid/ask fills, spread + commission + swap, trade record. Two conventions chosen to be pessimistic: intrabar ambiguity **resolves to the stop**, and a round trip crosses the spread **once**. Sizing is an explicit placeholder for Phase 5. |
