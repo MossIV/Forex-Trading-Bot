@@ -193,6 +193,20 @@ class QuietFirst(Always):
         return [self._signal(candle)]
 
 
+class FirstOnly(Always):
+    """Signals on the first bar and never again.
+
+    This is the sharpest way to tell cancellation from deferral apart. With a strategy that
+    signals every bar, the next bar supplies a fresh signal anyway and the two modes look
+    identical — the difference only shows when the window bar carries the *only* signal.
+    """
+
+    name = "first_only"
+
+    def on_bar(self, candle: Candle, history: list[Candle]) -> list[Signal]:
+        return [self._signal(candle)] if len(history) == 1 else []
+
+
 def run(bars, config: BacktestConfig, strategy: Strategy | None = None):
     return run_backtest({"EURUSD": bars},
                         strategy or Always(symbols=["EURUSD"], timeframe=Timeframe.H4),
@@ -245,3 +259,67 @@ class TestEngineRespectsWindows:
         without = run(bars, BacktestConfig())
         with_ = run(bars, BacktestConfig(avoid_rollover=True, avoid_weekly_open=True))
         assert len(with_.trades) <= len(without.trades)
+
+
+class TestDeferral:
+    """R-4.4 forbids sending an ORDER in the window — not taking the trade.
+
+    Discarding the signal instead is what made the filter a net loss (D-047): a crossover
+    that fires at 21:00 would wait days for the next one. Deferral keeps the thesis and moves
+    only the order.
+    """
+
+    def test_a_deferred_signal_enters_on_the_next_bar(self):
+        bars = [h4(21, day=10), h4(1, day=11)]
+        config = BacktestConfig(avoid_rollover=True, defer_rollover=True)
+        result = run(bars, config)
+        assert result.windows_blocked >= 1, "the order was still refused in the window"
+        assert result.deferred_entries == 1
+        assert len(result.trades) == 1
+        assert result.trades[0].entry_time == bars[1].timestamp, "entered AFTER the window"
+
+    def test_without_deferral_the_trade_is_simply_missed(self):
+        """Cancellation loses the trade; the window bar carried the only signal."""
+        bars = [h4(21, day=10), h4(1, day=11)]
+        first = FirstOnly(symbols=["EURUSD"], timeframe=Timeframe.H4)
+        result = run(bars, BacktestConfig(avoid_rollover=True), first)
+        assert result.deferred_entries == 0
+        assert result.trades == [], "the signal was discarded, so there is no trade"
+
+    def test_deferral_saves_the_trade_cancellation_loses(self):
+        """The same bars and the same strategy — only the policy differs."""
+        bars = [h4(21, day=10), h4(1, day=11)]
+        first = FirstOnly(symbols=["EURUSD"], timeframe=Timeframe.H4)
+        deferred = run(bars, BacktestConfig(avoid_rollover=True, defer_rollover=True), first)
+        assert len(deferred.trades) == 1, "the trade survived the window"
+        assert deferred.trades[0].entry_time == bars[1].timestamp
+        assert deferred.deferred_entries == 1
+
+    def test_a_stale_deferred_signal_is_abandoned(self):
+        # A signal that cannot enter for several bars must not be entered a day later — that
+        # is no longer the trade that was signalled. Needs a window WIDE enough that the
+        # deferral actually waits, which a 10-minute window on an H4 grid never is.
+        # FirstOnly keeps a single signal alive, so the re-stashing that an every-bar
+        # strategy does cannot mask whether the expiry fired.
+        bars = [h4(17, day=10), h4(21, day=10), h4(1, day=11), h4(5, day=11)]
+        config = BacktestConfig(avoid_rollover=True, defer_rollover=True,
+                                rollover_lead_minutes=240, rollover_defer_bars=0)
+        first = FirstOnly(symbols=["EURUSD"], timeframe=Timeframe.H4)
+        result = run(bars, config, first)
+        assert result.windows_blocked >= 1
+        assert result.deferred_expired >= 1, "a signal that waited too long must be dropped"
+        assert result.deferred_entries == 0
+        assert result.trades == [], "an expired signal must not trade"
+
+    def test_no_deferred_trade_enters_inside_a_window(self):
+        """The rule's whole purpose: whatever else happens, no order lands in the window."""
+        bars = [h4(21, day=10), h4(1, day=11), h4(5, day=11)]
+        result = run(bars, BacktestConfig(avoid_rollover=True, defer_rollover=True))
+        assert result.trades, "deferral should still take the trade"
+        for trade in result.trades:
+            assert trade.entry_time.hour != 21, "an entry landed inside the window"
+
+    def test_deferral_is_off_by_default(self):
+        bars = [h4(21, day=10), h4(1, day=11)]
+        result = run(bars, BacktestConfig(avoid_rollover=True))
+        assert result.deferred_entries == 0 and result.deferred_expired == 0

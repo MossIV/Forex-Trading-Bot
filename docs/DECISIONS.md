@@ -2690,3 +2690,105 @@ it**. D-046's recommendation was made from a table, and the table could not have
 - The shared windows module — one definition, used by both layers
 - That the rollover spread is ~9× (D-046), measured
 - That the cost model does not represent it, and Phase 3's cost figures are therefore a floor
+
+---
+
+## D-048 — R-4.4 with **deferral** works; and the cost model was hiding 53% of the edge
+
+**Date:** 2026-10-20
+**Status:** Accepted. **Resolves D-047** — cancelling hurts, deferring helps. The wide-window
+variant is flagged, not adopted.
+
+### What changed first: the cost model now sees the rollover
+
+`costs/measured_spread.py` + `CostModel.spread_pips(symbol, when)`. The spread is now charged
+**at the moment of each fill**: a round trip crosses the spread once, split across entry and
+exit, so each side pays what applied then, and the trip costs the mean of the two.
+
+Two deliberate choices, both to avoid inventing numbers:
+
+- **Unmeasured falls back, it does not interpolate.** The store covers 14 of 24 hours. Hour 22
+  is adjacent to the rollover and unmeasured; borrowing hour 21's value would be D-045's error
+  in a new costume. The flat default applies and the gap stays visible.
+- **Buckets below `min_samples` are treated as absent.** A median of two is not a measurement
+  (D-046's USDCAD rollover bucket had n=2). Median, not mean, so one spike cannot drag an hour.
+
+With **no lookup attached** — the default, and every prior result — nothing moves at all. That
+is asserted directly rather than assumed.
+
+### The correction: Phase 3 and 4 overstated the edge by 53%
+
+| policy | trades | gross | spread | swap | **net** | SR |
+|---|---|---|---|---|---|---|
+| flat, no filter | 742 | 112.06 | 123.81 | −128.91 | **+117.16** | 0.013 |
+| **measured, no filter** | 742 | 112.06 | **185.56** | −128.91 | **+55.41** | 0.006 |
+
+**The true spread cost is 185.56, not 123.81 — 50% higher.** Net falls from 117.16 to 55.41.
+Every backtest before this used calm-hour spreads on trades that opened at the rollover, and
+the difference is the entire reported edge over a flat cost model.
+
+**Attribution makes it exact:**
+
+```
+round trips touching the rollover :  132     63.14 NZD
+round trips not touching it       :  610     -1.38 NZD
+                                          -----------
+                                          61.75 NZD
+```
+
+The whole 61.75 discrepancy is the **132 of 742 trades (18%)** that enter or exit at 21:00 or
+22:00 UTC. Everything else nets to zero. D-046 predicted this from a spread table; here it is
+in money.
+
+**Note what this does NOT say.** Holding through the rollover costs nothing in spread — a
+round trip crosses it once, at the fills. R-4.4's rule is about **not sending orders there**,
+and that is exactly right: the cost lands on the fill.
+
+### Deferral works; cancellation does not
+
+| policy | trades | deferred | gross | spread | net | SR |
+|---|---|---|---|---|---|---|
+| measured, no filter | 742 | 0 | 112.06 | 185.56 | +55.41 | 0.006 |
+| measured + cancel | 673 | 0 | 5.39 | 134.44 | **−8.01** | −0.001 |
+| **measured + defer** | 742 | 78 | 117.81 | 148.28 | **+98.44** | 0.011 |
+| measured defer 240 | 742 | 198 | 155.69 | 147.39 | +127.10 | 0.015 |
+
+**Deferring recovers +43.03 NZD against the honest baseline** — and the mechanism matches the
+claim: spread falls 185.56 → 148.28 (**−37.28**, 87% of the gain) by moving 78 entries off the
+rollover fill, and gross changes by only +5.75. The improvement comes from the cost it says it
+addresses, which is what a real effect looks like.
+
+D-047's "the filter makes it worse" stands for **cancelling**. R-4.4 read literally — don't
+send the *order*, keep the *trade* — is a genuine improvement.
+
+### The wide-window variant is NOT adopted — it fails the smell test
+
+`measured defer 240` posts the best net (127.10) and I am **not** taking it. Between the
+10-minute and 240-minute variants:
+
+- spread improves by only **1.89** (148.28 → 147.39)
+- gross improves by **37.88** (117.81 → 155.69)
+
+So 95% of that variant's gain has **nothing to do with the rollover cost**. A 240-minute window
+also refuses the 17:00 bar, where the spread is calm — there is no cost rationale for it at
+all. What it does is shift entries to 01:00, and on this particular 5.5-year sample that shift
+happens to be worth +38 NZD. That is a **timing parameter fitted to the sample**, which is the
+exact thing G-4's controls exist to catch.
+
+It is a one-line config change away from looking attractive and it must not be adopted on this
+evidence. **It goes through the validation harness or it does not go in.**
+
+### Consequence for the strategy itself
+
+Even with deferral, net is **98.44 NZD on 1,700 over 5.5 years** — roughly **1% a year**, at
+Sharpe 0.011. The edge is thin and the corrected cost model makes it thinner. Nothing here is
+yet a reason to trade this strategy with money; it is a reason to have stopped believing a
+number that was 53% too good.
+
+### Method note
+
+Three claims of mine were overturned this week by running them (D-045, D-046, D-047), and this
+entry is the first where the pattern ran the other way: D-047's *mechanism* (cancellation loses
+the trade) pointed at a fix (deferral), and the fix worked, with the gain arriving through the
+channel it was supposed to. **The way to tell a real effect from a fitted one is whether the
+improvement comes through the mechanism you claimed.** The 240-minute variant does not.

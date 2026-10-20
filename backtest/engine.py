@@ -80,6 +80,13 @@ class BacktestConfig:
     #: Refuse entries on the first bar after a weekend gap.
     avoid_weekly_open: bool = False
     week_gap_hours: float = 48.0
+    #: Rather than *discard* a signal that fires inside a window, hold it and enter on the
+    #: first bar outside. R-4.4 forbids sending an order in the window, not taking the trade,
+    #: and discarding it is what made the filter a net loss (D-047).
+    defer_rollover: bool = False
+    #: How many bars a deferred signal may wait before it is abandoned. A deferred thesis
+    #: goes stale — entering a week later is not the trade that was signalled.
+    rollover_defer_bars: int = 2
 
 
 @dataclass
@@ -108,6 +115,17 @@ class Trade:
     commission: float
     swap: float
     net: float
+    #: The spread (in pips) that actually applied at each fill. With the flat model these
+    #: are both the preset value; with a measured lookup they differ, and the pair is what
+    #: makes the rollover's cost attributable rather than merely aggregate. Defaulted so
+    #: every existing construction still works.
+    entry_spread_pips: float = 0.0
+    exit_spread_pips: float = 0.0
+
+    @property
+    def round_trip_spread_pips(self) -> float:
+        """The spread paid on this round trip — the mean of the two fills' moments."""
+        return (self.entry_spread_pips + self.exit_spread_pips) / 2.0
 
     def describe(self) -> str:
         sign = "+" if self.net >= 0 else ""
@@ -130,6 +148,10 @@ class BacktestResult:
     signals_skipped_in_position: int = 0
     #: Bars where an entry was refused by an R-4.4 window rather than by the strategy.
     windows_blocked: int = 0
+    #: Signals held out of a window and entered on the first bar outside it.
+    deferred_entries: int = 0
+    #: Deferred signals abandoned because they waited longer than ``rollover_defer_bars``.
+    deferred_expired: int = 0
 
     # ------------------------------------------------------------------ #
     # Metrics
@@ -231,6 +253,10 @@ def run_backtest(
         required = strategy.get_required_history_length()
 
         open_trade: dict | None = None
+        # A signal refused by a window, held for entry on the first bar outside it. Only
+        # populated when `defer_rollover` is on; otherwise a window veto drops the signal.
+        pending_signal = None
+        pending_age = 0
 
         for index in range(len(bars)):
             bar = bars[index]
@@ -268,29 +294,35 @@ def run_backtest(
                 if gap_hours > config.max_entry_gap_hours:
                     continue        # archival hole / holiday: do not enter across it
 
-            # R-4.4 windows, checked BEFORE the strategy is consulted: the rule is about
-            # not trading at all, not about the signal being bad. Delegated to
-            # core.trading_windows so live and backtest share one definition.
-            if config.avoid_rollover and is_rollover(
-                bar.timestamp, symbol_costs,
-                margin_minutes=config.rollover_margin_minutes,
-                lead_minutes=config.rollover_lead_minutes,
-            ):
-                result.windows_blocked += 1
-                continue
-            if config.avoid_weekly_open and is_week_open_bar(
-                bar.timestamp, bars[index - 1].timestamp if index else None,
-                gap_hours=config.week_gap_hours,
-            ):
-                result.windows_blocked += 1
-                continue
+            in_window = _in_window(bar, index, bars, symbol_costs, config)
 
-            signals = strategy.on_bar(bar, history)
-            result.signals_seen += len(signals)
-            if not signals:
-                continue
+            # A deferred signal enters on the first bar OUTSIDE the window. This is R-4.4
+            # read literally: the rule forbids *sending an order* in the window, and the
+            # natural remedy is to send it just after — not to abandon the trade. Cancelling
+            # instead is what made the filter a net loss (D-047).
+            if pending_signal is not None and not in_window:
+                signal, pending_signal, pending_age = pending_signal, None, 0
+                result.deferred_entries += 1
+            else:
+                if pending_signal is not None and pending_age >= config.rollover_defer_bars:
+                    pending_signal = None       # the thesis is stale; let it go
+                    result.deferred_expired += 1
+                elif pending_signal is not None:
+                    pending_age += 1
 
-            signal = signals[0]
+                signals = strategy.on_bar(bar, history)
+                result.signals_seen += len(signals)
+                if not signals:
+                    continue
+                signal = signals[0]
+
+                if in_window:
+                    result.windows_blocked += 1
+                    # The signal is only stashed if deferral is on. Without it the veto means
+                    # exactly what it looks like: no order, and the trade is missed.
+                    if config.defer_rollover and pending_signal is None:
+                        pending_signal, pending_age = signal, 0
+                    continue
             if signal.direction not in (Direction.LONG, Direction.SHORT):
                 continue
             if signal.suggested_sl is None or signal.suggested_tp is None:
@@ -340,6 +372,30 @@ def run_backtest(
             result.balance_curve.append((last.timestamp, balance))
 
     return result
+
+
+def _in_window(
+    bar: Candle, index: int, bars: Sequence[Candle],
+    symbol_costs: SymbolCosts, config: BacktestConfig,
+) -> bool:
+    """Whether an ORDER at this bar falls inside an R-4.4 window.
+
+    Delegated to :mod:`core.trading_windows`, which the live risk manager also uses — if the
+    two had separate definitions they would drift, and the backtest would trade through a
+    window live refuses.
+    """
+    if config.avoid_rollover and is_rollover(
+        bar.timestamp, symbol_costs,
+        margin_minutes=config.rollover_margin_minutes,
+        lead_minutes=config.rollover_lead_minutes,
+    ):
+        return True
+    if config.avoid_weekly_open and is_week_open_bar(
+        bar.timestamp, bars[index - 1].timestamp if index else None,
+        gap_hours=config.week_gap_hours,
+    ):
+        return True
+    return False
 
 
 def _touches(bar: Candle, state: dict) -> tuple[bool, bool]:
@@ -430,6 +486,8 @@ def _close_trade(
         commission=commission,
         swap=swap,
         net=net,
+        entry_spread_pips=entry_pips,
+        exit_spread_pips=exit_pips,
     )
     result.trades.append(trade)
 
