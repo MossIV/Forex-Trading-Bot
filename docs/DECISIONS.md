@@ -2792,3 +2792,91 @@ entry is the first where the pattern ran the other way: D-047's *mechanism* (can
 the trade) pointed at a fix (deferral), and the fix worked, with the gain arriving through the
 channel it was supposed to. **The way to tell a real effect from a fitted one is whether the
 improvement comes through the mechanism you claimed.** The 240-minute variant does not.
+
+---
+
+## D-049 — The wide window is fitted (confirmed), and the strategy fails on drawdown
+
+**Date:** 2026-10-20
+**Status:** Accepted. D-048's judgement upheld and **the strategy is not viable as configured**.
+This ends the "is the rollover policy the problem?" line of enquiry: it was never the problem.
+
+### Testing my own claim instead of asserting it
+
+D-048 declined the 240-minute variant on the reasoning that 95% of its gain arrived through
+gross rather than through the spread it claims to address. That was an **assertion about a
+parameter**. `scripts/policy_robustness.py` tests it: split the history into 6 contiguous
+folds, score every policy independently inside each one, and see whether an advantage is
+carried by the sample or by the market.
+
+```
+fold     bars     no filter   defer 10min  defer 240min
+0        1333         84.94         90.01         76.67
+1        1333       -358.16       -338.70       -313.39
+2        1333         41.73         44.73         75.53
+3        1333        -69.83        -81.94        -71.01
+4        1333        229.14        241.55        220.12
+5        1333         83.54         96.81        103.76
+-------------------------------------------------------
+total                 11.35         52.47         91.68
+folds positive         4/6           4/6           4/6
+```
+
+**defer 240min − defer 10min = +39.21 NZD, and its single best fold contributes 79% of
+that lead.** Verdict: **fitted.** Not adopted. The prediction from D-048 held.
+
+**defer 10min, by contrast, improves on no-filter in 4 of 6 folds** and is positive in the
+same 4. The narrow window is a consistent, small, mechanism-matched improvement — which is
+what D-048 claimed and what this was meant to check.
+
+### The finding that actually matters
+
+**Fold 1 loses 338–358 NZD under every policy.**
+
+At the fixed 0.01 lots used throughout, that is a **~20% loss of the 1,700 paper account in a
+single ~11-month stretch** — against halts set at **10% soft / 15% hard** (D-010). The kill
+switch would have fired. Not "might have": a 20% drawdown crosses a 15% hard halt.
+
+And it is not one bad policy — **all three lose in fold 1, and all three lose in fold 3.** The
+strategy is negative in **2 of 6 folds**, whichever window rule is applied. The window question
+was a rounding error next to this.
+
+**Caveat, stated rather than glossed:** the folds are scored independently, each re-warming up
+inside its own slice, so these six numbers do **not** compose into one equity curve. Fold 1's
+−358 is therefore not "the account lost 358 at some point"; it is "that ~11-month regime, traded
+alone at this size, lost 358". The drawdown conclusion does not depend on the distinction —
+a period that loses 20% alone would breach the halt — but the arithmetic must not be presented
+as a continuous curve.
+
+### So: the strategy is not tradeable, and that is the answer
+
+Every result in this thread now points the same way:
+
+| | |
+|---|---|
+| Gross edge | real but tiny — 112 NZD over 5.5 years at 0.01 lots |
+| True costs | 50% higher than modelled before D-048; net falls 53% |
+| Best net, corrected | **98.44 NZD on 1,700 over 5.5 years ≈ 1%/yr**, Sharpe 0.011 |
+| Fold behaviour | negative in 2 of 6 folds; one fold at −20% |
+| Verdict | **fails the drawdown gate. Not tradeable at this sizing.** |
+
+The rollover work is not wasted — the cost model was wrong by 53% and now is not, and the
+R-4.4 window is implemented correctly in one shared place. But **no window policy rescues a
+strategy whose Sharpe is 0.011 and whose worst fold is −20%.** The lever is strategy
+selection, not the rollover.
+
+### What this changes about the plan
+
+The next piece of work is **not** another cost refinement. It is a strategy search that is
+scored on **fold robustness and drawdown** — the two things that just killed this candidate —
+rather than on whole-sample net. Whole-sample net is exactly the number that was 53% fiction
+one commit ago.
+
+Concretely, any candidate must clear, before it is looked at:
+
+1. **Positive in the majority of folds**, not on the sample as a whole
+2. **No fold breaching the 10% soft halt** at the intended size
+3. Costs computed with the measured spread and the R-4.4 window applied
+
+`scripts/policy_robustness.py` already does the first two for a given strategy and should be
+generalised rather than rewritten.
