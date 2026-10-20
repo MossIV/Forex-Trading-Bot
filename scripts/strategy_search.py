@@ -1,0 +1,204 @@
+"""Strategy search, scored the way D-049 says it must be.
+
+Whole-sample net is not an admission criterion here. It is the number that was 53% fiction
+one commit ago (D-048), and a parameter that merely fits the sample scores well on it. The
+gate is:
+
+  1. **Positive in a majority of folds** — a real effect shows up whatever the regime
+  2. **No fold breaching the 10% soft drawdown halt** at the intended size
+  3. Costs computed with the measured spread (D-048) and R-4.4 deferral applied (D-048)
+
+Every variant is reported whether it passes or not, because a search that only shows its
+winner is how a fitted parameter gets adopted. The winner is also flagged if its lead is
+carried by a single fold — the test that caught the 240-minute window in D-049.
+
+    .venv/Scripts/python.exe scripts/strategy_search.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from backtest.engine import BacktestConfig, run_backtest  # noqa: E402
+from core.contracts import Timeframe, utcnow  # noqa: E402
+from scripts.market_session import UNIVERSE, load_env, load_market  # noqa: E402
+from strategies.compression_breakout import CompressionPullback  # noqa: E402
+
+#: (label, params) — variants around the default, changing ONE axis at a time so a change in
+#: behaviour can be attributed to the axis that moved.
+VARIANTS: tuple[tuple[str, dict], ...] = (
+    ("default", {}),
+    ("expansion 1.5", {"expansion_ratio": 1.5}),
+    ("expansion 2.2", {"expansion_ratio": 2.2}),
+    ("volume 1.2", {"min_volume_ratio": 1.2}),
+    ("volume 2.0", {"min_volume_ratio": 2.0}),
+    ("chop 0.25", {"max_efficiency": 0.25}),
+    ("chop 0.50", {"max_efficiency": 0.50}),
+    ("box 2.0 ATR", {"max_box_atr": 2.0}),
+    ("pullback 0.5-0.9", {"pullback_min": 0.5, "pullback_max": 0.9}),
+    ("wait 8 bars", {"pullback_bars": 8}),
+    ("rr 2.0", {"target_rr": 2.0}),
+    ("rr 1.0", {"target_rr": 1.0}),
+    ("no volume gate", {"min_volume_ratio": 0.0}),
+    ("no chop gate", {"max_efficiency": 1.0}),
+)
+
+
+@dataclass
+class Score:
+    label: str
+    trades: int = 0
+    net: float = 0.0
+    fold_nets: list[float] = field(default_factory=list)
+    fold_dd: list[float] = field(default_factory=list)
+
+    @property
+    def folds_positive(self) -> int:
+        return sum(1 for n in self.fold_nets if n > 0)
+
+    @property
+    def worst_fold_dd(self) -> float:
+        return max(self.fold_dd) if self.fold_dd else 0.0
+
+    def admitted(self, balance: float, soft_halt: float = 0.10) -> bool:
+        return (self.trades > 0
+                and self.folds_positive > len(self.fold_nets) / 2
+                and self.worst_fold_dd < soft_halt)
+
+
+def drawdown_fraction(nets: list[float], balance: float) -> float:
+    """Worst peak-to-trough of the cumulative equity, as a fraction of starting balance.
+
+    Trade order matters, so `nets` must be in chronological order — which it is, because
+    trades are appended as the engine walks the bars forward.
+    """
+    equity = balance
+    peak = balance
+    worst = 0.0
+    for net in nets:
+        equity += net
+        peak = max(peak, equity)
+        if peak > 0:
+            worst = max(worst, (peak - equity) / balance)
+    return worst
+
+
+def run_variant(bars_by_symbol, model, params, config_kwargs, folds, balance) -> Score:
+    score = Score(label="")
+    fold_nets: list[list[float]] = [[] for _ in range(folds)]
+
+    span = max(len(b) for b in bars_by_symbol.values())
+    fold_size = span // folds
+
+    # ---- whole sample ------------------------------------------------- #
+    for symbol, bars in bars_by_symbol.items():
+        strategy = CompressionPullback(symbols=[symbol], timeframe=Timeframe.H4, params=params)
+        result = run_backtest(
+            {symbol: bars}, strategy, model,
+            BacktestConfig(avoid_rollover=True, rollover_lead_minutes=10,
+                           defer_rollover=True, **config_kwargs))
+        score.trades += len(result.trades)
+        score.net += sum(t.net for t in result.trades)
+
+    # ---- folds --------------------------------------------------------- #
+    for fold in range(folds):
+        start, end = fold * fold_size, (fold + 1) * fold_size
+        sliced = {s: b[start:end] for s, b in bars_by_symbol.items() if len(b[start:end]) > 60}
+        if not sliced:
+            continue
+        nets: list[float] = []
+        for symbol, bars in sliced.items():
+            strategy = CompressionPullback(symbols=[symbol], timeframe=Timeframe.H4,
+                                          params=params)
+            result = run_backtest(
+                {symbol: bars}, strategy, model,
+                BacktestConfig(avoid_rollover=True, rollover_lead_minutes=10,
+                               defer_rollover=True, **config_kwargs))
+            nets.extend(t.net for t in result.trades)
+        fold_nets[fold] = nets
+        score.fold_nets.append(sum(nets))
+        score.fold_dd.append(drawdown_fraction(nets, balance))
+
+    while len(score.fold_nets) < folds:
+        score.fold_nets.append(0.0)
+        score.fold_dd.append(0.0)
+    return score
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Search the compression-pullback family.")
+    parser.add_argument("--bars", type=int, default=8000)
+    parser.add_argument("--folds", type=int, default=6)
+    parser.add_argument("--balance", type=float, default=1700.0)
+    parser.add_argument("--lots", type=float, default=0.01)
+    parser.add_argument("--preset", default="ecn_standard")
+    args = parser.parse_args()
+
+    if not load_env():
+        return 2
+    _, model, bars_by_symbol = load_market(preset=args.preset, bars=args.bars)
+    if not bars_by_symbol:
+        print("no cached bars")
+        return 1
+
+    config_kwargs = {"initial_balance": args.balance, "fixed_lots": args.lots}
+
+    print("=" * 104)
+    print("STRATEGY SEARCH — chop -> volume expansion -> correction")
+    print("=" * 104)
+    print(f"  {args.preset}, {args.lots} lots, {args.bars} H4 bars, {len(UNIVERSE)} pairs, "
+          f"{args.folds} folds")
+    print("  measured spread + R-4.4 deferral throughout; halts at 10% soft / 15% hard")
+    print("  ADMITTED = positive in a majority of folds AND no fold beyond the 10% soft halt\n")
+
+    header = (f"{'variant':<18} {'trades':>7} {'net':>9} {'folds+':>7} {'worstDD':>8} "
+              f"{'verdict':>10}   per-fold net")
+    print(header)
+    print("-" * len(header))
+
+    scores: list[Score] = []
+    for label, params in VARIANTS:
+        score = run_variant(bars_by_symbol, model, params, config_kwargs, args.folds,
+                            args.balance)
+        score.label = label
+        scores.append(score)
+        verdict = "ADMIT" if score.admitted(args.balance) else "reject"
+        folds_str = " ".join(f"{n:>8.1f}" for n in score.fold_nets)
+        print(f"{label:<18} {score.trades:>7} {score.net:>9.2f} "
+              f"{score.folds_positive:>3}/{len(score.fold_nets):<3} "
+              f"{score.worst_fold_dd:>7.1%} {verdict:>10}   {folds_str}")
+
+    print()
+    admitted = [s for s in scores if s.admitted(args.balance)]
+    if not admitted:
+        print("  NO VARIANT ADMITTED. The pattern, as made mechanical, does not clear the gate")
+        print("  on this history. That is a result, not a dead end — it says the thresholds")
+        print("  tried are not where the edge is, or that there is no edge here at all.")
+    else:
+        print(f"  {len(admitted)} of {len(scores)} admitted:")
+        for score in admitted:
+            print(f"    {score.label:<18} net {score.net:>8.2f}  "
+                  f"folds+ {score.folds_positive}/{len(score.fold_nets)}  "
+                  f"worst fold DD {score.worst_fold_dd:.1%}")
+        best = max(admitted, key=lambda s: s.net)
+        lead = best.net - scores[0].net
+        if lead > 0 and best.fold_nets:
+            best_fold = max(range(len(best.fold_nets)), key=lambda i: best.fold_nets[i])
+            share = best.fold_nets[best_fold] / sum(best.fold_nets) \
+                if sum(best.fold_nets) else 0.0
+            print(f"\n  best by net: {best.label} (+{lead:.2f} vs default). "
+                  f"Its single best fold carries {share:.0%} of its total.")
+            if share > 0.6:
+                print("  ⚠ concentrated — treat as fitted until the harness says otherwise.")
+
+    print(f"\ngenerated {utcnow():%Y-%m-%d %H:%M:%S} UTC")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

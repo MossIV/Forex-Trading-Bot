@@ -156,3 +156,108 @@ def rsi(values: list[float], period: int = 14) -> list[float | None]:
         average_loss = (average_loss * (period - 1) + losses[index]) / period
         out.append(100.0 if average_loss == 0 else 100.0 - 100.0 / (1 + average_gain / average_loss))
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Choppiness, compression, and activity
+#
+# These support the "chop -> volume expansion -> correction" family of setups:
+# a market that has gone nowhere for a while, a bar that moves it decisively on
+# heavy activity, then a retracement to enter on.
+# --------------------------------------------------------------------------- #
+
+
+def efficiency_ratio(values: list[float], period: int) -> list[float | None]:
+    """Kaufman's efficiency ratio: net movement over total movement, in ``[0, 1]``.
+
+    ``|close_n - close_0| / sum(|close_i - close_i-1|)``
+
+    **This is the choppiness measure the pattern needs**, and it is a better one than
+    "small range" on its own: a market can cover a wide range while making no net progress,
+    which is exactly the sideways thrash that precedes an expansion. Near 0 means the price
+    travelled a long way to end up where it started — chop. Near 1 means it went straight.
+
+    Returns ``None`` for the warm-up, and ``None`` where total movement is zero (a dead-flat
+    window has no direction to measure, and 0/0 is not a reading).
+    """
+    if period < 1:
+        raise ValueError(f"efficiency_ratio: period must be >= 1, got {period}")
+    if len(values) < period + 1:
+        raise ValueError(
+            f"efficiency_ratio: need at least {period + 1} values, got {len(values)}")
+
+    out: list[float | None] = [None] * period
+    for index in range(period, len(values)):
+        window = values[index - period: index + 1]
+        total = sum(abs(window[i] - window[i - 1]) for i in range(1, len(window)))
+        if total == 0:
+            out.append(None)          # flat: no direction to report
+            continue
+        out.append(abs(window[-1] - window[0]) / total)
+    return out
+
+
+def rolling_high(values: list[float], period: int) -> list[float | None]:
+    """Highest value in the trailing ``period`` window, inclusive of the current bar."""
+    if period < 1:
+        raise ValueError(f"rolling_high: period must be >= 1, got {period}")
+    out: list[float | None] = []
+    for index in range(len(values)):
+        if index + 1 < period:
+            out.append(None)
+            continue
+        out.append(max(values[index - period + 1: index + 1]))
+    return out
+
+
+def rolling_low(values: list[float], period: int) -> list[float | None]:
+    """Lowest value in the trailing ``period`` window, inclusive of the current bar."""
+    if period < 1:
+        raise ValueError(f"rolling_low: period must be >= 1, got {period}")
+    out: list[float | None] = []
+    for index in range(len(values)):
+        if index + 1 < period:
+            out.append(None)
+            continue
+        out.append(min(values[index - period + 1: index + 1]))
+    return out
+
+
+def volume_ratio(volumes: list[float], period: int) -> list[float | None]:
+    """Current volume divided by the mean of the preceding ``period`` bars.
+
+    The preceding bars, **not** including the current one — otherwise a single huge bar
+    raises its own baseline and partially cancels the reading it is supposed to produce.
+
+    Returns ``None`` during warm-up and where the baseline is zero.
+    """
+    if period < 1:
+        raise ValueError(f"volume_ratio: period must be >= 1, got {period}")
+    if len(volumes) < period + 1:
+        raise ValueError(f"volume_ratio: need at least {period + 1} values, got {len(volumes)}")
+
+    out: list[float | None] = [None] * period
+    for index in range(period, len(volumes)):
+        baseline = sum(volumes[index - period: index]) / period
+        out.append(None if baseline <= 0 else volumes[index] / baseline)
+    return out
+
+
+def range_ratio(highs: list[float], lows: list[float],
+                atr_values: list[float | None], period: int) -> list[float | None]:
+    """This bar's range as a multiple of ATR — the "expansion" measure.
+
+    A reading of 2.0 means the bar travelled twice what is normal for the instrument and
+    timeframe. That is the decisive candle in the pattern, and expressing it against ATR is
+    what makes one threshold work across pairs with different pip scales.
+    """
+    if period < 1:
+        raise ValueError(f"range_ratio: period must be >= 1, got {period}")
+    out: list[float | None] = []
+    for index in range(len(highs)):
+        atr_value = atr_values[index] if index < len(atr_values) else None
+        if atr_value is None or atr_value <= 0:
+            out.append(None)
+            continue
+        out.append((highs[index] - lows[index]) / atr_value)
+    return out
