@@ -78,9 +78,15 @@ def main(argv: list[str] | None = None) -> int:
             total = store.total_samples()
             gathered = total - before
             verdict = "collected" if gathered else "COLLECTED NOTHING (market closed?)"
+            # ``coverage()`` returns ``last=None`` for an empty store, and an empty store is
+            # exactly the state a host is in on its first tick (and on a weekend). Formatting
+            # None raises TypeError, and the blanket ``except`` below converts the one line
+            # this job exists to print into a misleading "store summary failed" — so the
+            # closed-market verdict, the thing a reader is told to wait for, never appears.
+            through = f"{last:%Y-%m-%d %H:%M} UTC" if last is not None else "no samples yet"
             print(f"spread tick: {verdict} — {gathered} samples this run, "
                   f"{total} total, {len(hours)}/24 hours covered, "
-                  f"through {last:%Y-%m-%d %H:%M} UTC")
+                  f"through {through}")
     except Exception as exc:  # noqa: BLE001
         print(f"spread tick: sampled, but the store summary failed: {type(exc).__name__}")
     return 0
