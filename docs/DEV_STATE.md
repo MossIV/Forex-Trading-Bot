@@ -114,6 +114,9 @@ specified 0.5% risk-per-trade rule** at Pepperstone's 0.01-lot minimum. See §5.
 | **D-044** | ✅ **Accumulating session spread profile built and scheduled.** `costs/spread_profile.py` stores samples bucketed by hour-of-day UTC and **reports its own coverage gaps**. Two cron jobs fill it. Fixed the flush firing only on message arrival (325 samples sat unwritten in a 600s run), and found the spot feed **stalls after ~1 minute** — so every run yields ~1 min of data. **Rollover bucket still empty.** | 2026-10-04 |
 | **D-045** | ❌ **SUPERSEDED by D-046 — conclusion incorrect.** Claimed "the rollover is not the expensive hour" from hours 07:00–20:00. It sampled hour **20**; the rollover is hour **21**. Kept unaltered for the reasoning. | 2026-10-18 |
 | **D-046** | ⚠️ **CORRECTION — D-045's conclusion was WRONG.** Hour 21 UTC is **8–11× wider** across all six pairs (EURUSD 1.10 → 11.90). **R-4.4 confirmed on our own data.** Onset visible after the store merge: EURJPY 1.60 → 4.25 → 14.80 across hrs 19/20/21, so the widening **begins before** 21:00. **Consequence: the flat spread is a floor — Phase 3's cost figures are optimistic for any trade held at the rollover.** | 2026-10-20 |
+| **D-047** | ⚠️ **R-4.4's filter implemented, and it HURTS.** `core/trading_windows.py` — the windows defined ONCE, used by both the risk manager and the engine. Net **+117.16 → +14.15** with the filter on. Two reasons: it **cancels** where R-4.4 says **defer**, and it never touched the cost it was meant to address — the model was flat, so the 9× was never charged. D-046's "do 3b first" withdrawn. | 2026-10-20 |
+| **D-048** | ✅ **Deferral works; the flat model hid 53% of the edge.** Spread now charged **at each fill's moment** (`costs/measured_spread.py`). True spread cost **185.56 not 123.81 — 50% higher**, net **117.16 → 55.41**. Attribution exact: **all 61.75 of the discrepancy is the 132 of 742 round trips (18%) filling at 21:00/22:00 UTC**. Deferral recovers **+43.03** (net **98.44**), and 87% of that comes through the spread — the mechanism it claims. The 240-minute variant posts 127.10 and is **refused**: 95% of its gain is gross, not cost. Holding through the rollover costs nothing in spread; the rule correctly targets the ORDER. | 2026-10-20 |
+| **D-049** | ⛔ **The wide window is fitted (confirmed) and the strategy fails on drawdown.** 6-fold test: 240min's lead is **79% carried by one fold** → fitted, as D-048 predicted. **defer 10min improves in 4/6 folds** — consistent. But **fold 1 loses 338–358 NZD under every policy** = ~**20%** of 1,700, against the **10%/15%** halts — the kill switch would have fired. Negative in **2 of 6 folds** whichever rule applies. **No window policy rescues Sharpe 0.011.** **The lever is strategy selection, not the rollover.** | 2026-10-20 |
 
 ---
 
@@ -321,6 +324,82 @@ filter (cheap, already specified, leaves G-3 intact) or model a time-varying spr
 
 ---
 
+## 5d. The cost model was wrong by 50%, and the strategy is not tradeable
+
+### What the flat spread was hiding
+
+`CostModel` charged **one spread per symbol**, whenever a trade happened to be filled. The
+measured profile (D-046) says 21:00 UTC is **~9× wider**. So every backtest to date charged
+calm-hour spreads to trades that opened at the rollover.
+
+Charged per fill instead — a round trip crosses the spread once, split across entry and exit,
+each side paying what applied **then**:
+
+| | spread | net |
+|---|---|---|
+| flat model | 123.81 | **+117.16** |
+| measured model | **185.56** | **+55.41** |
+
+**The true spread cost is 50% higher and the net is 53% lower.** Attribution is exact: of the
+61.75 NZD discrepancy, **63.14 comes from the 132 of 742 round trips (18%) that fill at
+21:00 or 22:00 UTC**; everything else nets to −1.38. D-046 predicted this from a spread table;
+this is the same finding in money.
+
+Two deliberate choices in `costs/measured_spread.py`, both to avoid inventing numbers:
+**unmeasured hours fall back to flat rather than interpolating** (hour 22 is adjacent to the
+rollover and unmeasured — borrowing hour 21's value would be D-045's error again), and
+**buckets below `min_samples` are treated as absent** (a median of two is not a measurement).
+With **no lookup attached** nothing moves at all, asserted directly rather than assumed.
+
+### The window policy, settled
+
+| policy | net | verdict |
+|---|---|---|
+| measured, no filter | +55.41 | baseline |
+| measured + **cancel** | −8.01 | D-047 — loses the trade |
+| measured + **defer** | **+98.44** | ✅ adopted |
+| measured defer 240min | +127.10 | ❌ refused — fitted |
+
+R-4.4 says *"MUST NOT send market orders during 21:50–22:10"* — don't send the **order**, not
+abandon the trade. **Cancelling** made a crossover wait days for the next signal, which cost
+107 of 112 gross. **Deferring** — hold the signal, enter on the first bar outside — recovers
+**+43.03**, and **87% of that arrives through the spread**, the mechanism it claims.
+
+The 240-minute variant scores higher and is refused: between it and the 10-minute version,
+spread improves by **1.89** while gross improves by **37.88**. A fold test (**D-049**) then
+confirmed it — **79% of its lead comes from one fold**. It is a timing parameter fitted to the
+sample. It is one config line from looking attractive.
+
+### The verdict on the strategy
+
+```
+fold     bars     no filter   defer 10min  defer 240min
+0        1333         84.94         90.01         76.67
+1        1333       -358.16       -338.70       -313.39
+2        1333         41.73         44.73         75.53
+3        1333        -69.83        -81.94        -71.01
+4        1333        229.14        241.55        220.12
+5        1333         83.54         96.81        103.76
+```
+
+**Fold 1 loses 338–358 NZD under every policy** — ~**20%** of the 1,700 paper account in one
+~11-month stretch, against halts at 10% soft / 15% hard. **The kill switch would have fired.**
+The strategy is negative in **2 of 6 folds** whichever window rule is applied.
+
+*Caveat:* folds are scored independently, each re-warming up inside its own slice, so these do
+**not** compose into one equity curve. Fold 1 is "that regime, traded alone at this size, lost
+358", not "the account lost 358 en route". The drawdown conclusion survives; the arithmetic
+must not be shown as a continuous curve.
+
+**Best corrected figure: 98.44 NZD on 1,700 over 5.5 years ≈ 1%/yr at Sharpe 0.011.**
+
+The rollover work was still worth doing — the cost model was 53% wrong and now is not, and
+R-4.4 lives in one shared place. But **no window policy rescues a Sharpe of 0.011.** The next
+piece of work is a strategy search scored on **fold robustness and drawdown**, not whole-sample
+net — whole-sample net is the number that was 53% fiction one commit ago.
+
+---
+
 ## 6. Environment facts
 
 - **Host:** Windows 11, git-bash/MSYS shell. Paths use `/d/github/...` in bash,
@@ -481,6 +560,10 @@ Forex-Trading-Bot/
 | 2026-10-20 | Agent | **The mount overturned my own conclusion.** Hour 21 UTC is **8–11× wider** than calm hours across all six pairs. D-045 had said the rollover was *not* expensive — it had sampled hour **20** and generalised to hour **21**. D-045 even flagged `❌ 21:00 UTC is not sampled`, then led with the negative claim anyway. Recorded as **D-046**; D-045 kept unaltered and marked superseded, because the log's value is showing the reasoning that produced the error. |
 | 2026-10-20 | Agent | Merging the frozen local store recovered the **onset**: EURJPY 1.60 → 4.25 → 14.80 across hrs 19/20/21, so the widening **begins before 21:00**. A dry run against a copy of the NAS store first — which corrected my own claim that it would recover '147 rows, hour 20 only'. In fact **0 of 1,335 rows overlapped**: the samplers never sampled the same instant. |
 | 2026-10-20 | Agent | Recorded the **cost-model consequence**: `CostModel` uses a flat spread, so Phase 3's "costs are 115–132% of gross" is a **floor, not an estimate** for any trade held at the rollover. Two fixes recorded (R-4.4's filter, or a time-varying spread that breaks the G-3 identity). |
+| 2026-10-20 | Agent | Implemented R-4.4 as a filter and **measured it**: net +117.16 → +14.15. Reported it as a loss rather than shipping it, which is when the real cause appeared — the filter **cancelled** where the rule says **defer**. |
+| 2026-10-20 | Agent | Made the spread time-aware. The flat model had hidden **50%** of the spread cost; net fell **53%**. Attribution pinned it to **132 round trips** filling at 21:00/22:00 UTC, not to a general cost rise. |
+| 2026-10-20 | Agent | **Deferral worked** (+43.03 vs the honest baseline, 87% of it through the spread) — the first claim this week where the mechanism and the gain matched. Refused the better-scoring 240-minute variant on suspicion, then **tested the suspicion** and confirmed it: 79% of its lead from one fold. |
+| 2026-10-20 | Agent | The fold test answered a bigger question than it was asked. **Fold 1 loses ~20% under every policy** — the 15% hard halt would have fired — and the strategy is negative in 2 of 6 folds whichever rule is applied. **The rollover was never the problem.** Recorded as the honest end of this line: 98.44 NZD over 5.5 years at Sharpe 0.011. |
 | 2026-10-04 | User | Chose: build the backtester **and** measure the spreads in the same pass, rather than one or the other. |
 | 2026-10-04 | Agent | Built **`scripts/measure_spread.py`** against the broker's live spot feed. Probed before coding: **spot prices use the same fixed ×100000 scale as trendbars** (D-035), so USDJPY bid reads `15788000` = 157.88 — `10 ** digits` would have repeated the identical 100× error. Measured medians: EURUSD 1.10, GBPUSD 1.20, USDJPY 1.20, AUDUSD 1.20, USDCAD 1.30, EURJPY 1.60. My `ecn_standard` guesses were within 0.1 pip; my `demo_measured` guesses were **4× wrong** (0.2–0.7 vs 1.1–1.6). Recorded as a *spot reading*, not a session profile. **V29 answered.** |
 | 2026-10-04 | Agent | Built **`backtest/`** — bar replay, bid/ask fills, spread + commission + swap, trade record. Two conventions chosen to be pessimistic: intrabar ambiguity **resolves to the stop**, and a round trip crosses the spread **once**. Sizing is an explicit placeholder for Phase 5. |
