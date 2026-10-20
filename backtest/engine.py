@@ -30,6 +30,7 @@ from datetime import datetime
 from typing import Callable, Iterable, Mapping, Sequence
 
 from core.contracts import Candle, Direction, Signal, Timeframe
+from core.trading_windows import is_rollover, is_week_open_bar
 from costs.model import CostModel, FxRates
 from costs.symbol_costs import SymbolCosts
 from strategies.base import Strategy
@@ -64,6 +65,21 @@ class BacktestConfig:
     #: 3,656 of 4,742 trades held overnight, so capping the holding period caps the bill
     #: directly. ``None`` means hold until the stop, the target, or the end of the series.
     max_hold_bars: int | None = None
+
+    # ---- R-4.4 windows ------------------------------------------------- #
+    #: Refuse entries inside the rollover window. The spread there is **~9× wider** than
+    #: calm hours (D-046), and it is the same instant swap is charged — so the widest
+    #: spread and the carry bill arrive together. Off by default so existing results stay
+    #: reproducible; see D-047 for what it changes.
+    avoid_rollover: bool = False
+    #: Minutes after the swap time treated as inside the window.
+    rollover_margin_minutes: int = 10
+    #: Minutes *before* it. Separate from the margin because the widening starts earlier
+    #: for crosses — EURJPY is already 2.7× by 20:00 while the USD pairs are flat (D-046).
+    rollover_lead_minutes: int | None = None
+    #: Refuse entries on the first bar after a weekend gap.
+    avoid_weekly_open: bool = False
+    week_gap_hours: float = 48.0
 
 
 @dataclass
@@ -112,6 +128,8 @@ class BacktestResult:
     bars_replayed: int = 0
     signals_seen: int = 0
     signals_skipped_in_position: int = 0
+    #: Bars where an entry was refused by an R-4.4 window rather than by the strategy.
+    windows_blocked: int = 0
 
     # ------------------------------------------------------------------ #
     # Metrics
@@ -249,6 +267,23 @@ def run_backtest(
                 gap_hours = (bar.timestamp - bars[index - 1].timestamp).total_seconds() / 3600
                 if gap_hours > config.max_entry_gap_hours:
                     continue        # archival hole / holiday: do not enter across it
+
+            # R-4.4 windows, checked BEFORE the strategy is consulted: the rule is about
+            # not trading at all, not about the signal being bad. Delegated to
+            # core.trading_windows so live and backtest share one definition.
+            if config.avoid_rollover and is_rollover(
+                bar.timestamp, symbol_costs,
+                margin_minutes=config.rollover_margin_minutes,
+                lead_minutes=config.rollover_lead_minutes,
+            ):
+                result.windows_blocked += 1
+                continue
+            if config.avoid_weekly_open and is_week_open_bar(
+                bar.timestamp, bars[index - 1].timestamp if index else None,
+                gap_hours=config.week_gap_hours,
+            ):
+                result.windows_blocked += 1
+                continue
 
             signals = strategy.on_bar(bar, history)
             result.signals_seen += len(signals)

@@ -25,6 +25,7 @@ from typing import Mapping
 
 from costs.model import CostModel
 from costs.symbol_costs import SymbolCosts
+from core.trading_windows import is_rollover, is_week_open_bar
 from risk.killswitch import KillDecision, KillSwitch
 
 __all__ = [
@@ -165,28 +166,22 @@ class RiskManager:
     def in_rollover_window(self, when: datetime, costs: SymbolCosts) -> bool:
         """True within ``rollover_minutes`` of the symbol's swap time.
 
-        The swap time is a **fixed** minutes-past-UTC-midnight (measured as 1260 = 21:00
-        UTC), while the broker's *day boundary* moves with New York DST (D-034). Those two
-        facts are in tension and the fixed field is the one the broker charges on, so the
-        window follows the field. Worth rechecking if fills ever behave oddly at rollover.
+        Delegates to :mod:`core.trading_windows` so the backtester and live cannot drift
+        apart — a backtest that trades through a window live refuses would overstate what
+        the system can achieve. The swap time itself is a **fixed** minutes-past-UTC-midnight
+        (measured as 1260 = 21:00 UTC), while the broker's *day boundary* moves with New York
+        DST (D-034); D-040 records that tension, and the fixed field is what the broker
+        charges on, so the window follows it.
         """
-        local = when.astimezone(timezone.utc)
-        midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
-        swap_at = midnight + timedelta(minutes=costs.swap_time_minutes_utc)
-        return abs((local - swap_at).total_seconds()) <= self.limits.rollover_minutes * 60
+        return is_rollover(when, costs, margin_minutes=self.limits.rollover_minutes)
 
     def in_weekly_open_window(self, when: datetime, previous: datetime | None) -> bool:
-        """True within ``weekly_open_minutes`` of the first bar after a long gap.
+        """True on the first bar after a weekend-scale gap.
 
-        Detected from the data rather than a hardcoded weekday, because the week opens at
+        Detected from the **data** rather than a hardcoded weekday, because the week opens at
         the broker's rollover (Sunday 17:00 New York) and that instant moves with DST.
         """
-        if previous is None:
-            return False
-        gap_hours = (when - previous).total_seconds() / 3600.0
-        if gap_hours < self.limits.week_gap_hours:
-            return False
-        return True          # this bar IS the weekly open, or the first after it
+        return is_week_open_bar(when, previous, gap_hours=self.limits.week_gap_hours)
 
     # ------------------------------------------------------------------ #
     # The decision

@@ -2524,7 +2524,7 @@ EURJPY   hr19  n=74  median  1.60  worst  1.80     calm
          hr21  n=18  median 14.80  worst 20.00     rollover
 ```
 
-The widening **starts at hour 20, not at 21** — it is already 2.7× by 20:00 and reaches ~9× an
+The widening **starts at hour 20 for EURJPY** — it is already 2.7× by 20:00. **REFINED after the store merge: this is EURJPY-SPECIFIC.** The five USD pairs are flat at hour 20 (all 1.10–1.20) and step at 21:00. EURJPY is a cross with no USD leg, and crosses thin out first. The sentence above generalised one pair to all six — the same error as D-045, one order of magnitude smaller. and reaches ~9× an
 hour later. That came from merging the Windows store, which had hour 20 and the NAS did not.
 It also raises a question D-046 does not answer: whether the move begins *before* 20:00 at a
 smaller magnitude, or whether 20:00 is where it starts.
@@ -2595,3 +2595,98 @@ Still unverified, and worth stating rather than assuming: **21:50–22:10 GMT** 
 window R-4.4 names — remains unsampled. We have 21:00–21:59. The two are nearly an hour apart
 (the D-040 tension between the spec's stated window and our broker's `swapTime`), so the
 window R-4.4 literally describes still has no data of its own.
+
+---
+
+## D-047 — R-4.4's filter is implemented, and **it makes things worse**
+
+**Date:** 2026-10-20
+**Status:** Accepted. **D-046's "do 3b first" recommendation is withdrawn.** The filter is kept,
+its semantics are wrong, and the real question is still unmeasured.
+
+### What was built
+
+`core/trading_windows.py` — the R-4.4 windows defined **once**, imported by both the risk
+manager and the backtester. That part is not in question and stands on its own: before this,
+the two would have drifted, and a backtest that trades through a window live refuses
+overstates what the system can achieve.
+
+`BacktestConfig.avoid_rollover` / `avoid_weekly_open`, defaulting to **off** so every Phase 3
+and Phase 4 result stays reproducible. 732 tests pass.
+
+### The measurement
+
+`scripts/rollover_impact.py`, on the configuration Phase 4 liked best (ma_crossover + carry):
+
+| policy | trades | blocked | gross | spread | swap | **net** | SR |
+|---|---|---|---|---|---|---|---|
+| none | 742 | 0 | 112.06 | 123.81 | −128.91 | **+117.16** | 0.013 |
+| rollover 10min | 673 | 4,408 | 5.39 | 112.28 | −121.04 | **+14.15** | 0.002 |
+| rollover 240min | 564 | 11,395 | −84.76 | 94.09 | −93.46 | **−85.39** | −0.013 |
+
+**The filter destroys the net.** Blocking 69 entries out of 742 removed **107 of the 112 gross
+profit** — those entries carried ~10× the average edge. Costs barely moved.
+
+### Reason 1 — it CANCELS the signal, and R-4.4 says DEFER
+
+This is my error, and it is a design error rather than a coding one.
+
+R-4.4 says *"MUST NOT send market orders during 21:50–22:10 GMT"* — **do not send an order in
+this window**. It does not say abandon the trade. The natural reading is that the order is
+**deferred to just after** the window.
+
+What was implemented is `continue` — the signal is **discarded**. For a crossover strategy that
+means waiting for the *next crossover*, which may be days away. So blocking an entry does not
+cost one bar of the move; it costs the entire trade.
+
+That is why 69 blocked entries cost 107 of 112 gross. The mechanism is not subtle once seen,
+and it was invisible until the number came back wrong.
+
+**A correct implementation defers**: hold the intent, re-evaluate the next bar, and enter if
+the signal still stands. That is a different piece of work, and it should be measured before
+anyone concludes the window is expensive to avoid.
+
+### Reason 2 — the filter does not touch the cost it was meant to address
+
+**The cost model uses a FLAT spread.** The ~9× widening at 21:00 UTC (D-046) is **never
+charged** — not before the filter, and not after it. Every trade in that table paid the calm-hour
+spread regardless of when it was open.
+
+So this experiment never tested whether the rollover is expensive to trade through. It tested
+only whether *refusing entries on the 21:00 bar* helps. It does not.
+
+The distinction matters: **the thing D-046 measured is still unmeasured in the backtester.**
+There is a known 9× cost sitting outside the model, and no result to date — Phase 3's included —
+accounts for it.
+
+### Therefore: D-046's ordering is withdrawn
+
+D-046 recommended "3b (the filter) first, 3a (time-varying spread) later if it earns its
+place". The measurement says the opposite:
+
+- **3b, as implemented, is not justified** — it is a net loss, for two independent reasons
+- **3a is the thing that would answer the actual question** — what does holding through the
+  rollover cost?
+
+A minimal version of 3a is now the priority, and it can be small: charge the **measured** spread
+for bars inside the rollover window rather than modelling a full time-varying curve. That
+quantifies the cost. Whether to then avoid it is a separate decision, and it becomes answerable
+once the cost has a number.
+
+### The pattern, for the third time in a week
+
+| | claim | overturned by |
+|---|---|---|
+| D-045 | "the rollover is not expensive" | sampling hour 21 instead of 20 |
+| D-046 | "the widening starts at 20:00" | merging the stores (EURJPY only) |
+| D-047 | "implement the filter first" | running the filter |
+
+Each was a plausible recommendation resting on an assumption that had not been exercised.
+The common fix is not more care in reasoning — it is **running the thing before recommending
+it**. D-046's recommendation was made from a table, and the table could not have shown this.
+
+### What is not in doubt
+
+- The shared windows module — one definition, used by both layers
+- That the rollover spread is ~9× (D-046), measured
+- That the cost model does not represent it, and Phase 3's cost figures are therefore a floor
