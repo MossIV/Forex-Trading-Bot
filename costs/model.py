@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from costs.symbol_costs import SymbolCosts
+from costs.measured_spread import MeasuredSpreadLookup
 
 __all__ = [
     "AccountPreset",
@@ -187,6 +188,7 @@ class CostModel:
         fx: FxRates,
         *,
         spread_override: Mapping[str, float] | None = None,
+        spread_lookup: MeasuredSpreadLookup | None = None,
     ) -> None:
         if isinstance(preset, str):
             if preset not in PRESETS:
@@ -199,13 +201,31 @@ class CostModel:
         self.symbols = dict(symbols)
         self.fx = fx
         self._spread_override = dict(spread_override or {})
+        self._spread_lookup = spread_lookup
 
     # ------------------------------------------------------------------ #
     # Spread
     # ------------------------------------------------------------------ #
 
-    def spread_pips(self, symbol: str) -> float:
-        return float(self._spread_override.get(symbol, self.preset.spread_for(symbol)))
+    def spread_pips(self, symbol: str, when: datetime | None = None) -> float:
+        """The spread for ``symbol``, at ``when`` if a measured profile is attached.
+
+        With no ``spread_lookup`` — the default, and every result before this change — this
+        is the flat preset spread and nothing about existing behaviour moves. With a lookup,
+        the spread is whatever was **measured** for that hour, falling back to the flat
+        value for hours the sampler has never covered.
+
+        ``when`` is optional and keyword-friendly because most callers genuinely do not care:
+        a break-even calculation wants one number, not a time series.
+        """
+        flat = float(self._spread_override.get(symbol, self.preset.spread_for(symbol)))
+        if when is None or self._spread_lookup is None:
+            return flat
+        return self._spread_lookup.spread_pips(symbol, when, default=flat)
+
+    @property
+    def spread_lookup(self) -> MeasuredSpreadLookup | None:
+        return self._spread_lookup
 
     def spread_cost_native(self, symbol: str, lots: float) -> float:
         """Full-spread cost of a round trip, in the **quote** currency.

@@ -311,7 +311,11 @@ def run_backtest(
             if lots <= 0:
                 continue
 
-            half_spread = costs.spread_pips(symbol) * symbol_costs.pip_size / 2.0
+            # The spread is crossed once per round trip, split across the two fills, and
+            # each side pays what applied AT THAT MOMENT. Asking for the spread here — rather
+            # than at close — is what makes a 21:00 entry pay the rollover spread (D-046).
+            entry_spread_pips = costs.spread_pips(symbol, bar.timestamp)
+            half_spread = entry_spread_pips * symbol_costs.pip_size / 2.0
             is_long = signal.direction is Direction.LONG
             entry_fill = bar.close + half_spread if is_long else bar.close - half_spread
             open_trade = {
@@ -325,6 +329,7 @@ def run_backtest(
                 "stop_mid": signal.suggested_sl,
                 "target_mid": signal.suggested_tp,
                 "half_spread": half_spread,
+                "entry_spread_pips": entry_spread_pips,
             }
 
         # ---- close anything still open at the end of the series ----------- #
@@ -372,16 +377,26 @@ def _close_trade(
     direction_sign = 1.0 if is_long else -1.0
     units = symbol_costs.base_units_per_lot * lots
 
+    # A round trip crosses the spread ONCE, split across the two fills — so the round trip's
+    # cost is the mean of the spread at entry and the spread at exit. Each half is charged at
+    # the moment it actually happened, which is the whole point: an entry at 21:00 UTC pays
+    # the rollover spread, an exit at 21:00 pays it too, and holding straight through pays
+    # neither (only swap, which is billed separately below).
+    entry_pips = state.get("entry_spread_pips", costs.spread_pips(symbol))
+    exit_pips = costs.spread_pips(symbol, bar.timestamp)
+    round_trip_pips = (entry_pips + exit_pips) / 2.0
+
     # `gross` is the TRUE gross, before any cost — so that `net = gross - spread -
     # commission - swap` holds exactly, and `result.gross - result.costs == result.net`.
     # Folding the spread into gross would make that identity false and invite a
     # double-count by whoever reads it next.
     gross_quote = (exit_mid - state["entry_mid"]) * direction_sign * units
-    spread_quote = costs.spread_pips(symbol) * symbol_costs.pip_value_per_lot * lots
+    spread_quote = round_trip_pips * symbol_costs.pip_value_per_lot * lots
     gross_account = fx.convert(gross_quote, symbol_costs.quote_currency)
     spread_account = fx.convert(spread_quote, symbol_costs.quote_currency)
 
-    exit_fill = exit_mid - state["half_spread"] if is_long else exit_mid + state["half_spread"]
+    exit_half = exit_pips * symbol_costs.pip_size / 2.0
+    exit_fill = exit_mid - exit_half if is_long else exit_mid + exit_half
     notional_quote = state["entry_mid"] * units
 
     commission = costs.commission_round_trip(symbol, lots, notional_quote)
