@@ -2984,3 +2984,75 @@ adopted-by-accident in the first place:
    a coiled market releases on volume. On H4 majors, that premise may simply not hold at
    retail costs — and the same pattern on a different bar size or in a thinner cross is a
    genuinely different test rather than a fitted variant of this one.
+
+---
+
+## D-051 — I predicted the survivor would fail PBO. **It did not** — and that is not a green light
+
+**Date:** 2026-10-20
+**Status:** Accepted. The survivor is **neither disproven nor established**. The binding
+constraint is now the **granularity of the analysis**, not the strategy.
+
+### The prediction, and the result
+
+D-050 recorded a prediction in advance: `pullback 0.5-0.9` **fails PBO**, because 73% of its
+total came from a single fold. `scripts/pbo_survivor.py` runs CSCV over the 14 configurations
+× 6 fold-periods that the search already produced.
+
+```
+PBO            : 0.100
+in-sample best : +0.810
+out-of-sample  : +0.198
+```
+
+**0.100, not high.** For reference, G-4's deliberately-overfit control scored **0.262** on PBO
+— and was caught by its **deflated Sharpe (0.234)**, not by PBO. So a low PBO was never
+strong evidence on its own, and the prediction was simply wrong. That is the fourth claim
+overturned by running it this week and the cleanest kind: stated in advance, in writing.
+
+### Why the low PBO is a weak endorsement, not a result
+
+PBO is **relative**. It asks whether the in-sample winner stays above the **median**
+configuration out-of-sample. **Eleven of the fourteen configurations lose money.** Beating the
+median of a field of losers is a low bar, and clearing it says nothing about whether the field
+contains an edge at all.
+
+Both numbers are needed, and only one of them came back clean.
+
+### The deflated Sharpe is **undefined**, and that is the real finding
+
+```
+survivor's per-period Sharpe         : +0.397
+variance of Sharpe across 14 trials  : 0.0862
+deflated Sharpe                      : nan
+```
+
+The multiple-testing-aware test — the one that actually caught the G-4 control — **cannot be
+computed at 6 periods.** The skew and kurtosis of a six-point sample are not stable enough for
+the correction to mean anything, and the function correctly refuses rather than returning a
+number that looks like an answer.
+
+**The analysis has run out of resolution before the strategy ran out of candidates.** No
+amount of further parameter searching fixes this: it needs **finer periods**, which means
+capturing per-month or per-trade returns rather than six folds, so the deflated Sharpe has
+enough observations to be defined.
+
+### What is true about the survivor now
+
+- **Not disproven.** It passed the fold test (5/6), stayed inside the 2.8% drawdown, and did
+  not fail PBO.
+- **Not established.** 81 trades, over 6 coarse periods, in a field where 11 of 14 variants
+  lose. The deflated Sharpe — the test that would settle it — is undefined.
+- **Still suspect.** 73% of its total from one fold remains a fact about it, and D-049 showed
+  exactly this pattern in the 240-minute window before the fold test killed it.
+
+### The honest position
+
+`pullback 0.5-0.9` is the first configuration in this whole thread to survive a gate rather
+than fall at one. It deserves the finer test; it has not earned anything more than that. The
+next step is **not** to trade it, size it, or search around it — it is to re-run the backtest
+capturing **monthly returns**, which turns 6 periods into ~66 and makes the deflated Sharpe
+defined.
+
+Stated in advance, again, so it can be checked: **at monthly resolution the deflated Sharpe
+will still be below 0.95, and the fold test's 5/6 will look less impressive than it does now.**

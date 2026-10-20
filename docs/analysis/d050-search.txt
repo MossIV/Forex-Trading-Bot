@@ -1,0 +1,33 @@
+Loaded 15 setting(s) from .env (values not shown).
+========================================================================================================
+STRATEGY SEARCH — chop -> volume expansion -> correction
+========================================================================================================
+  ecn_standard, 0.01 lots, 8000 H4 bars, 6 pairs, 6 folds
+  measured spread + R-4.4 deferral throughout; halts at 10% soft / 15% hard
+  ADMITTED = positive in a majority of folds AND no fold beyond the 10% soft halt
+
+variant             trades       net  folds+  worstDD    verdict   per-fold net
+-------------------------------------------------------------------------------
+default                195   -386.76   2/6     14.3%     reject      -92.1   -221.4   -117.1     75.8    -80.7     64.7
+expansion 1.5          256   -453.66   2/6     18.1%     reject     -119.2   -286.2   -123.0     47.5    -72.2     94.2
+expansion 2.2          128   -231.32   2/6     12.3%     reject     -138.9   -209.0    -41.4    107.0     -3.9     32.1
+volume 1.2             282   -114.81   2/6      8.8%     reject     -120.2    -74.5    -75.9    112.4    -35.0     94.2
+volume 2.0              83     73.82   2/6      3.7%     reject      -26.2    -61.1    -29.7     84.8     -0.1     91.3
+chop 0.25              161   -261.75   2/6     12.8%     reject      -96.3   -196.7    -96.4     50.2    -23.5     95.2
+chop 0.50              216   -388.68   2/6     16.8%     reject      -93.7   -264.5   -144.3     91.7    -51.0     89.2
+box 2.0 ATR             21      6.93   4/6      3.0%      ADMIT       28.4    -51.7    -25.9     43.7      1.9     17.7
+pullback 0.5-0.9        81     84.31   5/6      2.8%      ADMIT        6.2     66.1    -47.1     14.2     39.5     11.3
+wait 8 bars            226   -450.82   2/6     13.8%     reject      -71.9   -201.8   -211.9     86.6   -130.3     77.1
+rr 2.0                 188   -272.49   2/6     14.7%     reject      -20.3   -204.9    -95.5     94.1    -62.6     82.0
+rr 1.0                 198   -401.47   2/6     15.3%     reject     -135.1   -260.9   -145.6     85.9    -47.4     85.9
+no volume gate         317   -287.31   2/6     11.2%     reject     -139.1   -127.2     -8.9     71.8    -79.6     12.5
+no chop gate           220   -402.31   2/6     17.4%     reject     -105.4   -274.2   -144.3     84.8    -45.2     98.1
+
+  2 of 14 admitted:
+    box 2.0 ATR        net     6.93  folds+ 4/6  worst fold DD 3.0%
+    pullback 0.5-0.9   net    84.31  folds+ 5/6  worst fold DD 2.8%
+
+  best by net: pullback 0.5-0.9 (+471.07 vs default). Its single best fold carries 73% of its total.
+  ⚠ concentrated — treat as fitted until the harness says otherwise.
+
+generated 2026-10-20 11:14:47 UTC

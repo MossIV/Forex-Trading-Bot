@@ -1,0 +1,35 @@
+========================================================================================
+PBO ON THE D-050 SEARCH — does the winner survive out-of-sample?
+========================================================================================
+  14 configurations x 6 fold-periods
+  6 periods is COARSE for CSCV (10-16 is usual); indicative, not final
+
+  PBO            : 0.100
+  in-sample best : +0.810
+  out-of-sample  : +0.198
+
+  Reading PBO: it asks whether the IN-SAMPLE best stays above the MEDIAN
+  out-of-sample. Above ~0.5 means selecting on the sample did worse than
+  picking blind. Note the reference point — G-4's deliberately-overfit control
+  was rejected on its DEFLATED Sharpe (0.234), while its PBO was 0.262, i.e.
+  modest. PBO alone did not catch it either.
+
+  DEFLATED SHARPE — the absolute question, with 14 trials declared
+    survivor's per-period Sharpe : +0.397
+    variance of Sharpe across 14 trials : 0.0862
+    deflated Sharpe              : nan
+    (undefined — too few periods for the moments to be stable)
+
+  BUT READ THE FIELD, not just the winner. Of 14 configurations, 11 are
+  negative. A low PBO says the best of a weak field is still the best; it does
+  not say the field contains an edge. Both numbers are needed.
+
+  whole-sample net by configuration (the number that must NOT decide this):
+    pullback 0.5-0.9         84.31
+    volume 2.0               73.82
+    box 2.0 ATR               6.93
+    volume 1.2             -114.81
+
+  the D-050 survivor 'pullback 0.5-0.9' ranks 1 of 14 by net.
+
+  prediction recorded in D-050 before this ran: it FAILS PBO.
