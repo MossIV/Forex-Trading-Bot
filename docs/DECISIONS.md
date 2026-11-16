@@ -3056,3 +3056,168 @@ defined.
 
 Stated in advance, again, so it can be checked: **at monthly resolution the deflated Sharpe
 will still be below 0.95, and the fold test's 5/6 will look less impressive than it does now.**
+
+---
+
+## D-052 — The rollover moves with New York DST. **D-046's "21:00 UTC" is half wrong**
+
+**Date:** 2026-11-16
+**Status:** Accepted. Supersedes D-046's *timing*, keeps its finding. The cost model has a
+**systematic flaw** as a result.
+
+### What the store looked like once it was no longer EDT-only
+
+The sampler ran for a month and the store now spans **both** DST eras — 90,242 samples,
+24/24 hours, 2026-10-16 → 2026-11-13. Splitting at the US DST boundary (2026-11-01) and asking
+the same question D-046 asked:
+
+```
+EDT era (before Nov 1)            EST era (Nov 1 onward)
+pair      h21 med/p90               h21 med/p90      h22 med/p90
+EURUSD   9.20 / 12.00  <- blowout   1.10 / 1.10      6.50 / 9.00   <- moved here
+GBPUSD  10.80 / 15.00               1.20 / 1.30     11.20 / 15.00
+AUDUSD  12.00 / 14.30               1.20 / 1.30      5.90 / 11.20
+USDCAD   8.90 / 12.00               1.20 / 1.30      9.40 / 14.40
+EURJPY   9.30 / 13.50               1.70 / 4.00      9.25 / 12.30
+```
+
+**The blowout moved from hour 21 to hour 22 when US DST ended.** It is not a fixed UTC hour.
+
+### What D-046 got right, and what it got wrong
+
+**Right:** the rollover is genuinely the expensive window, ~8–11× the calm hours, across all
+six pairs. That measurement stands and is now confirmed on 90k samples rather than 1,335.
+
+**Wrong:** "the rollover is 21:00 UTC". That was derived from data collected **entirely during
+EDT**, and generalised to the year. The rollover tracks the broker's **17:00 New York** anchor
+— which is 21:00 UTC in EDT and 22:00 UTC in EST. D-046 stated a UTC hour for a phenomenon
+that does not have one.
+
+**This is the same error as D-045 and D-046, one level deeper.** D-045 sampled one *hour* and
+generalised to another; D-046 sampled one *era* and generalised to the year. Each time the
+mistake is a claim wider than the data, and each time it read as obvious from the sample in
+front of me.
+
+### The consequence: `MeasuredSpreadLookup` blends two regimes
+
+`costs/measured_spread.py` buckets samples by **hour-of-day UTC**. That is now known to be the
+wrong key, and the damage is concrete:
+
+| | EDT reality | EST reality | all-time bucket |
+|---|---|---|---|
+| EURUSD h21 | 9.20 | 1.10 | **1.10 / 5.40 / 14.60** (med/p90/worst) |
+| EURUSD h22 | 1.10 | 6.50 | **4.40 / 8.80 / 11.80** |
+
+The model charges a **blend of two eras that never coexist**. In any given week it:
+- **understates** the rollover cost, because half the bucket's samples come from the era where
+  that hour is calm; and
+- **overstates** the calm hour adjacent to it.
+
+So **D-048's cost figures are approximate in a way I did not know when I wrote them.** The
+direction of the headline still holds — the flat model understated the spread badly and the
+rollover is real — but the measured model is not yet the exact instrument it was presented as.
+
+**The fix follows D-034's lesson**: the broker's day boundary follows New York, so the rollover
+does, and the profile must be bucketed by the **schedule anchor**, not by UTC hour. That is a
+change to `MeasuredSpreadLookup` and to the sampler's bucketing, not a new measurement.
+
+### Two operational findings from the same mount
+
+1. **The sampler died on 2026-11-13 21:54 UTC** — the same revoked-credential failure that
+   blocked this session's backtest. Both jobs depend on one token, and when it lapsed **nothing
+   said so**.
+2. **The failure message is actively misleading.** The quiet job reports
+   `COLLECTED NOTHING (market closed?)` for *both* a closed market and a connect failure. It
+   kept printing "market closed?" for three days while actually failing to authenticate. A
+   message that names the wrong cause is worse than no message: it is the same defect class as
+   D-045's headline — a confident label over an unmeasured cause.
+
+A prior agent run had already flagged the structural version of this: *"there is no proactive
+refresh — auth is a manual 30-day chore that fails silently."* `scripts/openapi_refresh.py`
+now exists (added this session) and is the missing piece, but nothing calls it on a schedule.
+
+### What is not in doubt
+
+- The rollover is real, expensive, and ~8–11× calm hours — now on 90k samples
+- It moves with New York DST
+- The flat cost model understates it badly (D-048's headline)
+- The store is complete at 24/24 hours, so this can be fixed by re-bucketing rather than by
+  waiting for more data
+
+---
+
+## D-053 — Stage 1 answer: trend context does not help, and the sample is the binding constraint
+
+**Date:** 2026-11-16
+**Status:** Accepted. The look-ahead-safe machinery stands; the **filter does not earn its
+place**. Stage 2 (dropping to M15) is now recommended for a *different* reason than the one
+that motivated it.
+
+### The measurement
+
+`scripts/trend_filter_impact.py` — the D-050 best pattern, parameters **fixed**, with only the
+D1 filter varying. Measured spreads, R-4.4 deferral, same admission gate as D-049/D-050.
+
+| filter | trades | net | folds+ | worst DD | verdict |
+|---|---|---|---|---|---|
+| **no filter (D-050 best)** | **81** | **+109.64** | 5/6 | 2.5% | **ADMIT** |
+| D1 ema50 slope+side | 34 | +50.47 | 4/6 | 1.4% | reject |
+| D1 ema20 slope+side | 43 | +47.28 | 5/6 | 1.5% | reject |
+| D1 ema100 slope+side | 29 | +64.94 | 5/6 | 1.2% | reject |
+| D1 ema50 slope only | 34 | +50.47 | 4/6 | 1.4% | reject |
+| D1 ema50 side only | 38 | +55.73 | 4/6 | 1.4% | reject |
+| D1 ema200 slope+side | 30 | +63.58 | 5/6 | 1.2% | reject |
+
+**Every filtered variant loses between 41% and 57% of the net**, and every one drops below the
+60-trade minimum — so none can even be evaluated on its own terms.
+
+*(The baseline reads +109.64 here against D-050's +84.31. Not a change in the strategy: the
+spread profile grew from 14/24 hours and 4,225 samples to **24/24 and 90,242**, so fewer hours
+fall back to the flat preset. The comparison within this table is like-for-like.)*
+
+### What the filter genuinely did
+
+It is not useless, and the honest read has to say so:
+
+- **Per-trade net improved**: baseline 1.35 NZD/trade → **2.24** at ema100 and **2.12** at
+  ema200. The filter *is* selecting better trades.
+- **Drawdown improved consistently**: 2.5% → **1.2–1.5%** across every variant.
+- **Fold consistency held or improved**: 5/6 for ema20, ema100, ema200.
+
+So the filter does exactly what it claims — fewer, safer, higher-quality trades. **It simply
+removes good trades along with bad ones, and it removes them faster than it improves them.**
+
+### The real answer: the pattern is under-powered, not mis-directed
+
+At H4 across six pairs over 5.5 years the pattern produces **81 trades total** — about
+**15 per pair per decade**. That is the constraint. A filter can only *remove* signals, so
+applying one to a strategy with 81 observations cannot produce a verdict; it can only produce a
+smaller, unjudgeable sample.
+
+This is the same wall D-051 hit from the other side. There, 6 fold-periods made the deflated
+Sharpe `nan`. Here, 81 trades make a filtered variant unadmittable. **Both are resolution
+failures, and neither is fixable by another parameter sweep.**
+
+### So Stage 2 is recommended — for the reason the data gives, not the one I assumed
+
+I originally framed dropping to M15 as *"M15/H1 is where the research says filtered entries
+work"*. The measurement says the useful part is different and simpler: **M15 produces roughly
+16× the bars, which is the only thing that would let any of this be tested at all.**
+
+The cost argument against lower timeframes (D-052's context: spread is 12.7–21.7% of a median
+M15 bar against 3.2–5.4% on H4) is unchanged and still real. But a strategy that cannot be
+measured has no expected return to compare against those costs, so the measurement problem
+comes first.
+
+**Stated in advance, so it can be checked:** at M15 the pattern will produce enough trades for
+the deflated Sharpe to be defined, and it will still not clear it. The value of the exercise is
+to replace "we cannot tell" with a number, not to find an edge.
+
+### What stands regardless
+
+- The look-ahead-safe alignment (`core/timeframe_context.py`) — tested, and reusable for any
+  future multi-timeframe work
+- The `TrendFilter` itself — correct, tested, and **not adopted**; the fold and per-trade
+  evidence says it works and does not pay
+- **D-052's DST finding** — the cost model needs re-bucketing by the New York schedule anchor
+  before its numbers can be called exact
