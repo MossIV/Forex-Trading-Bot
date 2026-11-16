@@ -113,7 +113,8 @@ def drawdown_fraction(nets: list[float], balance: float) -> float:
     return worst
 
 
-def run_variant(bars_by_symbol, model, params, config_kwargs, folds, balance) -> Score:
+def run_variant(bars_by_symbol, model, params, config_kwargs, folds, balance,
+                timeframe: Timeframe = Timeframe.H4) -> Score:
     score = Score(label="")
     fold_nets: list[list[float]] = [[] for _ in range(folds)]
 
@@ -122,7 +123,7 @@ def run_variant(bars_by_symbol, model, params, config_kwargs, folds, balance) ->
 
     # ---- whole sample ------------------------------------------------- #
     for symbol, bars in bars_by_symbol.items():
-        strategy = CompressionPullback(symbols=[symbol], timeframe=Timeframe.H4, params=params)
+        strategy = CompressionPullback(symbols=[symbol], timeframe=timeframe, params=params)
         result = run_backtest(
             {symbol: bars}, strategy, model,
             BacktestConfig(avoid_rollover=True, rollover_lead_minutes=10,
@@ -138,7 +139,7 @@ def run_variant(bars_by_symbol, model, params, config_kwargs, folds, balance) ->
             continue
         nets: list[float] = []
         for symbol, bars in sliced.items():
-            strategy = CompressionPullback(symbols=[symbol], timeframe=Timeframe.H4,
+            strategy = CompressionPullback(symbols=[symbol], timeframe=timeframe,
                                           params=params)
             result = run_backtest(
                 {symbol: bars}, strategy, model,
@@ -162,11 +163,31 @@ def main() -> int:
     parser.add_argument("--balance", type=float, default=1700.0)
     parser.add_argument("--lots", type=float, default=0.01)
     parser.add_argument("--preset", default="ecn_standard")
+    parser.add_argument("--timeframe", default="H4", choices=["M15", "H1", "H4", "D1"],
+                        help="cached series to replay; M15 is the resolution work (D-053)")
+    parser.add_argument("--only", default=None,
+                        help="comma-separated variant labels to run (substring match). "
+                             "M15 has ~7x the bars of H4, so a full sweep is hours; this "
+                             "keeps a focused run affordable.")
     args = parser.parse_args()
+
+    timeframe = Timeframe(args.timeframe)
+
+    variants = VARIANTS
+    if args.only:
+        wanted = [w.strip().lower() for w in args.only.split(",") if w.strip()]
+        variants = tuple((label, params) for label, params in VARIANTS
+                         if any(w in label.lower() for w in wanted))
+        if not variants:
+            print(f"--only {args.only!r} matched no variant; available:")
+            for label, _ in VARIANTS:
+                print(f"  {label}")
+            return 1
 
     if not load_env():
         return 2
-    _, model, bars_by_symbol = load_market(preset=args.preset, bars=args.bars)
+    _, model, bars_by_symbol = load_market(preset=args.preset, bars=args.bars,
+                                           timeframe=timeframe)
     if not bars_by_symbol:
         print("no cached bars")
         return 1
@@ -176,8 +197,8 @@ def main() -> int:
     print("=" * 104)
     print("STRATEGY SEARCH — chop -> volume expansion -> correction")
     print("=" * 104)
-    print(f"  {args.preset}, {args.lots} lots, {args.bars} H4 bars, {len(UNIVERSE)} pairs, "
-          f"{args.folds} folds")
+    print(f"  {args.preset}, {args.lots} lots, {args.bars} {args.timeframe} bars, "
+          f"{len(UNIVERSE)} pairs, {args.folds} folds")
     print("  measured spread + R-4.4 deferral throughout; halts at 10% soft / 15% hard")
     print("  ADMITTED = positive in a majority of folds AND no fold beyond the 10% soft halt\n")
 
@@ -187,9 +208,9 @@ def main() -> int:
     print("-" * len(header))
 
     scores: list[Score] = []
-    for label, params in VARIANTS:
+    for label, params in variants:
         score = run_variant(bars_by_symbol, model, params, config_kwargs, args.folds,
-                            args.balance)
+                            args.balance, timeframe)
         score.label = label
         scores.append(score)
         verdict = "ADMIT" if score.admitted(args.balance) else "reject"
