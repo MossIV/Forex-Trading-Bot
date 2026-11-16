@@ -1,0 +1,33 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+================================================================================================
+M15 AT MONTHLY RESOLUTION — closing D-051's `nan`
+================================================================================================
+  ecn_standard, 0.01 lots, 60000 M15 bars, 6 pairs
+  measured spread + R-4.4 deferral; halts 10% soft / 15% hard
+
+  months covered: 30  ((2024, 6) -> (2026, 11))
+
+  variant               trades       net   months+  median/mo
+  default                 1192   -378.34    9/30       -13.57
+  volume 2.0               601   -100.89   12/30        -2.78
+  pullback 0.5-0.9         625   -180.37    8/30        -7.83
+  no volume gate          2042   -629.98    7/30       -23.40
+
+  PBO over the monthly matrix (now with enough periods to mean something):
+    PBO            : 0.020
+    in-sample best : -0.170
+    out-of-sample  : -0.202
+
+  DEFLATED SHARPE — the test that was `nan` at 6 periods:
+    best variant (by net) : volume 2.0
+    monthly Sharpe        : -0.154
+    skew / kurtosis       : -3.363 / 0.125
+    trials declared       : 4
+    variance of Sharpe    : 0.0359
+    deflated Sharpe       : 0.003
+    below 0.95 — indistinguishable from noise
+
+  D-053 predicted: defined, and still not clearing. Compare the two lines above.
+
+generated 2026-11-16 09:25:21 UTC
