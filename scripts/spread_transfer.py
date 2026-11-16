@@ -36,18 +36,26 @@ __all__ = ["export_samples", "import_samples", "write_jsonl", "read_jsonl"]
 
 FIELDS = ("symbol", "ts", "hour", "weekday", "pips")
 
+#: Bucketing columns added by the New York migration (D-052). **Optional on read**: an export
+#: written before the migration does not have them, and `SpreadProfile.record` re-derives them
+#: from `ts` — which is a pure function, so a re-derivation is exact rather than a guess.
+OPTIONAL_FIELDS = ("ny_hour", "ny_weekday")
+
 
 @dataclass(frozen=True)
 class Sample:
     symbol: str
     ts: int
-    hour: int
-    weekday: int
+    hour: int            # UTC, legacy
+    weekday: int         # UTC, legacy
     pips: float
+    ny_hour: int = -1
+    ny_weekday: int = -1
 
     def to_dict(self) -> dict:
         return {"symbol": self.symbol, "ts": self.ts, "hour": self.hour,
-                "weekday": self.weekday, "pips": self.pips}
+                "weekday": self.weekday, "pips": self.pips,
+                "ny_hour": self.ny_hour, "ny_weekday": self.ny_weekday}
 
     @classmethod
     def from_dict(cls, raw: dict) -> "Sample":
@@ -56,14 +64,17 @@ class Sample:
             raise ValueError(f"sample is missing {missing}")
         return cls(symbol=str(raw["symbol"]).upper(), ts=int(raw["ts"]),
                    hour=int(raw["hour"]), weekday=int(raw["weekday"]),
-                   pips=float(raw["pips"]))
+                   pips=float(raw["pips"]),
+                   ny_hour=int(raw.get("ny_hour", -1)),
+                   ny_weekday=int(raw.get("ny_weekday", -1)))
 
 
 def export_samples(source: Path) -> list[Sample]:
     """Every sample in a store, oldest first."""
     with SpreadProfile(source) as store:
         rows = store._conn.execute(
-            "SELECT symbol, ts, hour, weekday, pips FROM spread_samples ORDER BY ts, symbol"
+            "SELECT symbol, ts, hour, weekday, pips, ny_hour, ny_weekday "
+            "FROM spread_samples ORDER BY ts, symbol"
         ).fetchall()
     return [Sample(*row) for row in rows]
 
@@ -98,7 +109,8 @@ def import_samples(samples: list[Sample], target: Path) -> tuple[int, int]:
     with SpreadProfile(target) as store:
         before = store.total_samples()
         store.record([
-            SpreadSample(symbol=s.symbol, ts=s.ts, hour=s.hour, weekday=s.weekday, pips=s.pips)
+            SpreadSample(symbol=s.symbol, ts=s.ts, hour=s.hour, weekday=s.weekday, pips=s.pips,
+                         ny_hour=s.ny_hour, ny_weekday=s.ny_weekday)
             for s in samples
         ])
         after = store.total_samples()
@@ -125,10 +137,10 @@ def main() -> int:
             print(f"nothing to export: {args.source} is empty")
             return 1
         written = write_jsonl(samples, Path(args.out))
-        hours = sorted({s.hour for s in samples})
+        hours = sorted({s.ny_hour for s in samples if s.ny_hour >= 0})
         print(f"exported {written} samples from {args.source}")
         print(f"  -> {args.out}")
-        print(f"  hours: {hours}")
+        print(f"  hours (New York, the bucket key): {hours}")
         return 0
 
     samples = read_jsonl(Path(args.source))

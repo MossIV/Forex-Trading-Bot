@@ -13,7 +13,8 @@ repeat D-045's error — a confident number over an hour we never sampled.
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -41,20 +42,39 @@ def eurusd() -> SymbolCosts:
     })
 
 
+#: 2026-06-08 is a Monday, which is the anchor the fixtures count weekdays from.
+_MONDAY = datetime(2026, 6, 8, tzinfo=timezone.utc)
+
+
+def _moment(utc_hour: int, weekday: int) -> datetime:
+    """A UTC instant on the requested weekday at ``utc_hour``."""
+    return _MONDAY + timedelta(days=weekday, hours=utc_hour)
+
+
 def store_with(tmp_path, rows: list[tuple[str, int, int, float]]):
-    """A real sqlite profile store, in the real schema, in its own file per call."""
+    """A real sqlite profile store, in the real schema, in its own file per call.
+
+    Rows are ``(symbol, utc_hour, weekday, pips)`` — "a sample taken at HH:00 UTC on that
+    weekday" — and the fixture derives the New York bucket from a real instant, which is what
+    the store is now keyed on (D-052). Writing the UTC hour straight into the bucket would
+    reintroduce exactly the bug the change exists to fix.
+    """
     global _STORE_SEQ
     _STORE_SEQ += 1
     path = tmp_path / f"profile-{_STORE_SEQ}.sqlite"
     connection = sqlite3.connect(str(path))
     connection.execute(
         "CREATE TABLE spread_samples (symbol TEXT, ts INTEGER, hour INTEGER, "
-        "weekday INTEGER, pips REAL, PRIMARY KEY (symbol, ts))"
+        "weekday INTEGER, pips REAL, ny_hour INTEGER, ny_weekday INTEGER, "
+        "PRIMARY KEY (symbol, ts))"
     )
     for index, (symbol, hour, weekday, pips) in enumerate(rows):
+        moment = _moment(hour, weekday)
+        local = moment.astimezone(ZoneInfo("America/New_York"))
         connection.execute(
-            "INSERT INTO spread_samples VALUES (?,?,?,?,?)",
-            (symbol, 1_000_000 + index, hour, weekday, pips),
+            "INSERT INTO spread_samples VALUES (?,?,?,?,?,?,?)",
+            (symbol, 1_000_000 + index, moment.hour, moment.weekday(), pips,
+             local.hour, local.weekday()),
         )
     connection.commit()
     connection.close()
@@ -140,9 +160,15 @@ class TestCascade:
         assert lookup.spread_pips("EURUSD", at(21, day=10), default=1.1) == pytest.approx(12.00)
 
     def test_the_report_names_the_coverage(self, tmp_path):
+        """Coverage is reported in **New York hours**, the bucketing key (D-052).
+
+        The fixture takes UTC hours, so this also pins the conversion: 9/13/17 UTC in June
+        (EDT, UTC-4) are 5/9/13 New York. Asserting the shift explicitly is worth more than a
+        magic list, because the shift is the thing that was wrong before.
+        """
         lookup = MeasuredSpreadLookup.from_store(
             store_with(tmp_path, [("EURUSD", h, 2, 1.0) for h in (9, 13, 17)] * 5))
-        assert lookup.measured_hours("EURUSD") == [9, 13, 17]
+        assert lookup.measured_hours("EURUSD") == [5, 9, 13]
         assert "3/24 hours" in lookup.describe()
 
     def test_medians_not_means(self, tmp_path):

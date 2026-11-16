@@ -25,8 +25,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
+from zoneinfo import ZoneInfo
 
 __all__ = ["MeasuredSpreadLookup"]
+
+#: The broker's session anchor (D-034, D-052). Buckets are keyed in this zone, not in UTC,
+#: because the rollover follows 17:00 New York and therefore moves with US DST.
+SESSION_TZ = ZoneInfo("America/New_York")
 
 #: A bucket needs at least this many samples before its median is trusted. Deliberately
 #: above 1: a single observation says what the spread *was*, not what it *is*.
@@ -77,10 +82,11 @@ class MeasuredSpreadLookup:
         connection = sqlite3.connect(str(store))
         try:
             rows = connection.execute(
-                "SELECT symbol, hour, weekday, pips FROM spread_samples"
+                "SELECT symbol, ny_hour, ny_weekday, pips FROM spread_samples "
+                "WHERE ny_hour IS NOT NULL"
             ).fetchall()
         except sqlite3.OperationalError:
-            return cls()          # not a profile store
+            return cls()          # not a profile store, or one predating the NY migration
         finally:
             connection.close()
 
@@ -108,12 +114,19 @@ class MeasuredSpreadLookup:
 
     # ------------------------------------------------------------------ #
     def lookup(self, symbol: str, when: datetime) -> float | None:
-        """The measured spread in pips, or ``None`` if this moment is unmeasured."""
-        moment = when.astimezone(timezone.utc)
-        key_hw = (symbol.upper(), moment.hour, moment.weekday())
+        """The measured spread in pips, or ``None`` if this moment is unmeasured.
+
+        The moment is converted to the **session timezone** before matching, because that is
+        how the buckets are keyed (D-052). Matching on the UTC hour would put a 21:00-UTC
+        sample taken in summer into the same bucket as a 21:00-UTC sample taken in winter —
+        and the rollover sits at 21:00 UTC in one and 22:00 UTC in the other, so those are two
+        different markets.
+        """
+        local = when.astimezone(SESSION_TZ)
+        key_hw = (symbol.upper(), local.hour, local.weekday())
         if key_hw in self.by_hour_weekday:
             return self.by_hour_weekday[key_hw]
-        key_h = (symbol.upper(), moment.hour)
+        key_h = (symbol.upper(), local.hour)
         return self.by_hour.get(key_h)
 
     def spread_pips(self, symbol: str, when: datetime, default: float) -> float:

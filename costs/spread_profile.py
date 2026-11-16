@@ -10,10 +10,13 @@ accepts samples from repeated short runs and aggregates them into a per-session 
 the picture improves every time the sampler runs. That is the difference between a
 measurement and an anecdote.
 
-Buckets are **hour-of-day in UTC**, because that is the axis along which FX liquidity
-actually varies. Weekday is kept separately because the week boundary is not a weekday —
-the market opens Sunday 17:00 New York (D-034) and the first bars after it behave unlike
-any other hour.
+Buckets are **hour-of-day in New York**, not UTC. That was wrong until D-052: the store was
+keyed by UTC hour, and because the rollover follows the broker's 17:00-New-York anchor it
+**moved from hour 21 to hour 22 when US DST ended** — so a UTC-keyed bucket blended two regimes
+that never coexist, understating the rollover in each. Keying on New York local time makes the
+rollover bucket stable across the year, which is the property the profile needs.
+
+The UTC hour is retained as a legacy column for reference. It is **not** the lookup key.
 
 **Coverage is reported, not assumed.** A profile with three of twenty-four hours sampled is
 not a profile, and the API makes that visible rather than averaging over the gap.
@@ -27,47 +30,65 @@ import statistics
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 __all__ = ["SpreadSample", "HourProfile", "SpreadProfile", "DEFAULT_PROFILE_PATH"]
 
 DEFAULT_PROFILE_PATH = "reports/spread_profile.sqlite"
 
+#: The broker's session anchor (D-034, D-052). Every bucket is keyed in this zone.
+SESSION_TZ = ZoneInfo("America/New_York")
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS spread_samples (
     symbol  TEXT    NOT NULL,
     ts      INTEGER NOT NULL,   -- epoch seconds, UTC
-    hour    INTEGER NOT NULL,   -- 0-23 UTC
-    weekday INTEGER NOT NULL,   -- 0 = Monday
+    hour    INTEGER NOT NULL,   -- 0-23 UTC. LEGACY: not the lookup key, see D-052
+    weekday INTEGER NOT NULL,   -- 0 = Monday, UTC. LEGACY
     pips    REAL    NOT NULL,
     PRIMARY KEY (symbol, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_spread_lookup ON spread_samples (symbol, hour);
 """
 
-#: The sessions, in UTC, as (name, start_hour, end_hour_exclusive). Used only for reporting;
-#: nothing is filtered on them, because a session that is quiet this month may not be next.
+#: Columns added after the first version. Applied idempotently on open, then backfilled from
+#: `ts` — which is stored, so the migration needs no new data.
+_ADDED_COLUMNS = (("ny_hour", "INTEGER"), ("ny_weekday", "INTEGER"))
+
+#: The sessions, as **New York local hours** `(name, start, end_exclusive)`. Reporting only;
+#: nothing is filtered on them. The rollover is the one that matters and it is now anchored
+#: correctly at 17:00 New York rather than at a UTC hour that moves with DST.
 SESSIONS = (
-    ("Sydney", 21, 24),
-    ("Tokyo", 0, 8),
-    ("London", 7, 16),
-    ("New York", 12, 21),
-    ("rollover", 20, 22),      # R-4.4's danger window, centred on 21:00 UTC
+    ("Tokyo", 18, 3),
+    ("London", 3, 8),
+    ("New York", 8, 17),
+    ("rollover", 16, 19),      # R-4.4's danger window, centred on 17:00 New York
 )
+
+
+def _ny_parts(when: datetime) -> tuple[int, int]:
+    """``(hour, weekday)`` in the session timezone, for a UTC-aware moment."""
+    local = when.astimezone(SESSION_TZ)
+    return local.hour, local.weekday()
 
 
 @dataclass(frozen=True)
 class SpreadSample:
     symbol: str
     ts: int
-    hour: int
-    weekday: int
+    hour: int            # UTC, legacy
+    weekday: int         # UTC, legacy
     pips: float
+    ny_hour: int = -1
+    ny_weekday: int = -1
 
     @classmethod
     def from_moment(cls, symbol: str, when: datetime, pips: float) -> "SpreadSample":
         moment = when.astimezone(timezone.utc)
+        ny_hour, ny_weekday = _ny_parts(moment)
         return cls(symbol=symbol.upper(), ts=int(moment.timestamp()),
-                   hour=moment.hour, weekday=moment.weekday(), pips=float(pips))
+                   hour=moment.hour, weekday=moment.weekday(), pips=float(pips),
+                   ny_hour=ny_hour, ny_weekday=ny_weekday)
 
 
 @dataclass(frozen=True)
@@ -111,7 +132,34 @@ class SpreadProfile:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.path))
         self._conn.executescript(_SCHEMA)
+        self.migrated = self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> int:
+        """Add the New York columns if absent, then backfill them from ``ts``.
+
+        Idempotent, and needs no new data: ``ts`` is stored, and the New York hour is a pure
+        function of it. Returns how many rows were backfilled, so a caller can tell a fresh
+        store from a converted one.
+        """
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(spread_samples)")}
+        for name, kind in _ADDED_COLUMNS:
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE spread_samples ADD COLUMN {name} {kind}")
+
+        pending = self._conn.execute(
+            "SELECT rowid, ts FROM spread_samples WHERE ny_hour IS NULL"
+        ).fetchall()
+        if pending:
+            updates = []
+            for rowid, ts in pending:
+                hour, weekday = _ny_parts(datetime.fromtimestamp(ts, tz=timezone.utc))
+                updates.append((hour, weekday, rowid))
+            self._conn.executemany(
+                "UPDATE spread_samples SET ny_hour = ?, ny_weekday = ? WHERE rowid = ?",
+                updates,
+            )
+        return len(pending)
 
     def __enter__(self) -> "SpreadProfile":
         return self
@@ -127,14 +175,27 @@ class SpreadProfile:
     # ------------------------------------------------------------------ #
 
     def record(self, samples: list[SpreadSample]) -> int:
-        """Append samples. Idempotent on (symbol, timestamp)."""
+        """Append samples. Idempotent on (symbol, timestamp).
+
+        Samples built by :meth:`SpreadSample.from_moment` carry their New York hour; one
+        constructed by hand with the default ``-1`` would land in no bucket at all, so the
+        value is derived here rather than trusted.
+        """
         if not samples:
             return 0
-        rows = [(s.symbol, s.ts, s.hour, s.weekday, s.pips) for s in samples]
+        rows = []
+        for sample in samples:
+            if sample.ny_hour < 0:
+                hour, weekday = _ny_parts(datetime.fromtimestamp(sample.ts, tz=timezone.utc))
+            else:
+                hour, weekday = sample.ny_hour, sample.ny_weekday
+            rows.append((sample.symbol, sample.ts, sample.hour, sample.weekday, sample.pips,
+                         hour, weekday))
         with self._conn:
             self._conn.executemany(
-                "INSERT INTO spread_samples (symbol, ts, hour, weekday, pips) "
-                "VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO spread_samples "
+                "(symbol, ts, hour, weekday, pips, ny_hour, ny_weekday) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (symbol, ts) DO UPDATE SET pips = excluded.pips",
                 rows,
             )
@@ -153,18 +214,24 @@ class SpreadProfile:
             "SELECT COUNT(*) FROM spread_samples").fetchone()[0])
 
     def coverage(self) -> tuple[datetime | None, datetime | None, list[int]]:
-        """``(first, last, hours_with_samples)`` — what the profile actually spans."""
+        """``(first, last, hours_with_samples)`` — what the profile actually spans.
+
+        Hours are **New York local**, the bucketing key (D-052).
+        """
         row = self._conn.execute("SELECT MIN(ts), MAX(ts) FROM spread_samples").fetchone()
         hours = [r[0] for r in self._conn.execute(
-            "SELECT DISTINCT hour FROM spread_samples ORDER BY hour")]
+            "SELECT DISTINCT ny_hour FROM spread_samples "
+            "WHERE ny_hour IS NOT NULL ORDER BY ny_hour")]
         if not row or row[0] is None:
             return None, None, []
         return (datetime.fromtimestamp(row[0], tz=timezone.utc),
                 datetime.fromtimestamp(row[1], tz=timezone.utc), hours)
 
     def hourly(self, symbol: str) -> list[HourProfile]:
+        """Per-hour profiles, bucketed by **New York local hour** (D-052)."""
         rows = self._conn.execute(
-            "SELECT hour, pips FROM spread_samples WHERE symbol = ? ORDER BY hour",
+            "SELECT ny_hour, pips FROM spread_samples "
+            "WHERE symbol = ? AND ny_hour IS NOT NULL ORDER BY ny_hour",
             (symbol.upper(),),
         ).fetchall()
         buckets: dict[int, list[float]] = {}

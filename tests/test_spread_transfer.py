@@ -58,7 +58,8 @@ class TestExport:
         lines = out.read_text(encoding="utf-8").strip().splitlines()
         assert len(lines) == 2
         for line in lines:
-            assert set(json.loads(line)) == {"symbol", "ts", "hour", "weekday", "pips"}
+            assert set(json.loads(line)) == {
+                "symbol", "ts", "hour", "weekday", "pips", "ny_hour", "ny_weekday"}
 
 
 class TestRoundTrip:
