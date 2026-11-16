@@ -19,10 +19,20 @@ policy and this module only implements it.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from costs.symbol_costs import SymbolCosts
 
-__all__ = ["rollover_instant", "is_rollover", "is_weekly_open"]
+__all__ = [
+    "rollover_instant",
+    "is_rollover",
+    "is_weekly_open",
+    "seconds_since_previous",
+    "is_week_open_bar",
+    "is_market_open",
+    "SESSION_TZ",
+    "SESSION_BOUNDARY_HOUR",
+]
 
 
 def rollover_instant(when: datetime, costs: SymbolCosts) -> datetime:
@@ -98,3 +108,39 @@ def is_weekly_open(
         return False
     minutes = (when - week_open).total_seconds() / 60.0
     return 0.0 <= minutes < window_minutes
+
+
+#: The broker's session anchor. FX opens and closes at 17:00 in New York, which is why the
+#: rollover moves with US DST (D-052) and why nothing here is expressed in UTC hours.
+SESSION_TZ = "America/New_York"
+
+#: The hour, local to SESSION_TZ, at which the week opens and closes.
+SESSION_BOUNDARY_HOUR = 17
+
+
+def is_market_open(when: datetime, *, tz: str = SESSION_TZ) -> bool:
+    """Whether spot FX should be trading at ``when``.
+
+    Determined from the **session anchor**, not from a UTC hour or a bare weekday, because the
+    week opens Sunday 17:00 New York and closes Friday 17:00 New York — and both instants move
+    with US DST.
+
+    **Weekends only.** Market holidays (New Year, Christmas, Thanksgiving, and the half-days
+    around them) are *not* handled: they would need a maintained calendar, and a wrong
+    calendar is worse than an honest absence. A caller that gets ``True`` on Christmas Day is
+    being told "not a weekend", which is true.
+
+    This exists to let a sampler say *why* it collected nothing. Conflating a closed market
+    with a broken connection is how a three-day outage reads as a quiet weekend.
+    """
+    local = when.astimezone(ZoneInfo(tz))
+    weekday = local.weekday()          # 0 = Monday
+    hour = local.hour
+
+    if weekday == 5:                   # Saturday: closed all day
+        return False
+    if weekday == 6:                   # Sunday: opens at the boundary
+        return hour >= SESSION_BOUNDARY_HOUR
+    if weekday == 4:                   # Friday: closes at the boundary
+        return hour < SESSION_BOUNDARY_HOUR
+    return True                        # Monday to Thursday

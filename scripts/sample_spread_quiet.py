@@ -47,6 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     # which is what a closed market looks like, and it would read as a healthy campaign
     # straight through a weekend.
     from costs.spread_profile import DEFAULT_PROFILE_PATH, SpreadProfile
+    from core.contracts import utcnow
+    from core.trading_windows import is_market_open
 
     before = 0
     try:
@@ -60,16 +62,33 @@ def main(argv: list[str] | None = None) -> int:
     # relative events) stay handled in exactly one place.
     from scripts.profile_spread import main as sampler_main
 
+    # **Capture the return value.** `profile_spread.main()` returns 1 for "could not connect"
+    # and 2 for "could not load .env", and an earlier version of this file threw that away:
+    # it called the function, discarded the result, and fell through to the verdict line — so
+    # a three-day authentication outage printed "COLLECTED NOTHING (market closed?)" and read
+    # as a quiet weekend. The failure code is the only thing that distinguishes a broken
+    # connection from a shut market, and it was being dropped on the floor.
     argv_saved = sys.argv
     sys.argv = ["profile_spread.py", "--seconds", str(seconds)]
+    rc = 0
     try:
-        sampler_main()
+        rc = int(sampler_main() or 0)
     except SystemExit as exc:
-        if exc.code not in (0, None):
-            print(f"spread tick failed with exit {exc.code}")
-            return int(exc.code or 1)
+        rc = int(exc.code or 0)
+    except Exception as exc:  # noqa: BLE001 — the tick must not die silently
+        print(f"spread tick: FAILED — sampler raised {type(exc).__name__}")
+        return 1
     finally:
         sys.argv = argv_saved
+
+    if rc != 0:
+        # A non-zero code is a FAILURE and must not be described as an empty market.
+        reason = {
+            1: "could not connect — check credentials (scripts/openapi_refresh.py) or network",
+            2: "could not load .env",
+        }.get(rc, f"exit code {rc}")
+        print(f"spread tick: FAILED — {reason}")
+        return rc
 
     # One line. The store is the deliverable; this is just proof the tick ran.
     try:
@@ -77,7 +96,19 @@ def main(argv: list[str] | None = None) -> int:
             _first, last, hours = store.coverage()
             total = store.total_samples()
             gathered = total - before
-            verdict = "collected" if gathered else "COLLECTED NOTHING (market closed?)"
+
+            # Three different things produce zero samples, and they call for three different
+            # responses: a shut market is expected, a quiet window is unremarkable, and a
+            # connection failure is an incident. The old single message named only the first,
+            # which is how an outage stayed invisible. The connection case is handled above by
+            # the exit code; what remains here is closed-market versus open-but-quiet.
+            if gathered:
+                verdict = "collected"
+            elif not is_market_open(utcnow()):
+                verdict = "market closed (weekend) — expected"
+            else:
+                verdict = "CONNECTED BUT NO TICKS — market is open, so this is UNEXPECTED"
+
             # ``coverage()`` returns ``last=None`` for an empty store, and an empty store is
             # exactly the state a host is in on its first tick (and on a weekend). Formatting
             # None raises TypeError, and the blanket ``except`` below converts the one line

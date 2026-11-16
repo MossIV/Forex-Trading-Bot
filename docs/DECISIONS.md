@@ -3221,3 +3221,94 @@ to replace "we cannot tell" with a number, not to find an edge.
   evidence says it works and does not pay
 - **D-052's DST finding** — the cost model needs re-bucketing by the New York schedule anchor
   before its numbers can be called exact
+
+---
+
+## D-054 — The profile is keyed on New York, and the rollover is one clean bucket
+
+**Date:** 2026-11-16
+**Status:** Accepted. Implements D-052. The cost model's inputs are now correct; its numbers
+change.
+
+### What was wrong
+
+`SpreadProfile` bucketed samples by **hour-of-day UTC**. D-052 showed the rollover follows the
+broker's **17:00 New York** anchor, so it sits at 21:00 UTC in EDT and 22:00 UTC in EST — two
+different UTC hours. A UTC key therefore split one phenomenon across two buckets, each of
+which mixed the rollover with a genuinely calm hour:
+
+| | what the UTC key produced | what is true |
+|---|---|---|
+| hour 21 | 1.10 median / 5.40 p90 | 9.20 in EDT, **1.10** in EST |
+| hour 22 | 4.40 median / 8.80 p90 | 1.10 in EDT, **6.50** in EST |
+
+So the model **understated the rollover** — the expensive hour was diluted by the era in which
+it is calm — and **overstated the calm hours** beside it.
+
+### The fix
+
+Samples are now keyed on **New York local hour and weekday**. The UTC columns are retained and
+explicitly labelled legacy; they are not the lookup key. `MeasuredSpreadLookup` converts the
+moment to the session timezone before matching, so a 21:00-UTC sample from summer and a
+22:00-UTC sample from winter land in the same bucket — which is the property that was missing.
+
+**The migration needs no new data.** `ts` is stored, and the New York hour is a pure function
+of it, so an existing store is backfilled on open. Idempotent, and it reports how many rows it
+converted so a fresh store is distinguishable from a converted one.
+
+### Verified against the real store
+
+A copy of the 90,242-sample NAS store, migrated:
+
+```
+rows backfilled  : 90242
+NY hours covered : 24/24
+```
+
+And the payoff — the rollover as a single bucket, against its neighbours:
+
+```
+pair      NY 17:00 median / p90      n
+EURUSD        7.00 / 12.00         479
+GBPUSD       11.10 / 15.00         497
+USDJPY        3.20 /  8.30         308
+AUDUSD        8.10 / 13.80         589
+USDCAD        9.20 / 13.30         336
+EURJPY        9.30 / 13.20         529
+
+EURUSD   NY 15:00  1.10     NY 16:00  1.10
+         NY 17:00  7.00  <- the rollover, and nothing else
+         NY 18:00  1.10     NY 19:00  1.10     NY 20:00  1.10
+```
+
+**The spike is confined to exactly one hour**, where before it was smeared across two. That
+sharpness is the evidence the key is now right: a correct key does not need a wide window to
+catch the effect.
+
+### Consequence
+
+D-048's cost figures were computed with the blended key, so they are **approximate** and now
+superseded in detail. The direction is unchanged and in fact strengthened — the flat model
+understated the rollover, and so did the blended measured model. **Any cost figure produced
+before this commit should be recomputed rather than quoted.**
+
+### Also fixed: the sampler named the wrong cause
+
+`sample_spread_quiet.py` reported `COLLECTED NOTHING (market closed?)` for **three** distinct
+situations. Two bugs sat behind it:
+
+1. **The return value of `profile_spread.main()` was discarded.** It returns 1 for "could not
+   connect" and 2 for "could not load .env", and the caller dropped it on the floor — so a
+   three-day authentication outage printed a closed-market message and read as a quiet weekend.
+   The failure code is the *only* thing that distinguishes a broken connection from a shut
+   market, and it was being thrown away.
+2. **The message named one of three causes.** A shut market is expected, a quiet window is
+   unremarkable, and a failed connection is an incident.
+
+Now: a non-zero code reports `FAILED — <reason>` with the credential hint; and with a clean
+exit, zero samples resolve to `market closed (weekend) — expected` or `CONNECTED BUT NO TICKS
+— market is open, so this is UNEXPECTED`, decided by `is_market_open()` (weekend-aware, anchored
+on New York, holidays explicitly *not* claimed).
+
+**A message that names the wrong cause is worse than no message** — it is the same defect class
+as D-045's headline and D-052's blended bucket: a confident label over an unexamined cause.
