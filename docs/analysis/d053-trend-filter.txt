@@ -1,0 +1,34 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+========================================================================================================
+D1 TREND FILTER — does higher-timeframe context help the compression-pullback pattern?
+========================================================================================================
+  ecn_standard, 0.01 lots, 8000 H4 bars, 6 pairs, 6 folds
+  pattern params FIXED at D-050's best ({'pullback_min': 0.5, 'pullback_max': 0.9}); only the filter varies
+  measured spread + R-4.4 deferral; halts 10% soft / 15% hard
+
+filter                    trades       net  folds+  worstDD   verdict   per-fold net
+------------------------------------------------------------------------------------
+no filter (D-050 best)        81    109.64   5/6      2.5%     ADMIT        3.6     87.0    -42.3     16.6     38.3     12.5
+D1 ema50 slope+side           34     50.47   4/6      1.4%    reject       27.7      9.4    -10.4     31.5     23.8    -16.3
+D1 ema20 slope+side           43     47.28   5/6      1.5%    reject       19.3      5.9    -26.3     26.4     32.3      5.1
+D1 ema100 slope+side          29     64.94   5/6      1.2%    reject       33.1      9.4      5.6     19.5     14.1     -1.5
+D1 ema50 slope only           34     50.47   4/6      1.4%    reject       27.7      9.4    -10.4     31.5     23.8    -16.3
+D1 ema50 side only            38     55.73   4/6      1.4%    reject       27.7      5.9    -11.7     31.5     23.8     -6.3
+D1 ema200 slope+side          30     63.58   5/6      1.2%    reject       33.1     14.6      5.6     19.5     -4.2     10.2
+
+  baseline (no filter): 81 trades, net 109.64, folds+ 5/6, worst DD 2.5%
+
+  D1 ema50 slope+side        -59.17 net, kept   42% of trades, folds+ 4/6, worst DD 1.4%
+  D1 ema20 slope+side        -62.36 net, kept   53% of trades, folds+ 5/6, worst DD 1.5%
+  D1 ema100 slope+side       -44.70 net, kept   36% of trades, folds+ 5/6, worst DD 1.2%
+  D1 ema50 slope only        -59.17 net, kept   42% of trades, folds+ 4/6, worst DD 1.4%
+  D1 ema50 side only         -53.91 net, kept   47% of trades, folds+ 4/6, worst DD 1.4%
+  D1 ema200 slope+side       -46.06 net, kept   37% of trades, folds+ 5/6, worst DD 1.2%
+
+  ADMITTED = >= 60 trades, majority of folds positive, no fold past 10%.
+  No filtered variant beats the baseline while clearing the gate. Trend context
+  is not the missing piece — which is a real answer, and cheaper to have found
+  here than after building an M15 pipeline.
+
+generated 2026-11-16 06:22:54 UTC

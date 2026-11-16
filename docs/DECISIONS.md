@@ -3143,3 +3143,81 @@ now exists (added this session) and is the missing piece, but nothing calls it o
 - The flat cost model understates it badly (D-048's headline)
 - The store is complete at 24/24 hours, so this can be fixed by re-bucketing rather than by
   waiting for more data
+
+---
+
+## D-053 — Stage 1 answer: trend context does not help, and the sample is the binding constraint
+
+**Date:** 2026-11-16
+**Status:** Accepted. The look-ahead-safe machinery stands; the **filter does not earn its
+place**. Stage 2 (dropping to M15) is now recommended for a *different* reason than the one
+that motivated it.
+
+### The measurement
+
+`scripts/trend_filter_impact.py` — the D-050 best pattern, parameters **fixed**, with only the
+D1 filter varying. Measured spreads, R-4.4 deferral, same admission gate as D-049/D-050.
+
+| filter | trades | net | folds+ | worst DD | verdict |
+|---|---|---|---|---|---|
+| **no filter (D-050 best)** | **81** | **+109.64** | 5/6 | 2.5% | **ADMIT** |
+| D1 ema50 slope+side | 34 | +50.47 | 4/6 | 1.4% | reject |
+| D1 ema20 slope+side | 43 | +47.28 | 5/6 | 1.5% | reject |
+| D1 ema100 slope+side | 29 | +64.94 | 5/6 | 1.2% | reject |
+| D1 ema50 slope only | 34 | +50.47 | 4/6 | 1.4% | reject |
+| D1 ema50 side only | 38 | +55.73 | 4/6 | 1.4% | reject |
+| D1 ema200 slope+side | 30 | +63.58 | 5/6 | 1.2% | reject |
+
+**Every filtered variant loses between 41% and 57% of the net**, and every one drops below the
+60-trade minimum — so none can even be evaluated on its own terms.
+
+*(The baseline reads +109.64 here against D-050's +84.31. Not a change in the strategy: the
+spread profile grew from 14/24 hours and 4,225 samples to **24/24 and 90,242**, so fewer hours
+fall back to the flat preset. The comparison within this table is like-for-like.)*
+
+### What the filter genuinely did
+
+It is not useless, and the honest read has to say so:
+
+- **Per-trade net improved**: baseline 1.35 NZD/trade → **2.24** at ema100 and **2.12** at
+  ema200. The filter *is* selecting better trades.
+- **Drawdown improved consistently**: 2.5% → **1.2–1.5%** across every variant.
+- **Fold consistency held or improved**: 5/6 for ema20, ema100, ema200.
+
+So the filter does exactly what it claims — fewer, safer, higher-quality trades. **It simply
+removes good trades along with bad ones, and it removes them faster than it improves them.**
+
+### The real answer: the pattern is under-powered, not mis-directed
+
+At H4 across six pairs over 5.5 years the pattern produces **81 trades total** — about
+**15 per pair per decade**. That is the constraint. A filter can only *remove* signals, so
+applying one to a strategy with 81 observations cannot produce a verdict; it can only produce a
+smaller, unjudgeable sample.
+
+This is the same wall D-051 hit from the other side. There, 6 fold-periods made the deflated
+Sharpe `nan`. Here, 81 trades make a filtered variant unadmittable. **Both are resolution
+failures, and neither is fixable by another parameter sweep.**
+
+### So Stage 2 is recommended — for the reason the data gives, not the one I assumed
+
+I originally framed dropping to M15 as *"M15/H1 is where the research says filtered entries
+work"*. The measurement says the useful part is different and simpler: **M15 produces roughly
+16× the bars, which is the only thing that would let any of this be tested at all.**
+
+The cost argument against lower timeframes (D-052's context: spread is 12.7–21.7% of a median
+M15 bar against 3.2–5.4% on H4) is unchanged and still real. But a strategy that cannot be
+measured has no expected return to compare against those costs, so the measurement problem
+comes first.
+
+**Stated in advance, so it can be checked:** at M15 the pattern will produce enough trades for
+the deflated Sharpe to be defined, and it will still not clear it. The value of the exercise is
+to replace "we cannot tell" with a number, not to find an edge.
+
+### What stands regardless
+
+- The look-ahead-safe alignment (`core/timeframe_context.py`) — tested, and reusable for any
+  future multi-timeframe work
+- The `TrendFilter` itself — correct, tested, and **not adopted**; the fold and per-trade
+  evidence says it works and does not pay
+- **D-052's DST finding** — the cost model needs re-bucketing by the New York schedule anchor
+  before its numbers can be called exact
