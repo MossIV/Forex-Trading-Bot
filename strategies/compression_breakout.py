@@ -99,11 +99,19 @@ class CompressionPullback(Strategy):
         if not hasattr(self, "_pending"):
             self._pending = {}
 
+        # **ONLY THE TRAILING WINDOW.** `required` bars is everything this strategy reads, but
+        # the engine hands over the whole history — so computing indicators over all of it
+        # makes the strategy **O(n^2)**. That was survivable at 8,500 H4 bars (~72M operations)
+        # and fatal at 60,000 M15 bars (~3.6B): the first M15 run burned 1h40m of CPU without
+        # finishing a single variant, which is exactly the timeframe D-051 and D-053 identified
+        # as the one that matters. Trimming here keeps the cost linear in bars, and does not
+        # change the Strategy contract for anyone else.
+        window = history[-required:]
         symbol = candle.symbol
-        highs = [c.high for c in history]
-        lows = [c.low for c in history]
-        closes = [c.close for c in history]
-        volumes = [c.volume for c in history]
+        highs = [c.high for c in window]
+        lows = [c.low for c in window]
+        closes = [c.close for c in window]
+        volumes = [c.volume for c in window]
 
         atr_values = atr(highs, lows, closes, self.lookback)
         atr_now = atr_values[-1]
@@ -122,7 +130,7 @@ class CompressionPullback(Strategy):
         if atr_before is None or atr_before <= 0:
             return []
 
-        impulse = self._detect_impulse(history, highs, lows, closes, volumes,
+        impulse = self._detect_impulse(window, highs, lows, closes, volumes,
                                        atr_before, atr_now)
         if impulse is not None:
             self._pending[symbol] = impulse
