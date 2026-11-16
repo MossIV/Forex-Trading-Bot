@@ -101,6 +101,7 @@ def load_market(
     min_samples: int = 5,
     symbol_cache_path: str | Path = DEFAULT_SYMBOL_CACHE_PATH,
     offline: bool = False, quiet: bool = False,
+    timeframe: Timeframe = Timeframe.H4,
 ) -> tuple[CostModel, CostModel, dict[str, list[Candle]]]:
     """Return ``(flat_model, measured_model, bars_by_symbol)``.
 
@@ -112,6 +113,9 @@ def load_market(
     not change, so they are cached (``data/symbol_cache.py``) and the run proceeds offline when
     the broker is unavailable — which is what an expired token used to block, for no good
     reason. Set ``offline=True`` to skip the connection attempt entirely.
+
+    ``timeframe`` selects which cached series to replay. It defaults to H4, so every existing
+    caller is unaffected; M15 is available for the resolution work (D-053).
     """
     store = SymbolRecordCache(symbol_cache_path)
     records: dict[str, dict] = {}
@@ -161,7 +165,7 @@ def load_market(
     with OHLCVCache(cache_path) as cache:
         bars_by_symbol: dict[str, list[Candle]] = {}
         for symbol in UNIVERSE:
-            rows = cache.read(symbol, Timeframe.H4)
+            rows = cache.read(symbol, timeframe)
             if rows:
                 bars_by_symbol[symbol] = rows[-bars:]
 

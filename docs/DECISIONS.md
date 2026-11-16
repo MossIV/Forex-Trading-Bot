@@ -3312,3 +3312,99 @@ on New York, holidays explicitly *not* claimed).
 
 **A message that names the wrong cause is worse than no message** — it is the same defect class
 as D-045's headline and D-052's blended bucket: a confident label over an unexamined cause.
+
+---
+
+## D-055 — M15 closes the resolution problem, and the answer is no
+
+**Date:** 2026-11-16
+**Status:** Accepted. D-051's `nan` is resolved. **D-053's prediction is confirmed.** The
+pattern has no edge, and that is now a *measured* statement rather than an absence of one.
+
+### What M15 fixed, and what it did not
+
+M15 gives **59,999 bars per pair** (the server cap), 2024-06 → 2026-11 — about **7× the H4
+bar count**. It did exactly what D-053 said it would: the pattern produces **1,192 trades**
+against 81, so the sample is finally large enough to judge.
+
+But the *fold* structure was still six periods, so the deflated Sharpe would have been `nan`
+again. `scripts/m15_resolution.py` re-buckets the same trades by **calendar month**: **30
+months** is enough for the correction to be defined.
+
+### The result
+
+```
+variant               trades       net   months+  median/mo
+default                 1192   -378.34    9/30       -13.57
+volume 2.0               601   -100.89   12/30        -2.78
+pullback 0.5-0.9         625   -180.37    8/30        -7.83
+no volume gate          2042   -629.98    7/30       -23.40
+```
+
+**Every variant loses, and every one loses in the majority of months** — between 18 and 23 of
+30 months are negative.
+
+```
+PBO            : 0.020
+in-sample best : -0.170
+out-of-sample  : -0.202
+
+deflated Sharpe : 0.003        (was `nan` at 6 periods)
+monthly Sharpe  : -0.154
+skew / kurtosis : -3.363 / 0.125
+```
+
+**The deflated Sharpe is now defined, and it is 0.003** — indistinguishable from zero, and
+below 0.5, which means the evidence points at a true Sharpe *at or below* zero rather than
+merely failing to prove one above it.
+
+**D-053's prediction, recorded before any of this ran: *"the deflated Sharpe will become
+defined and will still not clear."* It is defined, and it does not clear.**
+
+### The PBO is low and that means nothing here
+
+PBO 0.020 looks like a pass and is not one. PBO asks whether the in-sample **best** stays
+above the **median** out-of-sample — and here the in-sample best is itself **negative**
+(−0.170). Being the best of a field in which everything loses is not an achievement. This is
+the same trap D-051 flagged, now with enough periods to see it clearly: **PBO is relative, and
+a relative test cannot detect the absence of an edge when the whole field lacks one.**
+
+### On volume, stated carefully
+
+At M15 the volume gate is **monotonic**: no gate −629.98 → default (1.5) −378.34 → volume 2.0
+−100.89. Tightening it consistently reduces the loss, which suggests the gate is filtering
+something real — the trades it removes are net-negative.
+
+**But it is not monotonic at H4** (no gate −287.31, 1.2 −114.81, 1.5 −386.76, 2.0 +73.82), and
+that inconsistency is the honest finding: the relationship is not stable across timeframes.
+Volume carries *some* information; it does not carry an edge, and the pattern's costs exceed
+whatever it carries in every configuration tried.
+
+### The shape of the whole enquiry
+
+| timeframe | trades | best net | verdict |
+|---|---|---|---|
+| H4 | 81 | +84.31 (D-050, before the cost fix) | could not be judged |
+| H4, corrected costs | 81 | +109.64 | admitted, then failed the filter test (D-053) |
+| **M15** | **601–2,042** | **−100.89** | **negative, and now measurable** |
+
+The pattern is not mis-directed, and it is not under-powered any more. **It is unprofitable.**
+Every mechanism-level explanation was tested and each one was real but insufficient: the cost
+model was 53% too optimistic (D-048), the rollover is 7–11× (D-052/D-054), trend context helps
+per-trade but not in total (D-053), and volume filtering reduces the loss without reversing it.
+
+### What is now settled
+
+- The **infrastructure** is correct and reusable: measured spreads keyed on the broker's
+  session, R-4.4 enforced in one place, look-ahead-safe multi-timeframe alignment, a symbol
+  cache so backtests need no token, and fold/monthly scoring that has now killed four
+  candidates including three of mine.
+- **The pattern is closed.** Not "promising but unproven" — measured, on 30 months and 1,192
+  trades, with the multiple-testing correction applied and the cost model corrected.
+
+### What is not
+
+A different *family* of strategy, tested on this harness. The harness is the durable output of
+this work; the compression-pullback pattern is not. Any candidate from here must clear the
+gate that killed this one: positive in a majority of periods, no period beyond the soft halt,
+enough trades to judge, and a deflated Sharpe that clears 0.95 with the trials declared.

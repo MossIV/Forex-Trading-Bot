@@ -1,0 +1,26 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+========================================================================================================
+STRATEGY SEARCH — chop -> volume expansion -> correction
+========================================================================================================
+  ecn_standard, 0.01 lots, 60000 M15 bars, 6 pairs, 6 folds
+  measured spread + R-4.4 deferral throughout; halts at 10% soft / 15% hard
+  ADMITTED = positive in a majority of folds AND no fold beyond the 10% soft halt
+
+variant             trades       net  folds+  worstDD    verdict   per-fold net
+-------------------------------------------------------------------------------
+default               1192   -378.34   1/6     10.5%     reject      -40.6    -54.4     39.9   -177.4    -89.1    -41.0
+volume 2.0             601   -100.89   2/6      6.4%     reject       34.0    -23.8     81.1    -95.1    -72.6     -8.6
+pullback 0.5-0.9       625   -180.37   1/6      3.7%     reject      -38.1     13.3    -19.5    -59.9    -36.6    -36.4
+no volume gate        2042   -629.98   1/6     12.3%     reject      -87.8   -120.8     28.6   -195.2   -128.3    -92.5
+
+  NO VARIANT ADMITTED (>= 60 trades, majority of folds positive,
+  no fold beyond the 10% soft halt).
+
+  That is a result, not a dead end: on this history the pattern as made
+  mechanical does not clear the gate, and the thresholds tried are not where
+  an edge is — or there is no edge here to find.
+
+  closest to passing: volume 2.0 (net -100.89, folds+ 2/6, worst DD 6.4%)
+
+generated 2026-11-16 09:15:08 UTC

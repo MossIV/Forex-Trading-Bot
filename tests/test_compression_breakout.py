@@ -173,6 +173,69 @@ class TestMustNotFire:
         assert len(feed(bars, strategy())) == 1
 
 
+class TestBoundedHistory:
+    """The strategy must read only the window it declares.
+
+    The M15 run exposed this as a **performance** bug — computing indicators over the whole
+    history each bar made the strategy O(n^2), which is survivable at 8,500 H4 bars and fatal
+    at 60,000 M15 bars. The fix trims to ``get_required_history_length()``. These tests pin
+    the invariant that fix depends on: if the strategy secretly read further back than it
+    declares, trimming would change its output.
+    """
+
+    def test_a_longer_history_does_not_change_the_signals(self):
+        bars = chop(36) + [expansion(36)] + [pullback(37, retrace=0.4)]
+
+        full = feed(bars, strategy())
+
+        required = strategy().get_required_history_length()
+        trimmed: list = []
+        bounded = strategy()
+        for index in range(len(bars)):
+            start = max(0, index + 1 - required)
+            trimmed.extend(bounded.on_bar(bars[index], bars[start: index + 1]))
+
+        assert [(s.direction, s.timestamp) for s in full] == \
+               [(s.direction, s.timestamp) for s in trimmed], \
+            "the strategy read further back than it declares, so trimming changed the result"
+
+    def test_the_declared_length_covers_every_indicator(self):
+        """`required` must be at least as long as the longest indicator warm-up."""
+        s = strategy()
+        needed = max(s.lookback, s.compression_bars) + 1
+        assert s.get_required_history_length() >= needed
+
+    def test_the_work_per_bar_does_not_grow_with_history(self):
+        """A coarse but non-flaky guard against reintroducing the quadratic scan.
+
+        The history is passed as a **constant-size window**, because the harness's own
+        ``bars[:i+1]`` slicing is itself O(n^2) and would otherwise be what this measures —
+        the first version of this test did exactly that and failed on the harness rather than
+        the strategy. Holding the window fixed isolates the strategy's own work.
+        """
+        import time
+
+        window = 50        # >= get_required_history_length(), and constant
+
+        def step_count(bars: list) -> float:
+            s = strategy()
+            start = time.perf_counter()
+            for index in range(len(bars)):
+                low = max(0, index + 1 - window)
+                s.on_bar(bars[index], bars[low: index + 1])
+            return time.perf_counter() - start
+
+        short = (chop(36) + [expansion(36)] + [pullback(37, retrace=0.4)]) * 2
+        long = short * 8
+        small = step_count(short)
+        large = step_count(long)
+        # 8x the bars; linear work is ~8x the time, quadratic would be ~64x.
+        assert large < max(small, 1e-4) * 20, (
+            f"work grew faster than the series: {len(short)} bars took {small:.4f}s, "
+            f"{len(long)} took {large:.4f}s — the quadratic scan is back"
+        )
+
+
 class TestIndicators:
     """The measures the pattern rests on, checked directly."""
 
