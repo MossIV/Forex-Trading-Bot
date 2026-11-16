@@ -3056,3 +3056,90 @@ defined.
 
 Stated in advance, again, so it can be checked: **at monthly resolution the deflated Sharpe
 will still be below 0.95, and the fold test's 5/6 will look less impressive than it does now.**
+
+---
+
+## D-052 — The rollover moves with New York DST. **D-046's "21:00 UTC" is half wrong**
+
+**Date:** 2026-11-16
+**Status:** Accepted. Supersedes D-046's *timing*, keeps its finding. The cost model has a
+**systematic flaw** as a result.
+
+### What the store looked like once it was no longer EDT-only
+
+The sampler ran for a month and the store now spans **both** DST eras — 90,242 samples,
+24/24 hours, 2026-10-16 → 2026-11-13. Splitting at the US DST boundary (2026-11-01) and asking
+the same question D-046 asked:
+
+```
+EDT era (before Nov 1)            EST era (Nov 1 onward)
+pair      h21 med/p90               h21 med/p90      h22 med/p90
+EURUSD   9.20 / 12.00  <- blowout   1.10 / 1.10      6.50 / 9.00   <- moved here
+GBPUSD  10.80 / 15.00               1.20 / 1.30     11.20 / 15.00
+AUDUSD  12.00 / 14.30               1.20 / 1.30      5.90 / 11.20
+USDCAD   8.90 / 12.00               1.20 / 1.30      9.40 / 14.40
+EURJPY   9.30 / 13.50               1.70 / 4.00      9.25 / 12.30
+```
+
+**The blowout moved from hour 21 to hour 22 when US DST ended.** It is not a fixed UTC hour.
+
+### What D-046 got right, and what it got wrong
+
+**Right:** the rollover is genuinely the expensive window, ~8–11× the calm hours, across all
+six pairs. That measurement stands and is now confirmed on 90k samples rather than 1,335.
+
+**Wrong:** "the rollover is 21:00 UTC". That was derived from data collected **entirely during
+EDT**, and generalised to the year. The rollover tracks the broker's **17:00 New York** anchor
+— which is 21:00 UTC in EDT and 22:00 UTC in EST. D-046 stated a UTC hour for a phenomenon
+that does not have one.
+
+**This is the same error as D-045 and D-046, one level deeper.** D-045 sampled one *hour* and
+generalised to another; D-046 sampled one *era* and generalised to the year. Each time the
+mistake is a claim wider than the data, and each time it read as obvious from the sample in
+front of me.
+
+### The consequence: `MeasuredSpreadLookup` blends two regimes
+
+`costs/measured_spread.py` buckets samples by **hour-of-day UTC**. That is now known to be the
+wrong key, and the damage is concrete:
+
+| | EDT reality | EST reality | all-time bucket |
+|---|---|---|---|
+| EURUSD h21 | 9.20 | 1.10 | **1.10 / 5.40 / 14.60** (med/p90/worst) |
+| EURUSD h22 | 1.10 | 6.50 | **4.40 / 8.80 / 11.80** |
+
+The model charges a **blend of two eras that never coexist**. In any given week it:
+- **understates** the rollover cost, because half the bucket's samples come from the era where
+  that hour is calm; and
+- **overstates** the calm hour adjacent to it.
+
+So **D-048's cost figures are approximate in a way I did not know when I wrote them.** The
+direction of the headline still holds — the flat model understated the spread badly and the
+rollover is real — but the measured model is not yet the exact instrument it was presented as.
+
+**The fix follows D-034's lesson**: the broker's day boundary follows New York, so the rollover
+does, and the profile must be bucketed by the **schedule anchor**, not by UTC hour. That is a
+change to `MeasuredSpreadLookup` and to the sampler's bucketing, not a new measurement.
+
+### Two operational findings from the same mount
+
+1. **The sampler died on 2026-11-13 21:54 UTC** — the same revoked-credential failure that
+   blocked this session's backtest. Both jobs depend on one token, and when it lapsed **nothing
+   said so**.
+2. **The failure message is actively misleading.** The quiet job reports
+   `COLLECTED NOTHING (market closed?)` for *both* a closed market and a connect failure. It
+   kept printing "market closed?" for three days while actually failing to authenticate. A
+   message that names the wrong cause is worse than no message: it is the same defect class as
+   D-045's headline — a confident label over an unmeasured cause.
+
+A prior agent run had already flagged the structural version of this: *"there is no proactive
+refresh — auth is a manual 30-day chore that fails silently."* `scripts/openapi_refresh.py`
+now exists (added this session) and is the missing piece, but nothing calls it on a schedule.
+
+### What is not in doubt
+
+- The rollover is real, expensive, and ~8–11× calm hours — now on 90k samples
+- It moves with New York DST
+- The flat cost model understates it badly (D-048's headline)
+- The store is complete at 24/24 hours, so this can be fixed by re-bucketing rather than by
+  waiting for more data
