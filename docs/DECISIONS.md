@@ -3972,3 +3972,82 @@ Two things are now needed, in this order:
    Whether carry survives *that* is a different question from whether it is profitable.
 
 Only after both would a pass mean what it looks like it means.
+
+---
+
+## D-062 — The worst-case gate refuses carry, and says what to re-test at
+
+**Date:** 2026-11-17
+**Status:** Accepted. **D-061's pass is withdrawn.** Carry is not admissible at the size tested —
+and for the first time in this project, a rejection comes with a number to act on.
+
+### The result
+
+| variant | recent window | | | | worst case | re-test at |
+|---|---|---|---|---|---|---|
+| | net | months+ | DD | DSR | full DD | |
+| carry, monthly | +3,068 | 7/14 | 12.7% | 0.995 | 81.0% | 0.12× (acct ~13,764) |
+| carry, daily | +2,799 | 6/10 | 11.4% | 0.990 | 75.6% | 0.13× (acct ~12,852) |
+| carry, tight stop | +2,491 | 7/16 | 18.8% | 0.995 | 85.8% | 0.12× (acct ~14,591) |
+| **carry, wide stop** | **+2,519** | **4/5** | **8.9%** | **0.980** | **49.8%** | **0.20× (acct ~8,462)** |
+| carry, deadband 0.5 | +1,023 | 3/4 | 5.4% | 0.927 | 24.5% | 0.41× (acct ~4,158) |
+
+**`carry, wide stop` still passes the deciding window** — positive in 4 of 5 months, 8.9%
+drawdown, DSR 0.980. **And it is now refused**, because its own history contains a **49.8%**
+drawdown against a 10% soft halt.
+
+**D-061's pass is withdrawn.** It was a pass on the old gate, and the old gate was asking one
+question where two were needed.
+
+### The rejection is actionable
+
+The gate reports the scaling that would bring the worst case inside the halt, and the account
+size at which the tested lot would be safe:
+
+- **`carry, wide stop` — re-test at 0.20×, or run 0.01 lots on ~8,462 rather than 1,700.**
+- **`carry, deadband 0.5` — the cheapest to make safe at 0.41× / ~4,158**, though it also fails
+  the deflated Sharpe at 0.927 and scaling does not change that (the DSR is scale-invariant).
+
+At a survivable size, `carry, wide stop` returns **+506 on 1,700 over five years — about 5.4%
+a year.** That is the first honest, size-adjusted return figure the project has produced: not
+the +148% the raw number suggested, and not nothing.
+
+**The whole family needs roughly 4,200–14,600 NZD rather than 1,700** to run at its minimum lot
+without breaching its own halt. That is a concrete constraint on the account, not on the idea.
+
+### I nearly shipped a gate that could not fail
+
+The first version of `survivable` was:
+
+```python
+return self.scaling > 0 and self.scaled_net > 0
+```
+
+**That is vacuously true whenever the deciding window passes** — a positive net stays positive
+under a positive multiplier. There is no input that makes it return `False` alongside a passing
+recent window, which means it would have added a line to the report and changed no verdict.
+
+It was caught by asking what input would falsify it, and finding none. **A check that cannot
+fail is worse than none, because it implies protection that is not there** — which is the same
+defect as the recent-window rule itself, one level up: a gate that looks like it is asking a
+question it is structurally unable to ask.
+
+There is now `test_the_gate_is_not_vacuous`, which asserts the strategy *is* refused in exactly
+the case the vacuous version would have passed.
+
+### Where carry stands
+
+| question | answer |
+|---|---|
+| Is it profitable? | **Yes** — positive over 21 years and recently, unlike either previous family |
+| Is it profitable at a size it survives? | **Yes, ~5.4%/yr** — modest, and real |
+| Is it admissible at 0.01 lots on 1,700? | **No** — its own worst case breaches the halt |
+| Is it era-dependent? | **No** — the recent window does not contradict the history |
+| Has it survived a carry crash? | **Yes, historically** — 49.8–85.8% drawdowns, which is what the family does |
+
+**Carry is the first family here that is worth pursuing rather than closing.** The next step is
+specific: **re-run at the scaled size** and judge it on its own evidence, because a strategy at
+0.20× is a different configuration and has to be measured rather than extrapolated.
+
+After that, the remaining work is drawdown management — volatility-scaled sizing rather than a
+flat lot — which is the standard answer and would change the scaling requirement itself.
