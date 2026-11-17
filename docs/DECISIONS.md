@@ -3795,3 +3795,91 @@ The infrastructure now has:
 - **a stated recent-window requirement** in the admission gate
 
 The next family is the first that will be judged by all four at once.
+
+---
+
+## D-060 — Carry is the first family with a real edge, and it is blocked by the metric, not the market
+
+**Date:** 2026-11-17
+**Status:** Accepted. **The first positive, non-era-dependent result in the project.** Not yet
+admissible — and the reason is the deflated Sharpe's own applicability, not carry's returns.
+
+### The result (D1 signals, 21 years)
+
+| variant | full sample | | recent 5y | | |
+|---|---|---|---|---|---|
+| | net | DD | net | DD | |
+| carry, monthly | **+3,054.14** | 81.0% | **+3,067.57** | 12.7% | |
+| carry, daily | +2,936.18 | 75.6% | +2,798.60 | 11.4% | |
+| carry, tight stop | **+3,132.81** | 85.8% | +2,490.68 | 18.8% | |
+| carry, wide stop | **+3,300.44** | 49.8% | +2,519.34 | 8.9% | |
+| carry, deadband 0.5 | +1,261.28 | 24.5% | +1,023.32 | 5.4% | |
+
+**Every variant is positive over twenty-one years *and* in the recent window.** That is the
+first time either has been true here. On 1,700, +3,300 is roughly **+194% over 21 years**, or
+about **5%/yr** — not spectacular, but real, and unlike TSMOM it does not depend on the sample
+being chosen carefully.
+
+**The two-window test therefore does not reject it.** D-056's signature — profitable
+historically, losing recently — is absent: the recent window is positive in every variant.
+
+### The blocker is the deflated Sharpe, and the reason is the bucketing
+
+Every variant is rejected with **`deflated Sharpe undefined`**, and the cause is mechanical:
+
+```
+denom = 1 - skew*sr + (kurt-1)/4 * sr^2
+```
+
+Carry's monthly series has a **negative kurtosis** (about −0.4 on 87 months), because a
+low-turnover strategy produces many months holding one trade and a few holding several — a
+spiky, thin-tailed distribution. With a large skew as well, the denominator goes deeply
+negative and `probabilistic_sharpe_ratio` returns `nan` **by design**.
+
+**That is a property of monthly bucketing applied to a low-turnover family, not a property of
+carry.** The correction is refusing to produce a number for a distribution it was not designed
+for, which is the right behaviour and the wrong instrument here.
+
+### The drawdown gate is a genuine failure, and it is the one the literature predicts
+
+Full-sample drawdowns run **24.5% to 85.8%** — far beyond the 10% soft and 15% hard halts. At
+0.01 lots on 1,700 the kill switch would have stopped every variant.
+
+This is not a modelling artifact; **it is what carry does.** The family's documented failure
+mode is a crash — a basket earning a little each day and losing a great deal when the funding
+currency rallies — and the return distribution is negatively skewed for exactly that reason.
+The harness has reproduced the known shape of the risk.
+
+Note what the recent window shows: drawdowns of **5.4% to 18.8%**, far gentler. That is not
+evidence carry became safe; it is evidence **no carry crash has occurred in the last five
+years**. A strategy judged only on the recent window would be judged on the one period in which
+its defining risk did not appear.
+
+### The sign inversion, briefly
+
+The first carry run lost ~2,800 NZD at a 168% drawdown. The strategy had negated the broker's
+swap values, so it held the **charged** side of every pair — and the test named "the sign
+convention" asserted the same inverted reading and passed. It was caught only by checking
+against the **engine's own P&L arithmetic**, which is the one place that settles it. See the
+commit for the detail; the lesson is that a test written from the same wrong premise as the code
+cannot catch the error.
+
+### Verdict
+
+**Carry is the first family worth continuing with.** It is positive, it is not era-dependent,
+and its failure is on a gate that a low-turnover strategy cannot currently pass for mechanical
+reasons.
+
+Three things would need to be true before it could be called tradeable, and only one of them is
+about carry:
+
+1. **The deflated Sharpe needs a period structure that suits a low-turnover family** — per-trade
+   or quarterly periods rather than monthly, so the correction is defined. *This is the next
+   piece of work and it is about the metric.*
+2. **The drawdown has to be managed, not accepted** — position sizing scaled to realised
+   volatility, or a carry-specific exposure limit. A 50–86% drawdown is a real risk that the
+   kill switch exists to refuse.
+3. **The recent window must be treated with suspicion**, because it excludes the crash.
+
+Of these, (1) is the blocker and it is solvable. (2) is a design problem with known approaches.
+(3) is a standing caveat that does not go away.

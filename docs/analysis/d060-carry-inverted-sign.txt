@@ -1,0 +1,57 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on H4
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 8508 H4 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  carry, monthly
+    full       fail  trades    38  net  -3104.64  months+   2/20   DD 185.3%  DSR    nan
+    recent 5y  fail  trades    34  net  -2810.24  months+   2/17   DD 168.0%  DSR    nan   <- decides
+    rejected: positive in only 2/17 periods
+    rejected: drawdown 168.0% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+
+  carry, daily
+    full       fail  trades    40  net  -2951.85  months+   3/25   DD 176.7%  DSR    nan
+    recent 5y  fail  trades    37  net  -2751.17  months+   3/22   DD 164.9%  DSR    nan   <- decides
+    rejected: positive in only 3/22 periods
+    rejected: drawdown 164.9% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+
+  carry, no deadband
+    full       fail  trades    38  net  -3104.64  months+   2/20   DD 185.3%  DSR    nan
+    recent 5y  fail  trades    34  net  -2810.24  months+   2/17   DD 168.0%  DSR    nan   <- decides
+    rejected: positive in only 2/17 periods
+    rejected: drawdown 168.0% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+
+  carry, deadband 0.5
+    full       fail  trades    29  net  -3070.64  months+   0/17   DD 183.3%  DSR    nan
+    recent 5y  fail  trades    25  net  -2776.24  months+   0/14   DD 166.0%  DSR    nan   <- decides
+    rejected: positive in only 0/14 periods
+    rejected: drawdown 166.0% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+
+  carry, tight stop
+    full       fail  trades    72  net  -2979.13  months+   3/43   DD 178.1%  DSR    nan
+    recent 5y  fail  trades    62  net  -2643.91  months+   3/37   DD 158.4%  DSR    nan   <- decides
+    rejected: positive in only 3/37 periods
+    rejected: drawdown 158.4% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+
+  carry, wide stop
+    full       fail  trades    25  net  -3109.71  months+   1/13   DD 183.0%  DSR    nan
+    recent 5y  fail  trades    24  net  -2989.62  months+   1/12   DD 176.0%  DSR    nan   <- decides
+    rejected: positive in only 1/12 periods
+    rejected: drawdown 176.0% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+
+====================================================================================================
+  NO VARIANT PASSES the deciding window. 6 tried.
+  Remember what a carry failure looks like: positive in most months and still
+  rejected, because one crash outweighs the drip. Check the DD column.
+
+generated 2026-11-17 06:43:47 UTC
