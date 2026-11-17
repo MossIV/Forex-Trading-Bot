@@ -1,0 +1,141 @@
+"""Carry: be paid to hold, rather than paid to be right about direction.
+
+**Why this family, after two failures.** The compression-pullback pattern and time-series
+momentum both died of the same thing — they are *directional* bets, and direction is expensive
+at retail costs. Carry is a different mechanism: you are paid the interest differential for as
+long as you hold, so the position earns while it sits. That makes it the first family here whose
+return does not depend on predicting a move.
+
+The research names it explicitly: D1 is rated *"very good for trend/carry"*, and carry was
+measured at **40–46% of all costs** on the trades this project actually took (D-036) — meaning
+it has been the dominant term in every result so far, and has never been the *subject* of one.
+
+**The signal is the broker's own swap schedule.** Not an interest-rate feed, not a proxy: the
+per-symbol ``swapLong``/``swapShort`` values from the symbol records, which are the numbers the
+account is actually charged. They are measured, not assumed.
+
+**Measured on this account** (pips per night, long side):
+
+    EURUSD  long  PAID 0.72      USDJPY  short PAID 1.61
+    GBPUSD  long  PAID 0.31      USDCAD  short PAID 0.93
+    AUDUSD  long  PAID 0.01      EURJPY  short PAID 1.11
+
+which is a textbook carry basket — short JPY and CAD, long EUR.
+
+**What this is not.** It is not a claim that carry works. It is a documented FX factor with a
+well-known failure mode: carry crashes. The returns are negatively skewed, because a basket that
+earns a little each day loses a great deal when the funding currency rallies. That shape is
+exactly what the deflated Sharpe penalises and what the drawdown gate should catch — so the
+harness is well suited to judging it, which is not true of every family.
+
+**Wide stops on purpose.** Carry is not a directional bet and should not be stopped out by the
+noise it is not trying to predict; the reversal exit is the real exit, and it fires when the
+paid side flips.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from core.contracts import Candle, Direction, Signal, Timeframe
+from costs.model import CostModel
+from strategies.base import Strategy
+from strategies.indicators import atr
+
+__all__ = ["CarryStrategy"]
+
+
+class CarryStrategy(Strategy):
+    """Hold the side of each pair that is paid, and keep holding while it stays paid."""
+
+    name = "carry"
+
+    #: Minimum carry to take a position, in pips per night. A deadband: a pair whose best side
+    #: pays a hundredth of a pip is not carrying anything, and trading it pays a spread for
+    #: nothing. AUDUSD long is the marginal case at 0.01.
+    min_carry_pips: float = 0.05
+
+    #: Bars between signal evaluations. Carry changes slowly, so re-checking daily is wasteful.
+    rebalance_days: int = 21
+
+    #: ATR period for sizing the stop and target.
+    atr_period: int = 20
+
+    #: Stop distance in ATRs. **Wide**: carry is not trying to predict direction, so a tight
+    #: stop would convert ordinary noise into a loss on a position that was working.
+    stop_atr: float = 6.0
+
+    #: Target distance in ATRs. Far, so the position is normally closed by a reversal.
+    target_atr: float = 18.0
+
+    def __init__(self, costs: CostModel, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.costs = costs
+
+    def get_required_history_length(self) -> int:
+        return self.atr_period + 2
+
+    # ------------------------------------------------------------------ #
+    def carry_pips(self, symbol: str) -> tuple[float, float]:
+        """``(paid_to_be_long, paid_to_be_short)`` in pips per night.
+
+        Positive means the account **receives**. The broker's fields are signed the other way
+        (a negative ``swapLong`` is a credit to a long), so both are negated here — one place,
+        so a sign error cannot be made twice.
+        """
+        costs = self.costs.symbols.get(symbol)
+        if costs is None:
+            return 0.0, 0.0
+        return -costs.swap_pips(is_long=True), -costs.swap_pips(is_long=False)
+
+    def on_bar(self, candle: Candle, history: list[Candle]) -> list[Signal]:
+        required = self.get_required_history_length()
+        if len(history) < required:
+            return []
+
+        if self.rebalance_days > 1 and len(history) % self.rebalance_days:
+            return []
+
+        symbol = candle.symbol
+        paid_long, paid_short = self.carry_pips(symbol)
+
+        if paid_long >= paid_short and paid_long >= self.min_carry_pips:
+            direction = Direction.LONG
+            carry = paid_long
+        elif paid_short >= self.min_carry_pips:
+            direction = Direction.SHORT
+            carry = paid_short
+        else:
+            return []          # neither side pays enough to be worth the spread
+
+        window = history[-required:]
+        highs = [c.high for c in window]
+        lows = [c.low for c in window]
+        closes = [c.close for c in window]
+        atr_values = atr(highs, lows, closes, self.atr_period)
+        atr_now = atr_values[-1]
+        if atr_now is None or atr_now <= 0:
+            return []
+
+        if direction is Direction.LONG:
+            stop = candle.close - self.stop_atr * atr_now
+            target = candle.close + self.target_atr * atr_now
+        else:
+            stop = candle.close + self.stop_atr * atr_now
+            target = candle.close - self.target_atr * atr_now
+
+        return [self.signal(
+            symbol=symbol, direction=direction, strength=1.0,
+            timestamp=candle.timestamp, suggested_sl=stop, suggested_tp=target,
+            metadata={
+                "setup": "carry",
+                "carry_pips_per_night": round(carry, 4),
+                "paid_long": round(paid_long, 4),
+                "paid_short": round(paid_short, 4),
+            },
+        )]
+
+    def describe(self) -> str:
+        return (f"{self.name}: hold the paid side, min {self.min_carry_pips} pips/night, "
+                f"rebalance every {self.rebalance_days} bars, "
+                f"stop {self.stop_atr} ATR / target {self.target_atr} ATR")
