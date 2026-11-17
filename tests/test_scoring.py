@@ -109,6 +109,82 @@ class TestTheDecidingWindow:
         assert score.passes == score.recent.passes
 
 
+class TestTheWorstCaseGate:
+    """The second question: has this survived its own worst episode, at the size tested?
+
+    The recent-window rule catches **decay** — an edge that existed and no longer does. It is
+    blind to **crash risk**, because a crash-prone family looks *better* recently when no crash
+    has occurred. Carry passed on eight trades over a five-year window that had not yet
+    contained the event defining its risk (D-061).
+    """
+
+    def test_a_strategy_already_inside_the_halt_is_survivable(self):
+        trades = month_trades("2021-01-01", 60, per_month=+8.0)
+        score = score_candidate("calm", trades, BALANCE, recent_years=5.0)
+        assert score.worst_case is not None
+        assert score.worst_case.already_inside
+        assert score.worst_case.survivable
+        assert score.worst_case.scaling == pytest.approx(1.0)
+
+    def test_a_breach_is_reported_with_the_scaling_to_fix_it(self):
+        """The gate refuses, and says what to re-test at — an actionable rejection."""
+        crash = [FakeTrade(net=-900.0, exit_time=datetime(2006, 1, 1, tzinfo=UTC))]
+        calm = month_trades("2021-01-01", 60, per_month=+8.0)
+        score = score_candidate("crashed", crash + calm, BALANCE, recent_years=5.0)
+        wc = score.worst_case
+        assert wc is not None
+        assert wc.worst_drawdown > SOFT_HALT
+        assert not wc.survivable
+        assert 0 < wc.scaling < 1.0, "a breach must imply a scaling below 1"
+        assert wc.account_needed > BALANCE, "the fix is a larger account or a smaller position"
+
+    def test_a_pass_on_the_recent_window_is_NOT_enough(self):
+        """**The D-061 case, pinned.** This is the test the old gate would have failed.
+
+        A calm recent window and a crash buried in the history: the deciding window passes and
+        the strategy is still refused, because its own worst episode breaches the halt.
+        """
+        crash = [FakeTrade(net=-900.0, exit_time=datetime(2006, 1, 1, tzinfo=UTC))]
+        # Alternating around a positive mean, so the recent window has a real spread and
+        # passes cleanly on every recent-window criterion.
+        calm = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+                          exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+                for i in range(60)]
+        score = score_candidate("looks-fine-recently", crash + calm, BALANCE, recent_years=5.0)
+
+        assert score.recent.passes, "premise: the deciding window passes on its own"
+        assert not score.worst_case.survivable, "premise: the history breaches the halt"
+        assert not score.passes, "the recent window alone must not be sufficient"
+
+    def test_the_gate_is_not_vacuous(self):
+        """Guard against the version I nearly shipped.
+
+        `scaling > 0 and scaled_net > 0` is vacuously true whenever the deciding window passes,
+        because a positive net stays positive under a positive multiplier. A check that cannot
+        fail is worse than none — it implies protection that is not there.
+        """
+        crash = [FakeTrade(net=-900.0, exit_time=datetime(2006, 1, 1, tzinfo=UTC))]
+        calm = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+                          exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+                for i in range(60)]
+        wc = score_candidate("x", crash + calm, BALANCE, recent_years=5.0).worst_case
+        assert wc.scaled_net > 0, "the vacuous condition would have been satisfied here"
+        assert not wc.survivable, "and yet the strategy must still be refused"
+
+    def test_scaling_reduces_the_drawdown_to_the_halt(self):
+        crash = [FakeTrade(net=-900.0, exit_time=datetime(2006, 1, 1, tzinfo=UTC))]
+        calm = month_trades("2021-01-01", 60, per_month=+8.0)
+        wc = score_candidate("x", crash + calm, BALANCE, recent_years=5.0).worst_case
+        assert wc.worst_drawdown * wc.scaling == pytest.approx(SOFT_HALT)
+
+    def test_a_strategy_with_no_drawdown_needs_no_scaling(self):
+        from validation.scoring import compute_worst_case
+
+        wc = compute_worst_case(0.0, 500.0, BALANCE)
+        assert wc.scaling == pytest.approx(1.0)
+        assert wc.survivable
+
+
 class TestTheMomentsConvention:
     """``moments`` returns ``(mean, skew, kurt)`` — the FIRST element is the mean.
 

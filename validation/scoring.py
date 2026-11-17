@@ -38,7 +38,15 @@ from validation.metrics import (
     sharpe_ratio,
 )
 
-__all__ = ["WindowScore", "CandidateScore", "score_candidate", "DEFAULT_RECENT_YEARS"]
+__all__ = [
+    "WindowScore",
+    "WorstCase",
+    "CandidateScore",
+    "score_candidate",
+    "compute_worst_case",
+    "drawdown_fraction",
+    "DEFAULT_RECENT_YEARS",
+]
 
 #: How far back the deciding window reaches. Five years is long enough to contain several
 #: regimes and short enough to describe the market being traded now.
@@ -68,6 +76,63 @@ def drawdown_fraction(nets: Sequence[float], balance: float) -> float:
         if peak > 0:
             worst = max(worst, (peak - equity) / balance)
     return worst
+
+
+@dataclass
+class WorstCase:
+    """What a strategy's own worst historical episode implies about position size.
+
+    **Why this exists alongside the recent-window rule.** That rule was introduced (D-058) to
+    catch **decay** — an edge that existed historically and no longer does. It works because
+    decay shows up as the recent window being *worse*.
+
+    **Crash risk is the opposite shape.** A crash-prone family looks *better* recently, because
+    no crash has occurred, so deciding on the recent window is structurally biased in its
+    favour. Carry passed on a five-year period that, by its own history, has not yet contained
+    the event that defines its risk (D-061).
+
+    So this asks the other question: **has the strategy survived its own worst case, at a size
+    that still earns?** A 49.8% drawdown is not noise to be outweighed by a good recent period —
+    it is the most informative number a crash-prone strategy has.
+    """
+
+    worst_drawdown: float        # fraction of balance, at the sizing actually tested
+    scaling: float               # position-size multiplier that brings it inside the halt
+    scaled_net: float            # the deciding window's net, at that scaling
+    account_needed: float        # balance at which the tested lot size would be safe
+
+    @property
+    def already_inside(self) -> bool:
+        return self.worst_drawdown <= SOFT_HALT
+
+    @property
+    def survivable(self) -> bool:
+        """The worst historical episode must stay inside the halt **at the size tested**.
+
+        Scaling the position down *would* fix it — and that is precisely why this must not be
+        treated as a pass. A strategy sized at 0.2× is **not the configuration that was
+        measured**: its trades, its fill prices and its costs are those of the tested size, and
+        the scaled return is an extrapolation rather than a result. Admitting it here would be
+        the same error as reading a whole-sample figure as a live expectation.
+
+        So the gate is binary on the tested size, and the scaling is reported as the **next
+        step**: re-run at that size and let it be judged on its own evidence.
+
+        The first version of this property was ``scaling > 0 and scaled_net > 0``, which is
+        vacuously true whenever the deciding window passes — a positive net stays positive when
+        multiplied by a positive factor. A check that cannot fail is worse than none, because it
+        implies a protection that is not there.
+        """
+        return self.worst_drawdown <= SOFT_HALT
+
+    def describe(self) -> str:
+        if self.already_inside:
+            return (f"worst case {self.worst_drawdown:.1%} — inside the {SOFT_HALT:.0%} halt "
+                    f"at the tested size")
+        return (f"worst case {self.worst_drawdown:.1%} at the tested size, which BREACHES the "
+                f"{SOFT_HALT:.0%} halt; re-test at {self.scaling:.2f}x "
+                f"(account ~{self.account_needed:,.0f}) — extrapolated net there "
+                f"{self.scaled_net:+.2f}")
 
 
 @dataclass
@@ -125,6 +190,27 @@ class WindowScore:
                 f"DD {self.worst_drawdown:>6.1%}  DSR {self.deflated_sharpe:>6.3f}")
 
 
+def compute_worst_case(full_drawdown: float, deciding_net: float, balance: float,
+                       *, soft_halt: float = SOFT_HALT) -> WorstCase:
+    """Scale the strategy so its worst historical drawdown sits inside the halt, and ask
+    whether the edge survives that scaling.
+
+    ``account_needed`` is the balance at which the *tested* lot size would be safe — the
+    concrete form of the answer, because 0.01 lots is the broker's minimum and a smaller
+    position is not available.
+    """
+    if full_drawdown <= soft_halt or full_drawdown <= 0:
+        scaling = 1.0
+    else:
+        scaling = soft_halt / full_drawdown
+    return WorstCase(
+        worst_drawdown=full_drawdown,
+        scaling=scaling,
+        scaled_net=deciding_net * scaling,
+        account_needed=(balance / scaling) if scaling > 0 else float("inf"),
+    )
+
+
 @dataclass
 class CandidateScore:
     """A candidate's evidence, split by window. The **deciding** window is not the full sample."""
@@ -132,12 +218,23 @@ class CandidateScore:
     label: str
     full: WindowScore
     recent: WindowScore
+    worst_case: WorstCase | None = None
     deciding: str = "recent"
 
     @property
     def passes(self) -> bool:
-        """Only the deciding window votes. The full sample is context, not evidence."""
-        return self.recent.passes
+        """**Both** questions have to be answered.
+
+        The deciding window answers *"is this better than its history?"* — which catches decay.
+        The worst case answers *"has this survived its own worst episode at a size that still
+        earns?"* — which catches crash risk, the shape the recent-window rule is blind to.
+
+        A candidate must satisfy both. Carry satisfied the first on eight trades and would have
+        been reported as passing on that alone (D-061).
+        """
+        if not self.recent.passes:
+            return False
+        return self.worst_case is None or self.worst_case.survivable
 
     @property
     def decay(self) -> float | None:
@@ -154,9 +251,15 @@ class CandidateScore:
             f"    {self.full.describe()}",
             f"    {self.recent.describe()}   <- decides",
         ]
+        if self.worst_case is not None:
+            lines.append(f"    {self.worst_case.describe()}")
         if not self.recent.passes:
             for reason in self.recent.failures():
                 lines.append(f"    rejected: {reason}")
+        if self.worst_case is not None and not self.worst_case.survivable:
+            lines.append(f"    rejected: the worst historical episode breaches the halt at the "
+                         f"size tested; re-run at {self.worst_case.scaling:.2f}x and judge it "
+                         f"on its own evidence")
         if self.decay is not None and self.decay < 0 and self.full.net > 0 > self.recent.net:
             lines.append("    NOTE: profitable over the full sample and losing recently — "
                          "the D-056 signature")
@@ -215,4 +318,8 @@ def score_candidate(
         full=build("full", ordered),
         recent=build(f"recent {recent_years:g}y",
                      [t for t in ordered if t.exit_time >= cutoff]),
+        worst_case=compute_worst_case(
+            drawdown_fraction([t.net for t in ordered], balance),
+            sum(t.net for t in ordered if t.exit_time >= cutoff),
+            balance),
     )
