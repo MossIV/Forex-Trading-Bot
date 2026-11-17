@@ -109,6 +109,59 @@ class TestTheDecidingWindow:
         assert score.passes == score.recent.passes
 
 
+class TestTheMomentsConvention:
+    """``moments`` returns ``(mean, skew, kurt)`` — the FIRST element is the mean.
+
+    Four call sites unpacked it as ``(skew, kurt, _)``, feeding the **mean** in as skewness and
+    the **skewness** in as kurtosis. The deflated Sharpe's denominator is
+    ``1 - skew*sr + (kurt-1)/4*sr^2``, so a mean of 26 entered as a skew of 26 drove it to
+    ``-3.1`` and every correction came back ``nan``.
+
+    That is why carry's "the deflated Sharpe is undefined" was blamed on a spiky distribution
+    (D-060). The distribution was fine; the arguments were in the wrong order.
+    """
+
+    def test_moments_puts_the_mean_first(self):
+        from validation.metrics import moments
+
+        mean, skew, kurt = moments([1.0, 2.0, 3.0, 4.0, 5.0])
+        assert mean == pytest.approx(3.0), "the first element is the MEAN, not the skewness"
+        assert kurt >= 1.0, "non-excess kurtosis is at least 1 by definition"
+
+    def test_a_realistic_series_yields_a_FINITE_deflated_sharpe(self):
+        """**The guard that would have caught the swap.**
+
+        A plausible monthly series — a positive drift with ordinary variation — must produce a
+        number. Under the swapped unpacking this came back `nan`, because a mean of ~40 was
+        used as a skewness.
+        """
+        # Alternating +-30 around a +40 drift: a finite mean, a real spread, near-zero skew.
+        # Deterministic rather than random so the test cannot flake.
+        trades = [
+            FakeTrade(net=40.0 + (30.0 if i % 2 else -30.0),
+                      exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+            for i in range(60)
+        ]
+        score = score_candidate("realistic", trades, BALANCE, recent_years=5.0)
+        assert score.recent.periods > 2
+        assert score.recent.sharpe == score.recent.sharpe, \
+            "premise: the series must have a spread, or the Sharpe is nan before the DSR"
+        assert score.recent.deflated_sharpe == score.recent.deflated_sharpe, \
+            "the deflated Sharpe must be a number, not nan — check the moments order"
+        assert 0.0 <= score.recent.deflated_sharpe <= 1.0
+
+    def test_a_skewed_series_still_produces_a_number(self):
+        """Negative skew is the carry signature and must not, on its own, make it undefined."""
+        # Many small gains, a few large losses: negative skew, fat left tail.
+        series = [FakeTrade(net=8.0, exit_time=datetime(2021, 1, 1, tzinfo=UTC)
+                            + timedelta(days=31 * i)) for i in range(30)]
+        series.append(FakeTrade(net=-200.0,
+                                exit_time=datetime(2024, 1, 1, tzinfo=UTC)))
+        score = score_candidate("skewed", series, BALANCE, recent_years=5.0)
+        assert score.recent.deflated_sharpe == score.recent.deflated_sharpe, \
+            "a negatively skewed series is a normal input, not an undefined one"
+
+
 class TestRefusals:
     def test_no_trades_is_rejected(self):
         score = score_candidate("empty", [], BALANCE)

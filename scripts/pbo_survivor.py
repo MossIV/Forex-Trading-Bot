@@ -118,7 +118,7 @@ def main() -> int:
     print("  DEFLATED SHARPE — the absolute question, with 14 trials declared")
     best_sr = sharpe_ratio(nets[labels.index(predicted)]) if predicted in labels else float("nan")
     if best_sr == best_sr:
-        skew, kurt, _ = moments(nets[labels.index(predicted)])
+        _, skew, kurt = moments(nets[labels.index(predicted)])
         dsr = deflated_sharpe_ratio(best_sr, n_periods, skew, kurt,
                                     n_trials=len(labels), variance_of_sharpe=variance)
         print(f"    survivor's per-period Sharpe : {best_sr:+.3f}")

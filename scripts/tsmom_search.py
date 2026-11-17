@@ -186,7 +186,7 @@ def main() -> int:
             mean = sum(finite) / len(finite) if finite else float("nan")
             var = (sum((s - mean) ** 2 for s in finite) / len(finite)) if len(finite) > 1 else 0.0
             sr = sharpe_ratio(values)
-            skew, kurt, _ = moments(values)
+            _, skew, kurt = moments(values)
             dsr = deflated_sharpe_ratio(sr, len(values), skew, kurt,
                                         n_trials=len(results), variance_of_sharpe=var)
             print()

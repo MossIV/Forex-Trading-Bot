@@ -127,7 +127,7 @@ def main() -> int:
     best_label = max(chosen, key=lambda c: sum(per_variant[c[0]].values()))[0]
     series = [per_variant[best_label].get(m, 0.0) for m in months]
     sr = sharpe_ratio(series)
-    skew, kurt, _ = moments(series)
+    _, skew, kurt = moments(series)
     dsr = deflated_sharpe_ratio(sr, len(months), skew, kurt,
                                 n_trials=len(chosen), variance_of_sharpe=variance)
 

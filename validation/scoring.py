@@ -204,7 +204,7 @@ def score_candidate(
         score.worst_drawdown = drawdown_fraction(score._nets, balance)
         score.sharpe = sharpe_ratio(series)
         if score.sharpe == score.sharpe and score.periods > 2:
-            skew, kurt, _ = moments(series)
+            _, skew, kurt = moments(series)
             score.deflated_sharpe = deflated_sharpe_ratio(
                 score.sharpe, score.periods, skew, kurt,
                 n_trials=max(1, n_trials), variance_of_sharpe=variance_of_sharpe)
