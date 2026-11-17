@@ -1,0 +1,57 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on D1
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 6061 D1 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  carry, monthly
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan   <- decides
+    rejected: no trades
+    rejected: positive in only 0/0 periods
+    rejected: deflated Sharpe undefined
+
+  carry, daily
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan   <- decides
+    rejected: no trades
+    rejected: positive in only 0/0 periods
+    rejected: deflated Sharpe undefined
+
+  carry, no deadband
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan   <- decides
+    rejected: no trades
+    rejected: positive in only 0/0 periods
+    rejected: deflated Sharpe undefined
+
+  carry, deadband 0.5
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan   <- decides
+    rejected: no trades
+    rejected: positive in only 0/0 periods
+    rejected: deflated Sharpe undefined
+
+  carry, tight stop
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan   <- decides
+    rejected: no trades
+    rejected: positive in only 0/0 periods
+    rejected: deflated Sharpe undefined
+
+  carry, wide stop
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan
+    empty      fail  trades     0  net      0.00  months+   0/0    DD   0.0%  DSR    nan   <- decides
+    rejected: no trades
+    rejected: positive in only 0/0 periods
+    rejected: deflated Sharpe undefined
+
+====================================================================================================
+  NO VARIANT PASSES the deciding window. 6 tried.
+  Remember what a carry failure looks like: positive in most months and still
+  rejected, because one crash outweighs the drip. Check the DD column.
+
+generated 2026-11-17 07:52:12 UTC

@@ -1,0 +1,55 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on D1
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 6061 D1 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  carry, monthly
+    full       fail  trades    32  net   1022.79  months+  11/27   DD   3.1%  DSR  0.986
+    recent 5y  fail  trades     6  net    464.04  months+   3/5    DD   0.8%  DSR  0.922   <- decides
+    worst case 3.1% — inside the 10% halt at the tested size
+    rejected: deflated Sharpe 0.922 < 0.95
+
+  carry, daily
+    full       fail  trades    42  net   1407.13  months+  15/36   DD   3.0%  DSR  0.993
+    recent 5y  fail  trades     9  net    390.18  months+   4/9    DD   1.4%  DSR  0.886   <- decides
+    worst case 3.0% — inside the 10% halt at the tested size
+    rejected: positive in only 4/9 periods
+    rejected: deflated Sharpe 0.886 < 0.95
+
+  carry, no deadband
+    full       fail  trades    32  net   1022.79  months+  11/27   DD   3.1%  DSR  0.986
+    recent 5y  fail  trades     6  net    464.04  months+   3/5    DD   0.8%  DSR  0.922   <- decides
+    worst case 3.1% — inside the 10% halt at the tested size
+    rejected: deflated Sharpe 0.922 < 0.95
+
+  carry, deadband 0.5
+    full       fail  trades    16  net    464.66  months+   5/16   DD   1.6%  DSR  0.928
+    recent 5y  fail  trades     3  net    255.04  months+   2/3    DD   0.3%  DSR  0.855   <- decides
+    worst case 1.6% — inside the 10% halt at the tested size
+    rejected: deflated Sharpe 0.855 < 0.95
+
+  carry, tight stop
+    full       fail  trades   153  net   2369.79  months+  24/109  DD  12.5%  DSR  0.971
+    recent 5y  fail  trades    32  net   1687.68  months+   7/21   DD   2.8%  DSR  0.981   <- decides
+    worst case 12.5% at the tested size, which BREACHES the 10% halt; re-test at 0.80x (account ~12,011) — extrapolated net there +1348.96
+    rejected: positive in only 7/21 periods
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.80x and judge it on its own evidence
+
+  carry, wide stop
+    full       fail  trades     5  net    298.58  months+   4/5    DD   0.4%  DSR  0.916
+    recent 5y  fail  trades     1  net    -40.04  months+   0/1    DD   0.4%  DSR    nan   <- decides
+    worst case 0.4% — inside the 10% halt at the tested size
+    rejected: positive in only 0/1 periods
+    rejected: deflated Sharpe undefined
+    NOTE: profitable over the full sample and losing recently — the D-056 signature
+
+====================================================================================================
+  NO VARIANT PASSES the deciding window. 6 tried.
+  Remember what a carry failure looks like: positive in most months and still
+  rejected, because one crash outweighs the drip. Check the DD column.
+
+generated 2026-11-17 07:52:29 UTC

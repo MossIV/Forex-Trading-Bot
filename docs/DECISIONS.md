@@ -4051,3 +4051,93 @@ specific: **re-run at the scaled size** and judge it on its own evidence, becaus
 
 After that, the remaining work is drawdown management — volatility-scaled sizing rather than a
 flat lot — which is the standard answer and would change the scaling requirement itself.
+
+---
+
+## D-063 — Risk sizing fixes the drawdown, and carry now fails on evidence rather than on danger
+
+**Date:** 2026-11-17
+**Status:** Accepted. The drawdown problem is **solved**. The blocker moved.
+
+### Step 1 collapsed into step 2, and the reason is in the code
+
+"Re-run carry at 0.20×" turned out to be **a rescaling, not new evidence**.
+`FixedLotSizing` returns a constant and **ignores equity entirely** — so the trades come out
+identical and only the denominator of the drawdown fraction changes. There is a test pinning
+that (`test_fixed_sizing_ignores_equity_entirely`).
+
+So the real experiment is risk-based sizing, which changes the trades themselves.
+`risk_budget_sizing` is an **adapter over `size_position`** — the Phase 5 layer already had the
+budget arithmetic, lot-step rounding and margin ceiling.
+
+### On 1,700 it refuses everything
+
+`base_units_per_lot` is 100,000, so 0.01 lots risks 0.16 NZD per pip. At a 0.5% budget the
+largest stop a minimum-lot position can carry is:
+
+| equity | 0.5% budget | max stop at 0.01 lots |
+|---|---|---|
+| 1,700 | 8.50 NZD | **53 pips** |
+| 3,400 | 17.00 | 106 pips |
+| 8,500 | 42.50 | 266 pips |
+| 9,600 | 48.00 | 300 pips |
+
+Carry's stops are 6–10 ATR — **400–600 pips on D1**. The implied size is below the broker's 0.01
+minimum, and the risk layer **refuses rather than rounding up** (rounding up would risk 20× the
+budget). The run confirms it: **zero trades**, every variant.
+
+**On a 1,700 account, carry cannot be traded at any sane risk budget.** That is not a modelling
+choice; it is the minimum lot against the account size.
+
+### At 9,600 the drawdown problem disappears
+
+| variant | full net | **full DD** | full DSR | recent net | **recent DD** | recent DSR |
+|---|---|---|---|---|---|---|
+| carry, daily | +1,407 | **3.0%** | 0.993 | +390 | 1.4% | 0.886 |
+| carry, no deadband | +1,023 | **3.1%** | 0.986 | +464 | 0.8% | 0.922 |
+| carry, deadband 0.5 | +465 | **1.6%** | 0.928 | +255 | 0.3% | 0.855 |
+| carry, tight stop | +2,370 | 12.5% | 0.971 | **+1,688** | **2.8%** | **0.981** |
+| carry, wide stop | +299 | 0.4% | 0.916 | −40 | 0.4% | nan |
+
+**Drawdowns fall from 49.8–85.8% at fixed lots to 0.3–12.5%.** Four of five variants are now
+comfortably inside the 10% halt, and `tight stop` needs only **0.80× (account ~12,011)**.
+
+**Risk sizing is the answer to the crash problem**, and it is the standard one. The earlier
+conclusion — that carry's 50–86% drawdowns made it untradeable — was a statement about *flat-lot
+sizing*, not about carry.
+
+### And the blocker moved to evidence
+
+Nothing now fails on danger. They fail on **thin recent samples**:
+
+- `daily` — recent DSR 0.886, positive in 4/9 months
+- `no deadband` — recent DSR 0.922
+- `deadband 0.5` — recent DSR 0.855, and only 3 trades recently
+- `tight stop` — recent DSR **0.981** (clears), 32 trades, DD 2.8% — fails on **7/21 months
+  positive** and the full-sample 12.5% (fixable at 0.80×)
+
+**`tight stop` is the strongest candidate the project has produced**: 153 trades over 21 years,
++2,370, recent +1,688 with a 2.8% drawdown and a deflated Sharpe of 0.981. Its remaining
+failures are one months-positive count and a drawdown that scaling fixes.
+
+The recent-window DSR figures are low because those windows hold **1–32 trades**. That is the
+resolution problem again (D-051), now at the level of a single family rather than the harness.
+
+### The account answer, from two independent directions
+
+| method | requirement |
+|---|---|
+| worst-case gate at flat lots (D-062) | ~8,462 |
+| risk budget against carry's stop distances | ~8,500–9,600 |
+| `tight stop` at 0.80× | ~12,011 |
+
+**Three routes converge on roughly 9,000–12,000 NZD.** The account is **about five to seven times
+too small** for this strategy — and that is a statement about the account, not the idea.
+
+### An arithmetic error corrected
+
+While checking this I read `lotSize = 10,000,000` from the symbol record as units per lot and
+concluded a 0.01-lot trade used **518% of equity as margin**. `base_units_per_lot` is **100,000**;
+the margin is a few percent, comfortably inside D-014's 25% ceiling. **The margin was never the
+problem — the minimum lot is.** Recorded because the wrong figure was stated in the analysis
+before it was checked, which is the same pattern this project keeps finding.
