@@ -83,6 +83,13 @@ def main() -> int:
     parser.add_argument("--lots", type=float, default=0.01)
     parser.add_argument("--preset", default="ecn_standard")
     parser.add_argument("--spread-model", choices=["flat", "measured", "both"], default="both")
+    parser.add_argument("--execution", default="D1", choices=["D1", "H4", "M15"],
+                        help="bar on which fills happen. D1 means 'signal and fill on the "
+                             "same bar', which lands every entry at the rollover; H4 executes "
+                             "on a shorter bar so the fill is at an ordinary moment.")
+    parser.add_argument("--since", default=None,
+                        help="ISO date; trim both series to this start so two runs can be "
+                             "compared over the SAME window")
     args = parser.parse_args()
 
     if not load_env():
@@ -93,6 +100,38 @@ def main() -> int:
         print("no cached D1 bars")
         return 1
 
+    # The signal series is always D1. The execution series is whatever was asked for; when it
+    # is also D1 the engine drives the strategy from the execution bars, as before.
+    execution = Timeframe(args.execution)
+    signals_for_symbol: dict[str, list] = {}
+    if execution is not Timeframe.D1:
+        _, _, execution_bars = load_market(preset=args.preset, bars=60000,
+                                           timeframe=execution)
+        if not execution_bars:
+            print(f"no cached {args.execution} bars — cannot execute on them")
+            return 1
+        bars_by_symbol = execution_bars
+        # Read the D1 series for the signal side directly from the cache.
+        from data.cache import DEFAULT_CACHE_PATH, OHLCVCache
+
+        with OHLCVCache(DEFAULT_CACHE_PATH) as cache:
+            signals_for_symbol = {s: cache.read(s, Timeframe.D1) for s in bars_by_symbol}
+
+    # A common start date, so an execution-timeframe change is the ONLY difference between
+    # two runs. Without this the comparison is confounded: D1 history reaches back to 2005
+    # and H4 only to 2021, so "H4 is worse" could just mean "2021-2026 was worse".
+    if args.since:
+        from datetime import datetime as _dt, timezone as _tz
+
+        floor = _dt.fromisoformat(args.since).replace(tzinfo=_tz.utc)
+        bars_by_symbol = {s: [b for b in v if b.timestamp >= floor]
+                          for s, v in bars_by_symbol.items()}
+        signals_for_symbol = {s: [b for b in v if b.timestamp >= floor]
+                              for s, v in signals_for_symbol.items()}
+        bars_by_symbol = {s: v for s, v in bars_by_symbol.items() if v}
+        print(f"  trimmed to {args.since} onward: "
+              f"{max(len(v) for v in bars_by_symbol.values())} bars")
+
     models = (("flat", flat), ("measured", measured)) if args.spread_model == "both" \
         else ((args.spread_model, flat if args.spread_model == "flat" else measured),)
 
@@ -101,7 +140,9 @@ def main() -> int:
     print("TIME-SERIES MOMENTUM ON D1 — the long-look-back family")
     print("=" * 100)
     print(f"  {args.preset}, {args.lots} lots, {len(bars_by_symbol)} pairs, "
-          f"{span} D1 bars (~{span / 21:.0f} months)")
+          f"{span} {execution.value} bars (~{span / 21:.0f} months)")
+    print(f"  signal timeframe D1, execution timeframe {execution.value}"
+          + ("" if execution is Timeframe.D1 else "  <- fills on the shorter bar"))
     print("  exit_on_reverse ON: a trend system must leave when the trend flips")
     print("  NOTE: every D1 bar closes at NY 17:00, so the 'measured' model charges the")
     print("        rollover spread on every entry. Both models are shown for that reason.\n")
@@ -122,7 +163,8 @@ def main() -> int:
                 result = run_backtest(
                     {symbol: bars}, strategy, model,
                     BacktestConfig(initial_balance=args.balance, fixed_lots=args.lots,
-                                   exit_on_reverse=True))
+                                   exit_on_reverse=True),
+                    signal_bars_by_symbol=signals_for_symbol or None)
                 trades.extend(result.trades)
 
             series = monthly(trades)
