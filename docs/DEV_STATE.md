@@ -1,5 +1,11 @@
 # DEV_STATE — Forex Trading Bot
 
+> **STALE — do not trust the phase structure below.** This file was last updated at
+> **D-049**; the project is now at **D-065**. The phase/gate framing here predates the
+> strategy search entirely. **`docs/DECISIONS.md` is the authoritative record**, and
+> `handoff.md` at the repo root is the short version. This file is kept only because its
+> earlier sections document Phases 0–5 accurately.
+
 **Purpose:** the resumable state of this project. Load this file first at the start of any
 development session — human or agent — before touching code. It records where we are, what
 is decided, what is blocked, and what happens next.

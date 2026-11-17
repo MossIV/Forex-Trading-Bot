@@ -1,0 +1,107 @@
+# Handoff for the next model
+
+Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
+version — the decisions not to reopen, and the traps that have already caught someone.
+
+**Current state:** `main`, 926 tests passing, 65 decisions (D-001…D-065). `docs/DEV_STATE.md`
+is **stale** (last updated at D-049) and describes a phase structure the project has since moved
+past. Trust `DECISIONS.md` and this file over it.
+
+## What this is
+
+A forex trading bot for one New Zealand retail account, on **six majors and crosses, H4 and D1**.
+Python 3.11 in `.venv`. Broker access is **cTrader Open API over hand-rolled JSON** — no SDK
+(D-027). Everything runs from a cache; a backtest needs no broker connection at all.
+
+```
+core/         contracts, bar grid, session windows, higher-timeframe alignment
+broker/       openapi protocol, client, adapter, FIX session layer (built, then ruled out)
+costs/        spread, commission, swap — measured from the broker's own symbol records
+strategies/   indicators, base, registry, the strategies tried
+backtest/     the engine: replay, fills, costs, exits
+risk/         sizing, kill switch, correlated heat
+validation/   metrics, splits, PBO, monte carlo, and scoring.py (the gates)
+scripts/      every run is a script; each writes to docs/analysis/
+```
+
+Run the tests with `.venv/Scripts/python.exe -m pytest`. **Never pipe pytest through `tail`** —
+the pipe returns 0 and the exit code is lost, which has already let a red suite be committed.
+
+## Decisions that have been made — do not reopen these
+
+- **The account halts are 10% soft / 15% hard** (D-010). They were questioned when carry showed
+  50–86% drawdowns and kept, because risk-based sizing brings the drawdown *inside* them rather
+  than needing a family-specific rule. Do not introduce per-family halt levels.
+- **0.01 lots is a hard floor, and so is the step.** The broker's minimum and step are both
+  0.01 lots. "Scale the position down" is therefore **not available** — a strategy that needs
+  less risk needs a **bigger account**, not a smaller lot.
+- **Raising the lot size does not improve the return on capital** (D-065). Return and drawdown
+  are the same dial; every size tested breaches the halt, and the drawdown grows faster than the
+  return. Do not propose "just trade bigger".
+- **The spread profile is keyed on New York local time**, not UTC (D-052/D-054). The rollover
+  follows the broker's 17:00-New-York anchor and moves with US DST, so a UTC key splits one
+  phenomenon across two buckets. Do not revert to UTC hours.
+- **The deciding window is the recent one, and it is not sufficient on its own** (D-058/D-062).
+  A whole-sample figure has misled twice. But a recent-window pass is also blind to crash risk,
+  so the worst-case gate exists alongside it. Both must be satisfied.
+- **The worst-case gate is binary on the size tested** (D-062). "Scale to 0.2× and it passes" is
+  explicitly *not* a pass: a strategy at 0.2× is a different configuration and must be measured.
+  The scaling is reported as the next step, never used as an excuse.
+- **`FixedLotSizing` ignores equity**, so re-running at a smaller lot is a *rescaling*, not new
+  evidence — the trades come out identical. Risk-based sizing changes the trades and is the only
+  sizing worth testing (D-063).
+- **R-4.4 windows defer rather than cancel** (D-047/D-048). R-4.4 forbids sending an *order* in
+  the rollover window, not taking the trade. Cancelling made a crossover wait days for the next
+  signal and cost more than it saved.
+- **No credentials in any output, ever.** Not the FIX password, not the client secret, not the
+  access or refresh token, not an account identifier. Raw protocol dumps go to gitignored files
+  only. The `.env` is gitignored and its values must never be echoed — not even a prefix.
+
+## The traps
+
+**`except ...: return default` is the single most expensive pattern in this repo.** It has
+produced a cost model that read as empty and silently used the wrong spreads for three runs, and
+a sampler that reported "market closed?" for three days of authentication failure. A failure that
+is absorbed and replaced with a plausible default is worse than a crash, because the output then
+names a cause that was never checked. When writing an `except`, ask what the caller will *conclude*
+from the default.
+
+**Verify against the thing that settles it, not against the code.** The swap sign was wrong and
+the test that guarded it asserted the same wrong reading, so it passed. It was only caught by
+checking against the engine's own P&L arithmetic. A test written from the same premise as the
+code cannot find the code's error.
+
+**A check that cannot fail is worse than no check.** A gate was written as
+`scaling > 0 and scaled_net > 0`, which is vacuously true whenever the deciding window passes —
+it would have changed no verdict while looking like protection. Before trusting any assertion,
+ask **what input would make it fail**, and if there is none, delete it or fix it.
+
+**Timing is the wrong instrument for a correctness property.** A performance guard based on
+wall-clock time failed intermittently under load, then failed alone but passed in the suite,
+then the reverse. It now counts the elements the strategy actually reads, which is deterministic.
+
+**The D1 bar close *is* the rollover.** Every D1 bar is stamped at NY 17:00, so a system trading
+the daily close trades at the widest spread of the day, and R-4.4 cannot be applied to D1 at all
+because every entry falls inside the window. Execute on a shorter bar
+(`signal_bars_by_symbol=`).
+
+**A test's own harness can be what it measures.** Two versions of the performance guard measured
+the harness's `bars[:i+1]` slicing rather than the strategy. When a measurement surprises you,
+check what else it could be measuring.
+
+## Where things are
+
+- **Every recorded result has its raw output in `docs/analysis/`**, named for its decision. If a
+  number in `DECISIONS.md` looks wrong, the log that produced it is there.
+- **`validation/scoring.py` holds all four gates.** `score_candidate()` is the entry point;
+  `CandidateScore.passes` requires every gate and `report()` names which one refused.
+- **`scripts/`** — each search writes to stdout; redirect to a file and append to `docs/analysis/`.
+- **`reports/`** is gitignored and holds data, not source: the bar cache, the symbol-record
+  cache, the spread profile. Deleting it is safe but means re-fetching.
+
+## The honest summary
+
+Four families tested, three closed, one that passes the gates and returns under 1% a year. **No
+strategy found is worth trading.** The remaining levers are about the ratio between return and
+risk rather than the size of either. The harness is the durable output — it has killed six
+candidates including five of the author's own claims, for stated and checkable reasons.
