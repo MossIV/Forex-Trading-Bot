@@ -299,6 +299,115 @@ class TestHoldingPeriodAttribution:
         assert score.recent.periods_positive == 6, "and all six carry a positive share"
 
 
+class TestTheEconomicsGate:
+    """Is the return worth the capital? The question the other gates never ask.
+
+    Carry passed four gates and returned under 1% a year against a term deposit's 3.5–4% with
+    no drawdown and no work (D-064). A harness that cannot say *"this is real and pointless"*
+    is incomplete, and this is the gate that says it.
+    """
+
+    def test_the_hurdle_is_the_higher_of_the_two_alternatives(self):
+        """Taking drawdown risk has TWO alternatives: hold cash, or hold equities."""
+        from validation.scoring import EconomicsPolicy
+
+        both = EconomicsPolicy(risk_free=0.035, hurdle_multiple=2.0, equity_benchmark=0.09)
+        assert both.hurdle == pytest.approx(0.09), "equities are the higher bar here"
+        # With a high multiple the risk-free bar wins instead.
+        high = EconomicsPolicy(risk_free=0.06, hurdle_multiple=2.0, equity_benchmark=0.09)
+        assert high.hurdle == pytest.approx(0.12)
+        # And the equity bar can be switched off.
+        cash_only = EconomicsPolicy(risk_free=0.035, hurdle_multiple=2.0,
+                                    equity_benchmark=None)
+        assert cash_only.hurdle == pytest.approx(0.07)
+
+    def test_a_return_below_the_hurdle_is_not_worth_it(self):
+        from validation.scoring import compute_economics
+
+        e = compute_economics(net=464.04, years=5.0, capital=9_600.0)
+        assert e.annual_return == pytest.approx(0.0095, abs=0.001)
+        assert not e.worth_it
+
+    def test_a_return_above_the_hurdle_is_worth_it(self):
+        from validation.scoring import compute_economics
+
+        # +70% over five years on 10k is ~11.2%/yr, clear of a 9% hurdle.
+        e = compute_economics(net=7_000.0, years=5.0, capital=10_000.0)
+        assert e.annual_return > e.hurdle
+        assert e.worth_it
+
+    def test_the_return_is_compounded_not_summed(self):
+        """Summing would flatter a long window; compounding is the honest figure."""
+        from validation.scoring import compute_economics
+
+        ten = compute_economics(net=10_000.0, years=10.0, capital=10_000.0)
+        assert ten.annual_return == pytest.approx(2 ** 0.1 - 1, rel=1e-9)   # 100% over 10y
+        assert ten.annual_return < 0.10, "not the naive 10% a year"
+
+    def test_an_undefined_case_reports_rather_than_crashing(self):
+        from validation.scoring import compute_economics
+
+        e = compute_economics(net=100.0, years=0.0, capital=1_000.0)
+        assert e.annual_return != e.annual_return       # nan
+        assert not e.worth_it
+        assert "undefined" in e.describe()
+
+    def test_a_hurdle_multiple_below_one_is_refused(self):
+        from validation.scoring import EconomicsPolicy
+
+        with pytest.raises(ValueError):
+            EconomicsPolicy(hurdle_multiple=0.5)
+
+
+class TestTheEconomicsGateInTheVerdict:
+    def test_a_candidate_that_passes_everything_else_can_still_be_refused(self):
+        """**The D-064 case, pinned.**
+
+        Profitable, calm, no crash, clears the deciding window and the worst case — and earns
+        too little on the capital it needs. This is the test the old two-gate harness would
+        have passed.
+        """
+        # 60 months of +8 on 1,700: +480 over 5 years = ~5.1%/yr, below a 9% hurdle.
+        trades = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+                            exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+                  for i in range(60)]
+        score = score_candidate("real-but-pointless", trades, BALANCE, recent_years=5.0)
+
+        assert score.recent.passes, "premise: the deciding window passes"
+        assert score.worst_case.survivable, "premise: no crash"
+        assert not score.economics.worth_it, "premise: the return is too small"
+        assert not score.passes, "a statistically real but uneconomic result must be refused"
+
+    def test_the_rejection_names_the_alternative(self):
+        trades = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+                            exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+                  for i in range(60)]
+        report = score_candidate("x", trades, BALANCE, recent_years=5.0).report()
+        assert "does not clear" in report
+        assert "term deposit" in report, "the rejection should say what it loses to"
+
+    def test_the_capital_used_is_what_the_strategy_needs(self):
+        """A crash in the history raises the required capital, which lowers the return."""
+        crash = [FakeTrade(net=-900.0, exit_time=datetime(2006, 1, 1, tzinfo=UTC))]
+        calm = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+                          exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+                for i in range(60)]
+        score = score_candidate("crashed", crash + calm, BALANCE, recent_years=5.0)
+        assert score.economics.capital > BALANCE, \
+            "the return must be judged against the capital the strategy requires"
+
+    def test_a_worthwhile_candidate_passes_all_three(self):
+        """And the gate is not a blanket refusal — something can get through."""
+        # +70% over five years, no crash, every month positive.
+        trades = [FakeTrade(net=20.0 + (6.0 if i % 2 else -6.0),
+                            exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
+                  for i in range(60)]
+        score = score_candidate("good", trades, BALANCE, recent_years=5.0)
+        assert score.recent.passes and score.worst_case.survivable
+        assert score.economics.worth_it, "a ~70% five-year gain must clear a 9% hurdle"
+        assert score.passes
+
+
 class TestRefusals:
     def test_no_trades_is_rejected(self):
         score = score_candidate("empty", [], BALANCE)

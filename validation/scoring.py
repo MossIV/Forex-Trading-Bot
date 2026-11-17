@@ -41,9 +41,12 @@ from validation.metrics import (
 __all__ = [
     "WindowScore",
     "WorstCase",
+    "Economics",
+    "EconomicsPolicy",
     "CandidateScore",
     "score_candidate",
     "compute_worst_case",
+    "compute_economics",
     "attribute_by_hold",
     "drawdown_fraction",
     "DEFAULT_RECENT_YEARS",
@@ -107,6 +110,102 @@ def attribute_by_hold(trades: Sequence) -> dict[tuple[int, int], float]:
         for key in months:
             buckets[key] = buckets.get(key, 0.0) + share
     return buckets
+
+
+@dataclass(frozen=True)
+class EconomicsPolicy:
+    """What a return must beat to be worth the capital, the drawdown and the effort.
+
+    **Why a separate gate exists at all.** The other gates test whether a result is *statistically
+    real*: is it better than its history, has it survived its worst case, does it clear
+    multiple-testing. None of them asks whether it is worth *doing*. Carry passed four gates and
+    returned under 1% a year against a term deposit's 3.5–4% with no drawdown and no work
+    (D-064). A harness that cannot say "this is real and pointless" is incomplete.
+
+    **The hurdle is a judgement, and it is stated rather than hidden.** ``risk_free`` is the
+    alternative that requires nothing: no broker, no VPS, no code, no drawdown. ``hurdle_multiple``
+    is what the strategy must earn *as a multiple of that* to compensate for the drawdown it
+    inflicts, the operational risk of running it, and the attention it needs. Two is a common
+    bar for "worth the risk"; it is not a derived constant and should be argued with, not obeyed.
+    """
+
+    risk_free: float = 0.035           # NZ 6-month term deposit, ~Sept 2026
+    hurdle_multiple: float = 2.0
+    #: The risky alternative that also requires no work. **Taking drawdown risk has two
+    #: alternatives, not one**: hold cash (risk-free, no drawdown) or hold equities (risky, no
+    #: work, historically ~9%/yr in NZD). A strategy that takes drawdown risk must beat *both*
+    #: to be worth its capital and attention — otherwise the same risk is available for free.
+    #: Set to ``None`` to compare against the risk-free rate alone.
+    equity_benchmark: float | None = 0.09
+
+    @property
+    def hurdle(self) -> float:
+        """The **higher** of the two bars, because both alternatives are real."""
+        base = self.risk_free * self.hurdle_multiple
+        if self.equity_benchmark is None:
+            return base
+        return max(base, self.equity_benchmark)
+
+    def __post_init__(self) -> None:
+        if self.risk_free < 0:
+            raise ValueError("risk_free cannot be negative")
+        if self.hurdle_multiple < 1:
+            raise ValueError(
+                f"hurdle_multiple {self.hurdle_multiple} < 1 would accept a return below the "
+                f"risk-free rate — a strategy that cannot beat a term deposit is not a strategy"
+            )
+        if self.equity_benchmark is not None and self.equity_benchmark < 0:
+            raise ValueError("equity_benchmark cannot be negative")
+
+
+@dataclass
+class Economics:
+    """Whether the return justifies the capital it needs.
+
+    ``capital`` is what the strategy *requires*, not what happens to be in the account: if its
+    worst historical episode breaches the halt at the tested size, the capital is the larger
+    figure the worst-case gate computed (D-062). Judging the return against a smaller balance
+    would flatter it.
+    """
+
+    net: float
+    years: float
+    capital: float
+    policy: EconomicsPolicy
+
+    @property
+    def annual_return(self) -> float:
+        """Compounded, so a long window cannot be made to look good by summing."""
+        if self.years <= 0 or self.capital <= 0:
+            return float("nan")
+        return (1.0 + self.net / self.capital) ** (1.0 / self.years) - 1.0
+
+    @property
+    def excess(self) -> float:
+        return self.annual_return - self.policy.risk_free
+
+    @property
+    def hurdle(self) -> float:
+        """The policy's hurdle, so a caller need not reach through to it."""
+        return self.policy.hurdle
+
+    @property
+    def worth_it(self) -> bool:
+        return self.annual_return == self.annual_return \
+            and self.annual_return >= self.policy.hurdle
+
+    def describe(self) -> str:
+        if self.annual_return != self.annual_return:
+            return "economics: undefined (no net, no capital, or no span)"
+        verdict = "worth it" if self.worth_it else "NOT worth it"
+        return (f"economics: {self.annual_return:+.2%}/yr on {self.capital:,.0f} over "
+                f"{self.years:.1f}y vs a {self.hurdle:.2%} hurdle — {verdict}")
+
+
+def compute_economics(net: float, years: float, capital: float,
+                      policy: EconomicsPolicy | None = None) -> Economics:
+    return Economics(net=net, years=years, capital=capital,
+                     policy=policy or EconomicsPolicy())
 
 
 @dataclass
@@ -250,22 +349,27 @@ class CandidateScore:
     full: WindowScore
     recent: WindowScore
     worst_case: WorstCase | None = None
+    economics: Economics | None = None
     deciding: str = "recent"
 
     @property
     def passes(self) -> bool:
-        """**Both** questions have to be answered.
+        """**Three** questions have to be answered now.
 
         The deciding window answers *"is this better than its history?"* — which catches decay.
         The worst case answers *"has this survived its own worst episode at a size that still
-        earns?"* — which catches crash risk, the shape the recent-window rule is blind to.
+        earns?"* — which catches crash risk, the shape the recent-window rule is blind to. The
+        economics answer *"is the return worth the capital?"* — which the other two never ask,
+        and without which a strategy can pass everything and still be pointless (D-064).
 
-        A candidate must satisfy both. Carry satisfied the first on eight trades and would have
-        been reported as passing on that alone (D-061).
+        A candidate must satisfy all three. Carry satisfied the first two on some configurations
+        and failed the third by a wide margin.
         """
         if not self.recent.passes:
             return False
-        return self.worst_case is None or self.worst_case.survivable
+        if self.worst_case is not None and not self.worst_case.survivable:
+            return False
+        return self.economics is None or self.economics.worth_it
 
     @property
     def decay(self) -> float | None:
@@ -284,6 +388,8 @@ class CandidateScore:
         ]
         if self.worst_case is not None:
             lines.append(f"    {self.worst_case.describe()}")
+        if self.economics is not None:
+            lines.append(f"    {self.economics.describe()}")
         if not self.recent.passes:
             for reason in self.recent.failures():
                 lines.append(f"    rejected: {reason}")
@@ -291,6 +397,10 @@ class CandidateScore:
             lines.append(f"    rejected: the worst historical episode breaches the halt at the "
                          f"size tested; re-run at {self.worst_case.scaling:.2f}x and judge it "
                          f"on its own evidence")
+        if self.economics is not None and not self.economics.worth_it:
+            lines.append(f"    rejected: {self.economics.annual_return:+.2%}/yr does not clear "
+                         f"the {self.economics.policy.hurdle:.2%} hurdle — a term deposit pays "
+                         f"{self.economics.policy.risk_free:.2%} with no drawdown and no work")
         if self.decay is not None and self.decay < 0 and self.full.net > 0 > self.recent.net:
             lines.append("    NOTE: profitable over the full sample and losing recently — "
                          "the D-056 signature")
@@ -306,6 +416,7 @@ def score_candidate(
     n_trials: int = 1,
     variance_of_sharpe: float = 0.0,
     now: datetime | None = None,
+    economics_policy: EconomicsPolicy | None = None,
 ) -> CandidateScore:
     """Score ``trades`` over the full sample and the recent window.
 
@@ -344,13 +455,28 @@ def score_candidate(
                 n_trials=max(1, n_trials), variance_of_sharpe=variance_of_sharpe)
         return score
 
+    worst = compute_worst_case(
+        drawdown_fraction([t.net for t in ordered], balance),
+        sum(t.net for t in ordered if t.exit_time >= cutoff),
+        balance)
+
+    # The capital is what the strategy NEEDS, not what is in the account: if its worst episode
+    # breaches the halt at the tested size, the required figure is larger. Judging the return
+    # against the smaller balance would flatter it.
+    window_trades = [t for t in ordered if t.exit_time >= cutoff]
+    capital = max(balance, worst.account_needed)
+    years = recent_years
+    if window_trades:
+        span = (window_trades[-1].exit_time - window_trades[0].entry_time).days
+        years = max(span / 365.25, 1.0 / 12.0)     # never annualise over less than a month
+    economics = compute_economics(
+        net=sum(t.net for t in window_trades), years=years, capital=capital,
+        policy=economics_policy)
+
     return CandidateScore(
         label=label,
         full=build("full", ordered),
-        recent=build(f"recent {recent_years:g}y",
-                     [t for t in ordered if t.exit_time >= cutoff]),
-        worst_case=compute_worst_case(
-            drawdown_fraction([t.net for t in ordered], balance),
-            sum(t.net for t in ordered if t.exit_time >= cutoff),
-            balance),
+        recent=build(f"recent {recent_years:g}y", window_trades),
+        worst_case=worst,
+        economics=economics,
     )
