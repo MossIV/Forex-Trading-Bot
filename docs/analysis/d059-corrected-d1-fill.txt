@@ -1,0 +1,30 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+  trimmed to 2021-04-16 onward: 1436 bars
+====================================================================================================
+TIME-SERIES MOMENTUM ON D1 — the long-look-back family
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 1436 D1 bars (~68 months)
+  signal timeframe D1, execution timeframe D1
+  exit_on_reverse ON: a trend system must leave when the trend flips
+  NOTE: every D1 bar closes at NY 17:00, so the 'measured' model charges the
+        rollover spread on every entry. Both models are shown for that reason.
+
+--- spread model: measured ------------------------------------------------------------
+variant               trades        net   months+  worstDD   Sharpe
+-------------------------------------------------------------------
+12mo, daily              262    -959.81   14/49     76.9%   -0.116
+12mo, monthly             75    -552.32   11/36     49.7%   -0.119
+6mo, daily               402   -1841.10   19/58    129.6%   -0.217
+6mo, monthly             114   -1850.09   16/50    141.3%   -0.302
+3mo, daily               507   -1170.05   19/63     99.7%   -0.172
+12mo, deadband 1%        113    -953.94   12/46     72.6%   -0.117
+12mo, deadband 3%         72    -635.13    8/34     51.4%   -0.092
+
+  best by net: 12mo, monthly   net -552.32   months+ 11/36   worst DD 49.7%
+  deflated Sharpe: nan (still undefined)
+
+  ADMISSION (from D-055): majority of periods positive, no period past the 10% soft
+  halt, enough trades to judge, and a deflated Sharpe clearing 0.95.
+
+generated 2026-11-17 06:27:51 UTC

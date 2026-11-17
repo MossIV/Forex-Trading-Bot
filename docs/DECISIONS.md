@@ -3704,3 +3704,94 @@ direction of each conclusion is unlikely to change — both were already failing
 period-consistency — but the figures are not trustworthy as stated and should be re-run before
 being quoted. Any *future* run now gets the measured model by default, which is the first time
 that has been true since D-054.
+
+---
+
+## D-059 — With the costs actually applied, the only positive result is gone
+
+**Date:** 2026-11-17
+**Status:** Accepted. **The trend family is closed twice over.** The entry-timing fix helps a
+little and cannot rescue it.
+
+### The corrected 21-year run
+
+D-058 fixed the silent fallback that made the measured model read as empty. Re-running D-056's
+configuration with costs that actually apply:
+
+| variant | flat (D-056) | **corrected** | change |
+|---|---|---|---|
+| 12mo, daily | −786.71 | **−1,867.38** | −1,081 |
+| 12mo, monthly | −1,566.42 | **−1,958.18** | −392 |
+| **6mo, daily** | **+895.05** | **−663.88** | **−1,559** |
+| 6mo, monthly | −743.39 | **−1,187.70** | −444 |
+| 3mo, daily | −398.18 | **−2,597.73** | −2,200 |
+| 12mo, deadband 1% | −1,190.18 | **−1,705.30** | −515 |
+| 12mo, deadband 3% | −1,934.64 | **−2,288.38** | −354 |
+
+**The project's only positive result — 6mo daily at +895.05 — is −663.88 once the rollover
+spread is charged.** It was reported in D-056 as the first real signal, withdrawn in D-057 for
+being era-dependent, and now it turns out it was never costed either.
+
+**Two independent reasons the same number was wrong.** D-057 caught one by splitting the sample;
+D-058 caught the other by noticing the cost model was inert. Neither check was in place when the
+claim was made, and both are in place now.
+
+The drawdowns worsened with the costs too — 6mo daily from 128.6% to **177.3%**, which is ruin
+by any reading.
+
+### The entry-timing question, now answerable
+
+D-057 could not settle whether executing on H4 helped, because the costs were flat and the
+rollover charge was therefore absent — and the rollover charge is the *entire* reason the fix
+exists. With costs corrected, over an identical window:
+
+| variant | D1 fill | H4 fill | |
+|---|---|---|---|
+| 12mo, daily | −959.81 | **−870.71** | H4 better |
+| 12mo, monthly | **−552.32** | −755.47 | D1 better |
+| 6mo, daily | −1,841.10 | **−1,498.76** | H4 better |
+| 6mo, monthly | −1,850.09 | **−1,896.22** | H4 better |
+| 3mo, daily | −1,170.05 | **−899.07** | H4 better |
+| 12mo, deadband 1% | **−953.94** | −1,014.37 | D1 better |
+| 12mo, deadband 3% | **−635.13** | −774.71 | D1 better |
+| **totals** | **−7,962.44** | **−7,709.31** | **H4 better by 253** |
+
+**H4 execution wins on the total and on 4 of 7 variants — about 3%.** So the fix is real and
+directionally right: avoiding the rollover fill is worth something, and it now shows up because
+the cost it avoids is finally being charged.
+
+**But it cannot rescue a family with no edge.** A 3% cost improvement on a strategy losing
+thousands of NZD is not a strategy. The fix's value is as *infrastructure* — it makes D1
+backtests honest and it generalises to any signal/execution split — not as a rescue.
+
+### The trend family, closed
+
+Every route has now been tried and every one failed for a reason that was verified rather than
+assumed:
+
+| check | result |
+|---|---|
+| Whole sample | +895.05 — **withdrawn**, era-dependent (D-057) |
+| Recent window | −1,386 (D-057) |
+| Corrected costs, full sample | −663.88 (this entry) |
+| Corrected costs, recent | −1,499 (this entry) |
+| Look-back sweep | peak at 6 months, matching the literature — real, and too small |
+| Execution timeframe | H4 3% better; both catastrophic |
+| Drawdown | 177% — ruin, the kill switch would have stopped it |
+
+The **6-month peak** remains the one genuine finding: the effect is real, it is where the
+literature says it is, and at retail costs and this sizing it is smaller than its own drawdown.
+That is a much narrower claim than D-056 made, and it is the one that survives.
+
+### What this says about the process
+
+Three consecutive entries — D-056, D-057, D-058 — were needed to get one family's answer right,
+and each correction came from a check that was not in place when the previous claim was made.
+The infrastructure now has:
+
+- **two-window scoring**, so a whole-sample figure cannot decide on its own (D-058)
+- **a coverage warning**, so a "measured" label that measures nothing says so (D-058)
+- **a schema-tolerant read**, so a store that exists cannot read as empty (D-058)
+- **a stated recent-window requirement** in the admission gate
+
+The next family is the first that will be judged by all four at once.
