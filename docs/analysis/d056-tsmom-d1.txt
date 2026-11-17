@@ -1,0 +1,42 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+TIME-SERIES MOMENTUM ON D1 — the long-look-back family
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 6000 D1 bars (~286 months)
+  exit_on_reverse ON: a trend system must leave when the trend flips
+  NOTE: every D1 bar closes at NY 17:00, so the 'measured' model charges the
+        rollover spread on every entry. Both models are shown for that reason.
+
+--- spread model: flat ------------------------------------------------------------
+variant               trades        net   months+  worstDD   Sharpe
+-------------------------------------------------------------------
+12mo, daily             1030    -786.71   81/223    96.2%   -0.021
+12mo, monthly            361   -1566.42   66/187   140.6%   -0.050
+6mo, daily              1458     895.05  103/240   128.6%    0.023
+6mo, monthly             423    -743.39   81/212   142.1%   -0.021
+3mo, daily              2076    -398.18   94/252   120.4%   -0.009
+12mo, deadband 1%        491   -1190.18   71/209   115.5%   -0.032
+12mo, deadband 3%        336   -1934.64   50/165   153.4%   -0.058
+
+  best by net: 6mo, daily   net 895.05   months+ 103/240   worst DD 128.6%
+  deflated Sharpe: 0.428  (does not clear 0.95)
+
+--- spread model: measured ------------------------------------------------------------
+variant               trades        net   months+  worstDD   Sharpe
+-------------------------------------------------------------------
+12mo, daily             1030    -786.71   81/223    96.2%   -0.021
+12mo, monthly            361   -1566.42   66/187   140.6%   -0.050
+6mo, daily              1458     895.05  103/240   128.6%    0.023
+6mo, monthly             423    -743.39   81/212   142.1%   -0.021
+3mo, daily              2076    -398.18   94/252   120.4%   -0.009
+12mo, deadband 1%        491   -1190.18   71/209   115.5%   -0.032
+12mo, deadband 3%        336   -1934.64   50/165   153.4%   -0.058
+
+  best by net: 6mo, daily   net 895.05   months+ 103/240   worst DD 128.6%
+  deflated Sharpe: 0.428  (does not clear 0.95)
+
+  ADMISSION (from D-055): majority of periods positive, no period past the 10% soft
+  halt, enough trades to judge, and a deflated Sharpe clearing 0.95.
+
+generated 2026-11-17 04:57:47 UTC

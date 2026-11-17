@@ -3408,3 +3408,205 @@ A different *family* of strategy, tested on this harness. The harness is the dur
 this work; the compression-pullback pattern is not. Any candidate from here must clear the
 gate that killed this one: positive in a majority of periods, no period beyond the soft halt,
 enough trades to judge, and a deflated Sharpe that clears 0.95 with the trials declared.
+
+---
+
+## D-056 — Time-series momentum: the first positive 21-year result, and still not tradeable
+
+**Date:** 2026-11-17
+**Status:** Accepted. **Fails the gate**, but it is the first candidate that is not simply
+losing money — and its best look-back lands exactly where the research said it would.
+
+### The capability that had to exist first
+
+The engine could not express trend following at all. `if open_trade is not None: continue` meant
+that while a position was open, signals were **not even evaluated**, so the only exits were
+price and time — and a trend system's defining exit is *the trend flipping*.
+`BacktestConfig.exit_on_reverse` closes on an opposite signal and falls through, so the same
+signal can open the other way (a flip, not a flat exit). Off by default; all prior results
+unchanged.
+
+The subtle part: the reversal exit needs a signal while a position is open, and the obvious
+implementation calls `on_bar` a second time — which would advance a **stateful** strategy twice
+per bar. The compression-pullback pattern counts bars while waiting, so that would have
+silently corrupted it. `signals` is computed at most once per bar and reused, with a
+counting-strategy test asserting it. A flat signal is explicitly **not** a reversal: treating
+silence as an exit would close every position a strategy stopped talking about.
+
+### The strategy
+
+Long if the look-back return is positive, short if negative, hold until it flips. No filters, no
+confirmation, no thresholds to tune — deliberately the simplest thing that could work, because
+if a family this plain cannot survive the costs, the lesson is about the costs.
+
+### The result (D1, 21 years, ~250 monthly periods)
+
+| variant | trades | net | months+ | worst DD | Sharpe |
+|---|---|---|---|---|---|
+| 12mo, daily | 1,030 | −786.71 | 81/223 | 96.2% | −0.021 |
+| 12mo, monthly | 361 | −1,566.42 | 66/187 | 140.6% | −0.050 |
+| **6mo, daily** | **1,458** | **+895.05** | 103/240 | **128.6%** | +0.023 |
+| 6mo, monthly | 423 | −743.39 | 81/212 | 142.1% | −0.021 |
+| 3mo, daily | 2,076 | −398.18 | 94/252 | 120.4% | −0.009 |
+| 12mo, deadband 1% | 491 | −1,190.18 | 71/209 | 115.5% | −0.032 |
+| 12mo, deadband 3% | 336 | −1,934.64 | 50/165 | 153.4% | −0.058 |
+
+**Six of seven lose money over twenty-one years.** One is positive: 6mo daily, +895.05 on 1,700
+— about **+53% over 21 years, roughly 2%/year**.
+
+### Two reasons it still fails, and both are decisive
+
+**1. The drawdowns exceed 100% — that is ruin, not a drawdown.** Every variant, including the
+positive one, has a worst drawdown above 100%: a cumulative loss larger than the account. On
+1,700 at 0.01 lots the **10%/15% kill switch (D-010) would have stopped every one of them** long
+before. Reporting these as percentages understates what they are; a figure above 100% means the
+account is gone.
+
+Risk-adjusted, the best variant earns **895 of net against 2,186 of maximum drawdown** — a
+return/drawdown ratio of **0.41 over twenty-one years**, or roughly 0.02/year. That is not a
+marginal edge; it is noise with a positive mean.
+
+**2. The deflated Sharpe is 0.428**, against the 0.95 the gate requires, with the seven trials
+declared. Not close.
+
+### What is genuinely interesting: the look-back peak is where the research said it is
+
+The research anchor reads: *"post-cost FX momentum returns **increase** as you lengthen the
+look-back to **~6 months**."*
+
+```
+3mo   -398.18
+6mo   +895.05     <- the only positive, and the peak
+12mo  -786.71
+```
+
+**The peak is at six months**, exactly where the literature puts it, and it is the only
+configuration that makes money. That is a real — if weak — out-of-sample confirmation of a
+published effect, arrived at without tuning towards it: the look-backs were chosen from the
+research *before* the run.
+
+It is also why the result is worth recording rather than discarding. The family is not noise in
+the sense the compression-pullback pattern was. It is a genuine effect whose magnitude, at
+retail costs and this sizing, is smaller than its own drawdown.
+
+### A modelling limitation that makes the costs optimistic
+
+**The measured spread model is entirely inert for D1.** The profile covers 2026-10-16 →
+2026-11-13; the D1 history ends **2026-10-14**. So **0 of 6,061** D1 bars have a measured
+bucket, every lookup falls back to the flat preset, and the two "models" in the run are the
+same numbers.
+
+Two consequences, stated rather than glossed:
+
+1. **Every D1 figure above uses calm-hour spreads.** The rollover — 7–11× wider (D-052/D-054) —
+   is not charged at all. The true costs are higher, so the positive variant is an **upper
+   bound**.
+2. **The D1 close coincides with the rollover.** Every D1 bar's stamp is at NY hour 17, so a
+   system trading the daily close trades at the worst spread of the day, and R-4.4's filter
+   cannot be applied to D1 at all because *every* entry falls inside the window. A real D1
+   system would time entries away from 17:00 New York; the engine's enter-at-bar-close
+   convention cannot express that. **This is now the largest known distortion in the backtester
+   and it lands squarely on the timeframe the research rates highest.**
+
+### What this changes about the plan
+
+The next infrastructure item is **entry timing**: let a strategy choose when within the bar to
+enter, so a D1 system is not forced to trade the rollover and R-4.4 becomes applicable to it.
+Until that exists, D1 results cannot be trusted in either direction — the costs are too low
+(no measured rollover) and the entry moment is pathological.
+
+The family is worth revisiting **after** that fix, not before. The look-back peak says there is
+something there; the drawdown says it is not tradeable as sized; the cost model says we do not
+yet know what it costs.
+
+---
+
+## D-057 — Entry timing works; it just doesn't rescue anything, and the 21-year result was era-dependent
+
+**Date:** 2026-11-17
+**Status:** Accepted. The fix is correct and worth keeping. **D-056's positive result is
+withdrawn** — it does not survive being restricted to the recent period.
+
+### The fix
+
+`run_backtest(..., signal_bars_by_symbol=...)` decouples the **signal** timeframe from the
+**execution** timeframe. The strategy is driven by the signal series — fed only bars that had
+already **closed**, via the look-ahead-safe `HigherTimeframeSeries` — and its latest view is
+applied to every execution bar until it changes. Fills happen on the execution bars, at their
+own moment.
+
+It was needed because of a hard problem with D1: every D1 bar's stamp is at **NY hour 17**, the
+rollover, so entering at a D1 close pays the worst spread of the day; and the *next* D1 bar
+opens at that same instant, so no reordering of D1 bars avoids it. Only a shorter execution bar
+can.
+
+**It works, and the unit test pins the point**: the same D1 signals, executed on H4 instead of
+D1, drop the entry spread from **9.0 pips to 1.0**. Nothing about the strategy changed.
+
+Two details: `signals_seen` counts *signal* bars, not execution bars (one D1 view spans six H4
+bars, so counting each would inflate it by the ratio), and the strategy is called once per
+signal bar — asserted, since a D1 strategy speaking once per H4 bar would advance its own state
+six times too often. Opt-in and default-off: absent or `None` gives byte-identical results.
+
+### What it did not do
+
+**It made the results slightly worse, not better.** Over an identical window:
+
+| variant | D1 fill | H4 fill |
+|---|---|---|
+| 12mo, monthly | **−474.93** | −754.49 |
+| 12mo, daily | −666.06 | −858.84 |
+| 3mo, daily | −613.45 | −887.63 |
+| 6mo, daily | −1,385.62 | −1,494.08 |
+| 6mo, monthly | −1,725.93 | −1,893.87 |
+
+Consistently worse, across every variant. **Costs were not the binding constraint here** — which
+is what the fix assumed. A slightly later entry adds trades (432 against 402) and each pays its
+own spread, and over 5.5 years that difference is adverse. The rollover spread was a real
+distortion, but it was not what was making TSMOM lose.
+
+### The finding that actually matters: D-056's positive result was era-dependent
+
+**This is the reason the two runs had to share a window.** D1 history reaches back to 2005 and
+H4 only to 2021, so "H4 is worse" could simply have meant "2021–2026 was worse". Restricting
+**both** to 2021-04 onward settles it:
+
+| 6mo daily | window | net |
+|---|---|---|
+| D-056 | 2005–2026 (21 years) | **+895.05** |
+| D-057 | 2021-04–2026-10 (5.5 years) | **−1,385.62** |
+
+**The same configuration, the same strategy, the same parameters: positive over twenty-one
+years and badly negative over the last five and a half.** The profit came from the earlier
+period.
+
+**D-056's +895 is withdrawn as evidence of an edge.** It was a whole-sample number, and
+whole-sample numbers are exactly what D-050 and D-055 taught us not to trust. The look-back peak
+at 6 months was real *within that sample*; it does not survive the sample being split.
+
+This is also the same failure shape as D-050: **a sign set by the era rather than by the setup.**
+That pattern has now killed two families, and it is the single most reliable way a result in
+this project has turned out to be wrong.
+
+It is consistent with the literature's own finding that FX momentum has **decayed** — the effect
+is documented and has weakened. A retail bot reading the 2005–2020 literature would be trading
+an edge that is no longer there.
+
+### One more note: the deflated Sharpe is `nan` again, for a new reason
+
+Not too few periods this time — the monthly returns are **severely negatively skewed** (the
+skew enters the correction's denominator, and with a negative Sharpe the product can push it
+below zero, at which point the correction is undefined). That is a real property of the return
+distribution rather than a resolution problem, and the function correctly refuses.
+
+### Where this leaves the search
+
+- **Two families tested, two closed.** Compression-pullback: no robust edge. Time-series
+  momentum: an edge that existed historically and does not survive the recent period.
+- **The infrastructure is now substantially better than when the search started**: correct
+  measured spreads on the broker's session anchor, R-4.4 enforced in one place, look-ahead-safe
+  multi-timeframe *filtering* and *execution*, a symbol cache, a reversal exit, and fold/monthly
+  scoring that has now killed five candidates including four of my own claims.
+- **The next candidate should be chosen on the strength of the recent period**, not the long
+  history. Anything that only works on 2005–2020 is untradeable now, and the harness should
+  default to reporting the recent window *alongside* the full sample rather than instead of it.
