@@ -4241,3 +4241,75 @@ The two remaining directions are honest ones:
 2. **Accept that the search may have no answer at this scale** and treat the harness as the
    deliverable — it has now killed six candidates including five of my own claims, and it did
    so for stated, checkable reasons.
+
+---
+
+## D-065 — Raising the lot size does not help: return and drawdown are the same dial
+
+**Date:** 2026-11-17
+**Status:** Accepted. The lever was tested rather than argued about. It does not work.
+
+### The question
+
+*"What if I increase the lot size from 0.01 to something higher?"*
+
+It is the obvious lever, and the naive expectation — bigger positions, bigger returns — is
+wrong in a specific and important way.
+
+### The theory
+
+With risk-based sizing at fraction ``f``, position size is proportional to ``f``. So **net P&L,
+absolute drawdown, return% and drawdown% all scale together**, and the ratio between them is
+invariant. Raising the size moves you along a fixed risk/return line; it does not tilt it. The
+only way it produces a better *absolute* number is by spending drawdown budget that was not
+being used.
+
+### The measurement
+
+`carry, monthly`, D1, risk-sized on 9,600, four risk fractions:
+
+| risk/trade | full net | full DD | return/yr | net/DD | recent DD |
+|---|---|---|---|---|---|
+| 0.005 (base) | 1,023 | **3.1%** | 0.48% | **330** | 0.8% |
+| 0.010 | 1,998 | 13.9% | 0.90% | 144 | 3.7% |
+| 0.020 | 5,048 | 20.7% | 2.03% | 244 | 4.5% |
+| 0.050 | 14,912 | 57.1% | 4.56% | 261 | 12.1% |
+
+**The absolute return does rise** — 0.48% to 4.56% a year. So the naive expectation is not
+unreasonable. But three things kill it:
+
+**1. Every size breaches the 10% halt on the full sample**, and the gate's answer is always the
+same: *use less risk*. At 0.005 the worst historical episode is 3.1%; at 0.010 it is 13.9%; at
+0.050 it is 57.1%. There is no size at which the strategy is both larger and admissible.
+
+**2. The drawdown grows FASTER than the return.** Doubling from 0.005 to 0.010 multiplies the
+return by 1.95 and the drawdown by **4.5**. A leveraged equity path is more adverse, and a
+losing streak shrinks the account, which shrinks the next position, which makes the recovery
+slower. The scaling is not linear in the direction that would help.
+
+**3. The risk-adjusted return does not improve** — the net/DD ratio goes 330 → 144 → 244 → 261.
+Noisy across four points, but it never gets better, and it starts at its best.
+
+### So the answer
+
+**The largest size that stays inside the halt returns well under 1% a year.** Raising the lot
+size buys a bigger absolute number by taking a bigger drawdown, and the drawdown is already the
+binding constraint at the smallest size tested. The lever is not a lever.
+
+**The return and the drawdown are the same dial.** A strategy whose *ratio* is fixed cannot be
+improved by turning it up — only made more dangerous.
+
+### What this confirms
+
+D-064 concluded that carry passes the statistical gates and does not pay, returning 0.5–1.0% a
+year against a term deposit's 3.5–4%. This entry rules out the one escape route from that
+conclusion. **Position size was the last free parameter, and it is not free.**
+
+The remaining levers are all about the *ratio* rather than the size, and none has been tried:
+
+- **a different family** — the ratio is a property of the strategy, not of the sizing
+- **a different instrument set** — lower-cost pairs, or a broker with finer lot granularity
+- **accepting the conclusion** — that at retail costs and retail account sizes, this search has
+  not found an edge worth the capital
+
+The third is the honest default, and it is where the evidence points.

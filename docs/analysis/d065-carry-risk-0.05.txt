@@ -1,0 +1,55 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on D1
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 6061 D1 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  carry, monthly
+    full       fail  trades    57  net  14912.15  months+ 190/261  DD  57.1%  DSR  1.000
+    recent 5y  fail  trades    17  net  11975.16  months+ 204/215  DD  12.1%  DSR  1.000   <- decides
+    worst case 57.1% at the tested size, which BREACHES the 10% halt; re-test at 0.18x (account ~54,791) — extrapolated net there +2098.20
+    rejected: drawdown 12.1% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.18x and judge it on its own evidence
+
+  carry, daily
+    full       fail  trades    61  net  10843.00  months+ 209/262  DD  59.4%  DSR  0.999
+    recent 5y  fail  trades    14  net   9180.23  months+ 205/215  DD  13.4%  DSR  0.998   <- decides
+    worst case 59.4% at the tested size, which BREACHES the 10% halt; re-test at 0.17x (account ~57,022) — extrapolated net there +1545.56
+    rejected: drawdown 13.4% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.17x and judge it on its own evidence
+
+  carry, no deadband
+    full       fail  trades    57  net  14912.15  months+ 190/261  DD  57.1%  DSR  1.000
+    recent 5y  fail  trades    17  net  11975.16  months+ 204/215  DD  12.1%  DSR  1.000   <- decides
+    worst case 57.1% at the tested size, which BREACHES the 10% halt; re-test at 0.18x (account ~54,791) — extrapolated net there +2098.20
+    rejected: drawdown 12.1% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.18x and judge it on its own evidence
+
+  carry, deadband 0.5
+    full       fail  trades    16  net   8375.90  months+ 177/261  DD  24.2%  DSR  1.000
+    recent 5y  PASS  trades     4  net   6036.97  months+ 122/124  DD   8.6%  DSR  1.000   <- decides
+    worst case 24.2% at the tested size, which BREACHES the 10% halt; re-test at 0.41x (account ~23,217) — extrapolated net there +2496.27
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.41x and judge it on its own evidence
+
+  carry, tight stop
+    full       fail  trades   128  net  47153.06  months+ 183/261  DD 112.6%  DSR  1.000
+    recent 5y  fail  trades    25  net  39778.51  months+ 114/124  DD  51.6%  DSR  1.000   <- decides
+    worst case 112.6% at the tested size, which BREACHES the 10% halt; re-test at 0.09x (account ~108,125) — extrapolated net there +3531.77
+    rejected: drawdown 51.6% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.09x and judge it on its own evidence
+
+  carry, wide stop
+    full       fail  trades    34  net   7691.14  months+ 201/261  DD  28.8%  DSR  1.000
+    recent 5y  PASS  trades     8  net   4951.12  months+ 213/216  DD   4.7%  DSR  1.000   <- decides
+    worst case 28.8% at the tested size, which BREACHES the 10% halt; re-test at 0.35x (account ~27,674) — extrapolated net there +1717.54
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.35x and judge it on its own evidence
+
+====================================================================================================
+  NO VARIANT PASSES the deciding window. 6 tried.
+  Remember what a carry failure looks like: positive in most months and still
+  rejected, because one crash outweighs the drip. Check the DD column.
+
+generated 2026-11-17 09:16:47 UTC
