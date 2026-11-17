@@ -14,13 +14,19 @@ it has been the dominant term in every result so far, and has never been the *su
 per-symbol ``swapLong``/``swapShort`` values from the symbol records, which are the numbers the
 account is actually charged. They are measured, not assumed.
 
-**Measured on this account** (pips per night, long side):
+**Measured on this account** (pips per night; **positive means the account receives**):
 
-    EURUSD  long  PAID 0.72      USDJPY  short PAID 1.61
-    GBPUSD  long  PAID 0.31      USDCAD  short PAID 0.93
-    AUDUSD  long  PAID 0.01      EURJPY  short PAID 1.11
+    USDJPY  long  RECEIVES 0.71      EURUSD  short RECEIVES 0.17
+    EURJPY  long  RECEIVES 0.26      GBPUSD  both sides charge  -> skipped
+    USDCAD  long  RECEIVES 0.21      AUDUSD  long charges 0.01   -> marginal
 
-which is a textbook carry basket — short JPY and CAD, long EUR.
+which is a long-USD basket against JPY and EUR — what a 2022–2024 rate differential looks like.
+
+**The sign convention is the single most likely thing to be wrong here, and it was.** The first
+version negated the broker's values, inverting the strategy so it held the *charged* side of
+every pair; the run lost ~2,800 NZD with a 168% drawdown. The test meant to guard the
+convention asserted the same inverted reading and passed. The convention is now checked against
+the **engine** — the only place that settles it — in `test_carry.py`.
 
 **What this is not.** It is not a claim that carry works. It is a documented FX factor with a
 well-known failure mode: carry crashes. The returns are negatively skewed, because a basket that
@@ -89,14 +95,21 @@ class CarryStrategy(Strategy):
     def carry_pips(self, symbol: str) -> tuple[float, float]:
         """``(paid_to_be_long, paid_to_be_short)`` in pips per night.
 
-        Positive means the account **receives**. The broker's fields are signed the other way
-        (a negative ``swapLong`` is a credit to a long), so both are negated here — one place,
-        so a sign error cannot be made twice.
+        Positive means the account **receives**. That is the convention the broker's fields
+        already use — verified against the engine, which sets ``Trade.swap = -swap_cost`` and
+        documents ``swap_cost`` as negative-is-money-out, so a **positive** ``swapLong`` is a
+        credit to a long (USDJPY at +0.71 pays; EURUSD at −0.72 charges).
+
+        The first version of this method negated both values, which inverted the strategy: it
+        held the **charged** side of every pair. The test that was supposed to catch exactly
+        that asserted the same inverted reading, so it passed. A test written from the same
+        wrong premise as the code cannot catch the error — only checking the convention against
+        the engine could, and that check did not exist.
         """
         costs = self.costs.symbols.get(symbol)
         if costs is None:
             return 0.0, 0.0
-        return -costs.swap_pips(is_long=True), -costs.swap_pips(is_long=False)
+        return costs.swap_pips(is_long=True), costs.swap_pips(is_long=False)
 
     def on_bar(self, candle: Candle, history: list[Candle]) -> list[Signal]:
         required = self.get_required_history_length()

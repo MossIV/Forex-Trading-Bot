@@ -15,9 +15,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from backtest.engine import BacktestConfig, run_backtest
 from core.contracts import Candle, Direction, Timeframe
 from costs.model import AccountPreset, CostModel, FxRates
 from costs.symbol_costs import SymbolCosts
+from strategies.base import Strategy
 from strategies.carry import CarryStrategy
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -67,51 +69,95 @@ def signals_from(costs: CostModel, count: int = 30, **params) -> list:
 
 
 class TestTheSignConvention:
-    def test_a_negative_swap_long_means_being_long_is_PAID(self):
-        """The broker signs a credit as negative; the strategy must not trade the charged side."""
-        strategy = CarryStrategy(model(long=-0.72), symbols=["EURUSD"],
+    """Positive ``swapLong`` means the account **receives** — checked against the engine.
+
+    The first version of the strategy negated the broker's values, so it held the *charged*
+    side of every pair and lost ~2,800 NZD at a 168% drawdown. The test that was supposed to
+    catch that asserted the same inverted reading, so it passed. Asserting a convention against
+    the code that implements it proves nothing; it has to be asserted against the thing that
+    settles it, which is the engine's own P&L arithmetic.
+    """
+
+    def test_the_convention_agrees_with_the_engine(self):
+        """**The check that would have caught the inversion.**
+
+        ``Trade.swap`` reads positive-is-money-out. So a pair whose ``swapLong`` is **positive**
+        must produce a **negative** ``Trade.swap`` when held long — the account receives.
+        """
+        costs = model(long=0.71, short=-1.61)
+        bars_ = bars(30)
+
+        class AlwaysLong(Strategy):
+            name = "always_long"
+
+            def get_required_history_length(self) -> int:
+                return 1
+
+            def on_bar(self, candle, history):
+                return [self.signal(symbol=candle.symbol, direction=Direction.LONG,
+                                    strength=1.0, timestamp=candle.timestamp,
+                                    suggested_sl=candle.close - 0.0100,
+                                    suggested_tp=candle.close + 0.0300)]
+
+        result = run_backtest({"EURUSD": bars_}, AlwaysLong(symbols=["EURUSD"],
+                                                            timeframe=Timeframe.D1),
+                              costs, BacktestConfig(initial_balance=1700.0, fixed_lots=0.01))
+        assert result.trades
+        trade = result.trades[0]
+        assert trade.nights_held, "premise: the position was held overnight"
+        assert trade.swap < 0, (
+            "a POSITIVE swapLong must be money IN; the strategy read it as a charge and held "
+            "the wrong side"
+        )
+        # And the strategy agrees with the engine.
+        strategy = CarryStrategy(costs, symbols=["EURUSD"], timeframe=Timeframe.D1)
+        paid_long, _ = strategy.carry_pips("EURUSD")
+        assert paid_long > 0, "the strategy must call a positive swapLong 'paid'"
+
+    def test_a_positive_swap_long_is_reported_as_paid(self):
+        strategy = CarryStrategy(model(long=0.71, short=-1.61), symbols=["EURUSD"],
                                  timeframe=Timeframe.D1)
         paid_long, paid_short = strategy.carry_pips("EURUSD")
-        assert paid_long == pytest.approx(0.72)
-        assert paid_short == pytest.approx(-0.17)
+        assert paid_long == pytest.approx(0.71)
+        assert paid_short == pytest.approx(-1.61)
 
     def test_it_goes_long_the_paid_long_side(self):
-        found = signals_from(model(long=-0.72, short=0.17))
+        found = signals_from(model(long=0.71, short=-1.61))
         assert found
         assert all(s.direction is Direction.LONG for s in found)
 
     def test_it_goes_short_the_paid_short_side(self):
-        found = signals_from(model(long=0.71, short=-1.61))
+        found = signals_from(model(long=-0.72, short=0.17))
         assert found
         assert all(s.direction is Direction.SHORT for s in found)
 
     def test_a_charged_side_is_never_taken(self):
         """Both sides charged: nothing pays, so there is nothing to hold."""
-        assert signals_from(model(long=0.71, short=0.17)) == []
+        assert signals_from(model(long=-0.72, short=-0.34)) == []
 
     def test_the_metadata_reports_the_carry(self):
-        signal = signals_from(model(long=-0.72))[0]
+        signal = signals_from(model(long=0.71))[0]
         assert signal.metadata["setup"] == "carry"
-        assert signal.metadata["carry_pips_per_night"] == pytest.approx(0.72)
-        assert signal.metadata["paid_long"] == pytest.approx(0.72)
+        assert signal.metadata["carry_pips_per_night"] == pytest.approx(0.71)
+        assert signal.metadata["paid_long"] == pytest.approx(0.71)
 
 
 class TestChoosingASide:
     def test_the_better_side_wins_when_both_pay(self):
-        found = signals_from(model(long=-0.10, short=-0.90))
+        found = signals_from(model(long=0.10, short=0.90))
         assert found
         assert all(s.direction is Direction.SHORT for s in found), \
             "the short side pays 0.90 against the long's 0.10"
 
     def test_the_long_side_wins_when_it_pays_more(self):
-        found = signals_from(model(long=-0.90, short=-0.10))
+        found = signals_from(model(long=0.90, short=0.10))
         assert found
         assert all(s.direction is Direction.LONG for s in found)
 
     def test_a_deadband_skips_a_marginal_pair(self):
-        """AUDUSD long pays 0.01 — not carrying anything, and a spread to pay for it."""
-        assert signals_from(model(long=-0.01, short=0.34), min_carry_pips=0.05) == []
-        assert signals_from(model(long=-0.01, short=0.34), min_carry_pips=0.005), \
+        """AUDUSD's long side pays 0.01 — not carrying anything, and a spread to pay for it."""
+        assert signals_from(model(long=0.01, short=-0.34), min_carry_pips=0.05) == []
+        assert signals_from(model(long=0.01, short=-0.34), min_carry_pips=0.005), \
             "a lower deadband should let the marginal pair through"
 
 
