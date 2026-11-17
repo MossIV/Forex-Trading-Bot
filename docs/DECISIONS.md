@@ -4141,3 +4141,103 @@ concluded a 0.01-lot trade used **518% of equity as margin**. `base_units_per_lo
 the margin is a few percent, comfortably inside D-014's 25% ceiling. **The margin was never the
 problem — the minimum lot is.** Recorded because the wrong figure was stated in the analysis
 before it was checked, which is the same pattern this project keeps finding.
+
+---
+
+## D-064 — Carry passes the gates, and still is not worth trading
+
+**Date:** 2026-11-17
+**Status:** Accepted. **The gates and the economics now disagree, and the economics win.**
+
+### The mechanical fix: attribute P&L by holding period
+
+Bucketing by **exit month** put a six-month hold's entire P&L into the single month it closed.
+"Months positive" was therefore measuring **exit clustering**, not monthly returns — and carry
+holds for months, so its exit months are sparse by construction. `attribute_by_hold` spreads
+each trade's net across every month it was open.
+
+The effect is large and it was entirely artifact:
+
+| variant | months+ before | months+ after |
+|---|---|---|
+| carry, tight stop | **7/21** | **107/123** |
+| carry, monthly | 7/14 | 40/44 |
+| carry, daily | 6/10 | 48/59 |
+
+### And four of six now pass
+
+| variant | recent net | months+ | DD | DSR | verdict |
+|---|---|---|---|---|---|
+| carry, monthly | +464.04 | 40/44 | 0.8% | 1.000 | **PASS** |
+| carry, daily | +390.18 | 48/59 | 1.4% | 0.998 | **PASS** |
+| carry, no deadband | +464.04 | 40/44 | 0.8% | 1.000 | **PASS** |
+| carry, deadband 0.5 | +255.04 | 17/20 | 0.3% | 0.999 | **PASS** |
+| carry, tight stop | +1,687.68 | 107/123 | 2.8% | 1.000 | fail — full DD 12.5% |
+| carry, wide stop | −40.04 | 0/4 | 0.4% | nan | fail — 1 trade |
+
+**This is the first time any candidate has passed.** Four do.
+
+### And they are not worth trading
+
+The pass is real and the answer is still no, because of what the passing configurations *earn*
+on the account they require. On 9,600 NZD, over the recent five years:
+
+| variant | recent net | on 9,600 | **per year** |
+|---|---|---|---|
+| carry, monthly | +464.04 | +4.8% | **0.95%** |
+| carry, daily | +390.18 | +4.1% | **0.80%** |
+| carry, deadband 0.5 | +255.04 | +2.7% | **0.52%** |
+| *carry, tight stop* | *+1,687.68* | *+17.6%* | ***3.29%*** |
+
+**The four that pass return between 0.5% and 1.0% a year. The one that returns 3.3% fails the
+drawdown gate.** There is no configuration that both passes and earns.
+
+### Against the alternatives, in NZD
+
+| | return | effort | drawdown |
+|---|---|---|---|
+| RBNZ OCR (Sept 2026) | **2.75%** | none | none |
+| NZ 6-month term deposit | **~3.5–4%** | none | none |
+| NZX 50 total return, 10y | **~9.0%** | none | 30–50% |
+| NZX 50 price return, 10y | ~0.4% | none | 30–50% |
+| **carry, passing configs** | **0.5–1.0%** | a broker, a VPS, code, monitoring | 0.3–1.4% |
+| carry, tight stop | 3.29% | as above | 2.8% |
+
+**A term deposit returns 3.5–4% with no drawdown and no work. Carry returns 0.5–1.0% with
+drawdown, leverage, operational risk and a codebase.**
+
+Over twenty-one years it is worse still: `tight stop` returns **1.06% a year** on 9,600 — below
+the OCR for most of that period.
+
+**The honest answer to "does 3–5%/yr beat buy-and-hold" is: it does not beat buy-and-hold, and
+at the sizes this strategy can actually run, it does not beat a bank deposit either.**
+
+### What this says about the gates
+
+The gates are working — they passed four configurations and refused two, and every decision was
+traceable to a number. **They are not sufficient.** A candidate can clear every gate and still
+be economically pointless, because the gates test *statistical validity* and never test *whether
+the return is worth having*.
+
+That is the missing gate, and it is the obvious one:
+
+> **The return on the capital required must exceed the risk-free alternative by enough to pay
+> for the operational risk.**
+
+Carry fails it by a wide margin. Every family tested here would fail it. That is not a reason
+to discard the harness — it is the harness doing its job — but it means the search has been
+optimising for the wrong acceptance criterion.
+
+### Where the project actually stands
+
+Three families closed, one family that passes the gates and does not pay. **The binding
+constraint is no longer methodology — it is that no edge found so far is large enough to matter
+at retail costs and retail account sizes.**
+
+The two remaining directions are honest ones:
+
+1. **Add the economics gate** and re-run every family through it. Cheap, and it makes the
+   harness complete rather than merely correct.
+2. **Accept that the search may have no answer at this scale** and treat the harness as the
+   deliverable — it has now killed six candidates including five of my own claims, and it did
+   so for stated, checkable reasons.

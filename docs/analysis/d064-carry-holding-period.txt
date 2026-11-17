@@ -1,0 +1,51 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on D1
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 6061 D1 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  carry, monthly
+    full       PASS  trades    32  net   1022.79  months+  95/159  DD   3.1%  DSR  1.000
+    recent 5y  PASS  trades     6  net    464.04  months+  40/44   DD   0.8%  DSR  1.000   <- decides
+    worst case 3.1% — inside the 10% halt at the tested size
+
+  carry, daily
+    full       PASS  trades    42  net   1407.13  months+ 132/186  DD   3.0%  DSR  1.000
+    recent 5y  PASS  trades     9  net    390.18  months+  48/59   DD   1.4%  DSR  0.998   <- decides
+    worst case 3.0% — inside the 10% halt at the tested size
+
+  carry, no deadband
+    full       PASS  trades    32  net   1022.79  months+  95/159  DD   3.1%  DSR  1.000
+    recent 5y  PASS  trades     6  net    464.04  months+  40/44   DD   0.8%  DSR  1.000   <- decides
+    worst case 3.1% — inside the 10% halt at the tested size
+
+  carry, deadband 0.5
+    full       fail  trades    16  net    464.66  months+  50/117  DD   1.6%  DSR  0.999
+    recent 5y  PASS  trades     3  net    255.04  months+  17/20   DD   0.3%  DSR  0.999   <- decides
+    worst case 1.6% — inside the 10% halt at the tested size
+
+  carry, tight stop
+    full       fail  trades   153  net   2369.79  months+ 169/259  DD  12.5%  DSR  1.000
+    recent 5y  PASS  trades    32  net   1687.68  months+ 107/123  DD   2.8%  DSR  1.000   <- decides
+    worst case 12.5% at the tested size, which BREACHES the 10% halt; re-test at 0.80x (account ~12,011) — extrapolated net there +1348.96
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.80x and judge it on its own evidence
+
+  carry, wide stop
+    full       PASS  trades     5  net    298.58  months+  17/21   DD   0.4%  DSR  0.999
+    recent 5y  fail  trades     1  net    -40.04  months+   0/4    DD   0.4%  DSR    nan   <- decides
+    worst case 0.4% — inside the 10% halt at the tested size
+    rejected: positive in only 0/4 periods
+    rejected: deflated Sharpe undefined
+    NOTE: profitable over the full sample and losing recently — the D-056 signature
+
+====================================================================================================
+  4 of 6 PASS on the deciding window:
+    carry, monthly: recent net +464.04, months+ 40/44, DSR 1.000
+    carry, daily: recent net +390.18, months+ 48/59, DSR 0.998
+    carry, no deadband: recent net +464.04, months+ 40/44, DSR 1.000
+    carry, deadband 0.5: recent net +255.04, months+ 17/20, DSR 0.999
+
+generated 2026-11-17 08:10:51 UTC
