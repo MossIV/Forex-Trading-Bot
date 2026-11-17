@@ -44,6 +44,7 @@ __all__ = [
     "CandidateScore",
     "score_candidate",
     "compute_worst_case",
+    "attribute_by_hold",
     "drawdown_fraction",
     "DEFAULT_RECENT_YEARS",
 ]
@@ -59,10 +60,6 @@ DEFLATED_SHARPE_BAR = 0.95
 SOFT_HALT = 0.10
 
 
-def _month_of(when: datetime) -> tuple[int, int]:
-    return when.year, when.month
-
-
 def drawdown_fraction(nets: Sequence[float], balance: float) -> float:
     """Worst peak-to-trough of the cumulative equity, as a fraction of starting balance.
 
@@ -76,6 +73,40 @@ def drawdown_fraction(nets: Sequence[float], balance: float) -> float:
         if peak > 0:
             worst = max(worst, (peak - equity) / balance)
     return worst
+
+
+def _months_spanned(start: datetime, end: datetime) -> list[tuple[int, int]]:
+    """Every calendar month the interval touches, inclusive."""
+    months: list[tuple[int, int]] = []
+    year, month = start.year, start.month
+    while (year, month) <= (end.year, end.month):
+        months.append((year, month))
+        month += 1
+        if month > 12:
+            month, year = 1, year + 1
+    return months or [(start.year, start.month)]
+
+
+def attribute_by_hold(trades: Sequence) -> dict[tuple[int, int], float]:
+    """Spread each trade's net across the months it was **open**, not lumped at its exit.
+
+    **Why this matters for a hold-heavy family.** Bucketing by exit month puts a six-month
+    hold's entire P&L into the single month it closed. "Months positive" then measures *exit
+    clustering* rather than monthly returns — and carry holds for months, so its exit months
+    are sparse by construction. That is why ``tight stop`` read as positive in only 7 of 21
+    recent months while earning +1,688 over that window.
+
+    The spread is **equal per month**, not day-weighted. A hold touching one day of March and
+    thirty of April gets half in each, which overstates March. Day-weighting would be more
+    exact; this is an approximation and is labelled as one.
+    """
+    buckets: dict[tuple[int, int], float] = {}
+    for trade in trades:
+        months = _months_spanned(trade.entry_time, trade.exit_time)
+        share = trade.net / len(months)
+        for key in months:
+            buckets[key] = buckets.get(key, 0.0) + share
+    return buckets
 
 
 @dataclass
@@ -296,10 +327,10 @@ def score_candidate(
             return score
         score.trades = len(subset)
         score.net = sum(t.net for t in subset)
-        by_month: dict[tuple[int, int], float] = {}
-        for trade in subset:
-            key = _month_of(trade.exit_time)
-            by_month[key] = by_month.get(key, 0.0) + trade.net
+        # **Attribute by holding period, not by exit month.** A six-month hold exits once, so
+        # exit-bucketing piles its whole P&L into one month and turns "months positive" into a
+        # measure of exit clustering. See `attribute_by_hold`.
+        by_month = attribute_by_hold(subset)
         series = [by_month[k] for k in sorted(by_month)]
         score.periods = len(series)
         score.periods_positive = sum(1 for v in series if v > 0)

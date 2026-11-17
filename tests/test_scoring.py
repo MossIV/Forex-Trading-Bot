@@ -33,10 +33,19 @@ BALANCE = 1700.0
 
 @dataclass
 class FakeTrade:
-    """Only the two fields the scorer reads."""
+    """Only the fields the scorer reads.
+
+    ``entry_time`` defaults to the exit, so a fixture written before holding-period
+    attribution behaves exactly as it did — a same-instant hold lands in one month either way.
+    """
 
     net: float
     exit_time: datetime
+    entry_time: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.entry_time is None:
+            object.__setattr__(self, "entry_time", self.exit_time)
 
 
 def month_trades(start: str, months: int, per_month: float,
@@ -236,6 +245,58 @@ class TestTheMomentsConvention:
         score = score_candidate("skewed", series, BALANCE, recent_years=5.0)
         assert score.recent.deflated_sharpe == score.recent.deflated_sharpe, \
             "a negatively skewed series is a normal input, not an undefined one"
+
+
+class TestHoldingPeriodAttribution:
+    """P&L is spread over the months a position was OPEN, not lumped at its exit.
+
+    Exit-bucketing puts a six-month hold's entire P&L into one month, which turns "months
+    positive" into a measure of *exit clustering*. Carry holds for months, so its exit months
+    are sparse by construction — which is why `tight stop` read as positive in only 7 of 21
+    recent months while earning +1,688 over that window.
+    """
+
+    def test_a_hold_is_spread_across_its_months(self):
+        from validation.scoring import attribute_by_hold
+
+        trade = FakeTrade(net=300.0, exit_time=datetime(2026, 4, 15, tzinfo=UTC),
+                          entry_time=datetime(2026, 2, 1, tzinfo=UTC))
+        buckets = attribute_by_hold([trade])
+        assert set(buckets) == {(2026, 2), (2026, 3), (2026, 4)}
+        assert all(v == pytest.approx(100.0) for v in buckets.values())
+
+    def test_a_within_month_hold_lands_in_one_month(self):
+        from validation.scoring import attribute_by_hold
+
+        trade = FakeTrade(net=50.0, exit_time=datetime(2026, 4, 20, tzinfo=UTC),
+                          entry_time=datetime(2026, 4, 2, tzinfo=UTC))
+        assert attribute_by_hold([trade]) == {(2026, 4): 50.0}
+
+    def test_the_total_is_preserved(self):
+        from validation.scoring import attribute_by_hold
+
+        trades = [FakeTrade(net=n, exit_time=datetime(2026, 6, 1, tzinfo=UTC),
+                            entry_time=datetime(2026, 1, 1, tzinfo=UTC))
+                  for n in (10.0, -5.0, 20.0)]
+        assert sum(attribute_by_hold(trades).values()) == pytest.approx(25.0)
+
+    def test_a_year_boundary_is_handled(self):
+        from validation.scoring import attribute_by_hold
+
+        trade = FakeTrade(net=100.0, exit_time=datetime(2026, 1, 10, tzinfo=UTC),
+                          entry_time=datetime(2025, 11, 1, tzinfo=UTC))
+        assert set(attribute_by_hold([trade])) == {(2025, 11), (2025, 12), (2026, 1)}
+
+    def test_a_long_hold_raises_the_months_positive_count(self):
+        """**The effect this exists for.** One trade open for six months reports six months of
+        activity rather than one, so a profitable hold stops looking like a single lucky exit.
+        """
+        # One trade held across six months, closing in the recent window.
+        trade = FakeTrade(net=600.0, exit_time=datetime(2025, 6, 1, tzinfo=UTC),
+                          entry_time=datetime(2025, 1, 1, tzinfo=UTC))
+        score = score_candidate("one-long-hold", [trade], BALANCE, recent_years=5.0)
+        assert score.recent.periods == 6, "a six-month hold touches six months"
+        assert score.recent.periods_positive == 6, "and all six carry a positive share"
 
 
 class TestRefusals:
