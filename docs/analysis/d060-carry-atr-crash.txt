@@ -1,0 +1,32 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on H4
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 8508 H4 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+Traceback (most recent call last):
+  File "D:\github\Forex-Trading-Bot\scripts\carry_search.py", line 125, in <module>
+    raise SystemExit(main())
+                     ^^^^^^
+  File "D:\github\Forex-Trading-Bot\scripts\carry_search.py", line 96, in main
+    result = run_backtest({symbol: bars}, strategy, model, config,
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\github\Forex-Trading-Bot\backtest\engine.py", line 387, in run_backtest
+    signals, fresh = signals_for(bar, history)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\github\Forex-Trading-Bot\backtest\engine.py", line 299, in signals_for
+    live_signals = strategy.on_bar(
+                   ^^^^^^^^^^^^^^^^
+  File "D:\github\Forex-Trading-Bot\strategies\carry.py", line 127, in on_bar
+    return [self.signal(
+            ^^^^^^^^^^^^
+  File "D:\github\Forex-Trading-Bot\strategies\base.py", line 139, in signal
+    return Signal(
+           ^^^^^^^
+  File "<string>", line 12, in __init__
+  File "D:\github\Forex-Trading-Bot\core\contracts.py", line 195, in __post_init__
+    raise ValueError("suggested_sl / suggested_tp must be positive prices")
+ValueError: suggested_sl / suggested_tp must be positive prices
