@@ -206,42 +206,60 @@ class TestBoundedHistory:
         assert s.get_required_history_length() >= needed
 
     def test_the_work_per_bar_does_not_grow_with_history(self):
-        """A coarse guard against reintroducing the quadratic scan.
+        """A **deterministic** guard against the quadratic scan — no timing involved.
 
-        The history is passed as a **constant-size window**, because the harness's own
-        ``bars[:i+1]`` slicing is itself O(n^2) and would otherwise be what this measures — the
-        first version of this test did exactly that and failed on the harness rather than the
-        strategy.
+        The regression was `on_bar` rebuilding its indicator inputs from the whole history on
+        every bar: O(n^2). Two earlier versions of this test tried to catch it by *timing* the
+        two cases, and both were unreliable — the first measured the harness's own slicing, and
+        the second failed alone but passed in the suite, then the reverse, because a short run
+        completes faster than the clock can measure and the interpreter's warm state differs
+        between invocations.
 
-        **CPU time, not wall time.** An earlier version used ``perf_counter`` and failed
-        intermittently whenever another process was competing for the machine — a flaky test is
-        worse than no test, because it teaches you to ignore failures. ``process_time`` measures
-        this process's own CPU and is unaffected by load.
+        **Timing is the wrong instrument for a correctness property.** This counts the elements
+        the strategy actually reads out of the history instead: a list subclass that tallies
+        both iteration and slicing. Linear work reads about ``n * required``; the quadratic
+        version read about ``n * n / 2``.
         """
-        import time
+        class CountingHistory(list):
+            """Records how many elements are read, by iteration or by slicing."""
 
-        window = 50        # >= get_required_history_length(), and constant
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.read = 0
 
-        def step_count(bars: list) -> float:
-            s = strategy()
-            start = time.process_time()
-            for index in range(len(bars)):
-                low = max(0, index + 1 - window)
-                s.on_bar(bars[index], bars[low: index + 1])
-            return time.process_time() - start
+            def __iter__(self):
+                self.read += len(self)
+                return super().__iter__()
 
-        short = (chop(36) + [expansion(36)] + [pullback(37, retrace=0.4)]) * 2
-        long = short * 8
-        # Warm the interpreter first, so neither measurement pays for first-call setup.
-        step_count(short)
-        small = step_count(short)
-        large = step_count(long)
-        # 8x the bars; linear work is ~8x the CPU, quadratic would be ~64x. The regression this
-        # guards against was ~50x, so 25 is comfortably inside it and outside normal noise.
-        assert large < max(small, 1e-4) * 25, (
-            f"work grew faster than the series: {len(short)} bars took {small:.4f}s CPU, "
-            f"{len(long)} took {large:.4f}s — the quadratic scan is back"
+            def __getitem__(self, key):
+                value = super().__getitem__(key)
+                self.read += len(value) if isinstance(key, slice) else 1
+                return value
+
+        required = strategy().get_required_history_length()
+        bars = (chop(36) + [expansion(36)] + [pullback(37, retrace=0.4)]) * 10
+        s = strategy()
+
+        # **Only the STRATEGY's reads are counted.** Building the cumulative history is the
+        # test's own work — slicing a `CountingHistory` to hand it to `on_bar` tallied
+        # `sum(1..n)` = 72,390 on its own and was mistaken for the strategy's cost. The counter
+        # is therefore reset after construction, so what is measured is what `on_bar` reads.
+        total = 0
+        for index in range(len(bars)):
+            counted = CountingHistory(bars[: index + 1])
+            counted.read = 0
+            s.on_bar(bars[index], counted)
+            total += counted.read
+
+        # Linear: `history[-required:]` plus `history[-1]` per bar.
+        per_bar = required + 1
+        assert total <= len(bars) * per_bar * 2, (
+            f"the strategy read {total:,} elements over {len(bars)} bars — expected at most "
+            f"{len(bars) * per_bar * 2:,} for a bounded window; the quadratic scan is back"
         )
+        # And it must be nowhere near the quadratic order, which is sum(1..n).
+        assert total < len(bars) * (len(bars) + 1) // 8, \
+            "the read count is approaching the quadratic order"
 
 
 class TestIndicators:
