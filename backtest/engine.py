@@ -87,6 +87,10 @@ class BacktestConfig:
     #: How many bars a deferred signal may wait before it is abandoned. A deferred thesis
     #: goes stale — entering a week later is not the trade that was signalled.
     rollover_defer_bars: int = 2
+    #: Close an open position when the strategy signals the **opposite** direction. Trend
+    #: following needs this: without it the engine can only exit on price or time, so a
+    #: position opened on a trend can never be closed when the trend flips. Off by default.
+    exit_on_reverse: bool = False
 
 
 @dataclass
@@ -152,6 +156,8 @@ class BacktestResult:
     deferred_entries: int = 0
     #: Deferred signals abandoned because they waited longer than ``rollover_defer_bars``.
     deferred_expired: int = 0
+    #: Positions closed by an opposite signal (``exit_on_reverse``).
+    reversals: int = 0
 
     # ------------------------------------------------------------------ #
     # Metrics
@@ -263,6 +269,12 @@ def run_backtest(
             result.bars_replayed += 1
 
             # ---- manage an open position ---------------------------------- #
+            # The strategy is evaluated at most ONCE per bar and the result reused by the
+            # entry path below. A reversal exit needs a signal while a position is open, and
+            # calling `on_bar` twice in one bar would double-advance any internal state a
+            # strategy keeps (the compression-pullback pattern counts bars while waiting).
+            signals: list[Signal] | None = None
+
             if open_trade is not None:
                 hit_stop, hit_target = _touches(bar, open_trade)
                 if hit_stop or hit_target:
@@ -281,6 +293,22 @@ def run_backtest(
                     balance += open_trade["trade"].net
                     result.balance_curve.append((bar.timestamp, balance))
                     open_trade = None
+                elif config.exit_on_reverse and index >= required - 1:
+                    # **A trend system has to leave when the trend flips**, and without this
+                    # the engine could only exit on price or time — which is why no
+                    # trend-following family could be expressed at all. Off by default, so
+                    # every existing result is unchanged.
+                    if signals is None:
+                        signals = strategy.on_bar(bar, bars[: index + 1])
+                        result.signals_seen += len(signals)
+                    if signals and _is_reversal(signals[0], open_trade):
+                        _close_trade(open_trade, bar, bar.close, "reverse", costs, fx, result)
+                        balance += open_trade["trade"].net
+                        result.balance_curve.append((bar.timestamp, balance))
+                        open_trade = None
+                        result.reversals += 1
+                        # Falls through: the same signal may open the opposite position,
+                        # which is what makes this a flip rather than a flat exit.
 
             # ---- look for a new entry ------------------------------------- #
             if open_trade is not None:
@@ -310,8 +338,9 @@ def run_backtest(
                 elif pending_signal is not None:
                     pending_age += 1
 
-                signals = strategy.on_bar(bar, history)
-                result.signals_seen += len(signals)
+                if signals is None:
+                    signals = strategy.on_bar(bar, history)
+                    result.signals_seen += len(signals)
                 if not signals:
                     continue
                 signal = signals[0]
@@ -372,6 +401,18 @@ def run_backtest(
             result.balance_curve.append((last.timestamp, balance))
 
     return result
+
+
+def _is_reversal(signal: Signal, state: dict) -> bool:
+    """Whether a signal points the opposite way to the open position.
+
+    A flat signal is **not** a reversal: it is the absence of an opinion, and treating it as
+    one would turn "no view" into an exit and quietly close every position a strategy stopped
+    talking about.
+    """
+    if signal.direction not in (Direction.LONG, Direction.SHORT):
+        return False
+    return (signal.direction is Direction.LONG) != state["is_long"]
 
 
 def _in_window(
