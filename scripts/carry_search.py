@@ -58,6 +58,12 @@ def main() -> int:
     parser.add_argument("--preset", default="ecn_standard")
     parser.add_argument("--execution", default="H4", choices=["D1", "H4", "M15"])
     parser.add_argument("--recent-years", type=float, default=5.0)
+    parser.add_argument("--sizing", choices=["fixed", "risk"], default="fixed",
+                        help="'fixed' is the flat-lot placeholder (the trades do not depend on "
+                             "equity, so a smaller lot is a RESCALING, not new evidence); "
+                             "'risk' sizes each position to a fixed fraction of equity")
+    parser.add_argument("--risk-fraction", type=float, default=0.005,
+                        help="fraction of equity risked per trade when --sizing risk")
     args = parser.parse_args()
 
     if not load_env():
@@ -76,6 +82,12 @@ def main() -> int:
 
     config = BacktestConfig(initial_balance=args.balance, fixed_lots=args.lots,
                             exit_on_reverse=True)
+    sizing = None
+    if args.sizing == "risk":
+        from risk.sizing import RiskBudget, risk_budget_sizing
+
+        sizing = risk_budget_sizing(RiskBudget(risk_fraction=args.risk_fraction),
+                                    fx=model.fx)
     span = max(len(v) for v in bars_by_symbol.values())
 
     print("=" * 100)
@@ -94,6 +106,7 @@ def main() -> int:
             strategy = CarryStrategy(model, symbols=[symbol], timeframe=Timeframe.D1,
                                      params=params)
             result = run_backtest({symbol: bars}, strategy, model, config,
+                                  sizing=sizing,
                                   signal_bars_by_symbol=signal_bars or None)
             trades.extend(result.trades)
 

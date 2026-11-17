@@ -21,10 +21,11 @@ Two failure modes this refuses rather than absorbs:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from costs.symbol_costs import SymbolCosts
 
-__all__ = ["RiskBudget", "SizingDecision", "size_position"]
+__all__ = ["RiskBudget", "SizingDecision", "size_position", "risk_budget_sizing"]
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,45 @@ class SizingDecision:
     def describe(self) -> str:
         mark = "OK " if self.approved else "NO "
         return f"[{mark}] {self.lots:.2f} lots risking {self.risk_amount:.2f} — {self.reason}"
+
+
+def risk_budget_sizing(
+    budget: RiskBudget | None = None, *, fx: object | None = None
+) -> "Callable[..., float]":
+    """A ``Sizing`` callable that risks a fixed fraction of equity per trade.
+
+    **Why this matters for the backtest, not just for live.** ``FixedLotSizing`` returns a
+    constant and **ignores equity entirely**, so every trade risks a different amount whenever
+    stops differ in distance. That makes the drawdown a consequence of the largest stop rather
+    than of a risk decision — and it means "re-run at 0.20x" is a *rescaling*, not new
+    evidence: the trades are identical, only the denominator changes.
+
+    Risk-based sizing changes the trades themselves, so it is the first configuration here
+    whose drawdown is actually managed rather than merely measured.
+
+    Wraps :func:`size_position`, which already implements the budget arithmetic, the lot-step
+    rounding and the margin ceiling (D-014). ``fx`` supplies the quote-to-account rate; without
+    it every JPY pair is mispriced against an NZD account by roughly two orders of magnitude.
+    """
+    budget = budget or RiskBudget()
+
+    def sizing(signal: object, candle: object, costs: object, equity: float) -> float:
+        rate = 1.0
+        if fx is not None:
+            rate = float(fx.convert(1.0, costs.quote_currency))   # type: ignore[attr-defined]
+        decision = size_position(
+            equity=equity,
+            entry_price=candle.close,          # type: ignore[attr-defined]
+            stop_price=signal.suggested_sl,    # type: ignore[attr-defined]
+            costs=costs,                       # type: ignore[arg-type]
+            account_rate=rate,
+            budget=budget,
+        )
+        # A refused size is zero lots, which the engine reads as "do not trade" — the same
+        # convention the contract uses everywhere else.
+        return decision.lots if decision.approved else 0.0
+
+    return sizing
 
 
 def size_position(
