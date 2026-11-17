@@ -30,6 +30,7 @@ from datetime import datetime
 from typing import Callable, Iterable, Mapping, Sequence
 
 from core.contracts import Candle, Direction, Signal, Timeframe
+from core.timeframe_context import HigherTimeframeSeries, closes_at
 from core.trading_windows import is_rollover, is_week_open_bar
 from costs.model import CostModel, FxRates
 from costs.symbol_costs import SymbolCosts
@@ -242,8 +243,21 @@ def run_backtest(
     *,
     sizing: Sizing | None = None,
     fx: FxRates | None = None,
+    signal_bars_by_symbol: Mapping[str, Sequence[Candle]] | None = None,
 ) -> BacktestResult:
-    """Replay bars and simulate fills. One position per symbol at a time."""
+    """Replay bars and simulate fills. One position per symbol at a time.
+
+    **``signal_bars_by_symbol`` decouples the signal timeframe from the execution timeframe.**
+    Normally the strategy is driven by the execution bars themselves. When a signal series is
+    supplied, the strategy is driven by *that* — fed only bars that had already **closed**, via
+    :class:`~core.timeframe_context.HigherTimeframeSeries` — and its latest view is applied to
+    every execution bar until it changes. Fills still happen on the execution bars.
+
+    This exists because of a hard problem with D1. Every D1 bar's stamp sits at **NY hour 17**,
+    the rollover, so entering at a D1 close means entering at the worst spread of the day; and
+    the *next* D1 bar opens at that same instant, so no reordering of D1 bars avoids it. The
+    only way to a sane entry moment is to execute on a shorter bar, which is what this does.
+    """
     config = config or BacktestConfig()
     sizing = sizing or FixedLotSizing(config.fixed_lots)
     fx = fx or costs.fx
@@ -257,6 +271,36 @@ def run_backtest(
             continue
         symbol_costs = costs.symbols[symbol]
         required = strategy.get_required_history_length()
+
+        # ---- where signals come from ----------------------------------- #
+        execution_tf = bars[0].timeframe if bars else Timeframe.H4
+        signal_series: HigherTimeframeSeries | None = None
+        if signal_bars_by_symbol is not None:
+            raw = list(signal_bars_by_symbol.get(symbol) or [])
+            if raw:
+                signal_series = HigherTimeframeSeries.build(raw, raw[0].timeframe)
+
+        fed = 0
+        live_signals: list[Signal] = []
+
+        def signals_for(bar: Candle, history: list[Candle]) -> tuple[list[Signal], bool]:
+            """``(signals, freshly_emitted)`` for this execution bar.
+
+            The second element matters: with a signal series the strategy's view is *reused*
+            across every execution bar inside a signal period, so counting it each time would
+            inflate ``signals_seen`` by the ratio of the two timeframes.
+            """
+            nonlocal fed, live_signals
+            if signal_series is None:
+                return strategy.on_bar(bar, history), True
+            target = signal_series.count_closed_by(closes_at(bar, execution_tf))
+            fresh = False
+            while fed < target:
+                live_signals = strategy.on_bar(
+                    signal_series.bars[fed], list(signal_series.bars[: fed + 1]))
+                fed += 1
+                fresh = True
+            return live_signals, fresh
 
         open_trade: dict | None = None
         # A signal refused by a window, held for entry on the first bar outside it. Only
@@ -299,8 +343,9 @@ def run_backtest(
                     # trend-following family could be expressed at all. Off by default, so
                     # every existing result is unchanged.
                     if signals is None:
-                        signals = strategy.on_bar(bar, bars[: index + 1])
-                        result.signals_seen += len(signals)
+                        signals, fresh = signals_for(bar, bars[: index + 1])
+                        if fresh:
+                            result.signals_seen += len(signals)
                     if signals and _is_reversal(signals[0], open_trade):
                         _close_trade(open_trade, bar, bar.close, "reverse", costs, fx, result)
                         balance += open_trade["trade"].net
@@ -339,8 +384,9 @@ def run_backtest(
                     pending_age += 1
 
                 if signals is None:
-                    signals = strategy.on_bar(bar, history)
-                    result.signals_seen += len(signals)
+                    signals, fresh = signals_for(bar, history)
+                    if fresh:
+                        result.signals_seen += len(signals)
                 if not signals:
                     continue
                 signal = signals[0]
