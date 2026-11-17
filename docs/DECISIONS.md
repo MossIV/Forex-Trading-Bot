@@ -3610,3 +3610,97 @@ distribution rather than a resolution problem, and the function correctly refuse
 - **The next candidate should be chosen on the strength of the recent period**, not the long
   history. Anything that only works on 2005–2020 is untradeable now, and the harness should
   default to reporting the recent window *alongside* the full sample rather than instead of it.
+
+---
+
+## D-058 — A silent fallback made three runs lie about their costs, and D-057's stated cause was wrong
+
+**Date:** 2026-11-17
+**Status:** Accepted. **D-057's cause is corrected.** The affected results are optimistic and
+need re-running.
+
+### The bug
+
+D-054 re-keyed the spread profile on New York and changed `MeasuredSpreadLookup.from_store` to
+read the new columns:
+
+```python
+rows = connection.execute("SELECT symbol, ny_hour, ny_weekday, pips FROM spread_samples ...")
+except sqlite3.OperationalError:
+    return cls()          # "not a profile store"
+```
+
+**The store on the NAS still has the old schema** — `['symbol','ts','hour','weekday','pips']`,
+no `ny_hour`. So the query raised `OperationalError` on **every** read, the `except` swallowed
+it, and an **empty lookup** came back.
+
+An empty lookup behaves exactly like "this store has no data": every `spread_pips` call falls
+through to the flat default. So a run that said **`measured`** was really **flat**, and nothing
+said so.
+
+### What it affected
+
+| run | when | cost model actually used |
+|---|---|---|
+| D-048 | before the NY change | measured — **correct** |
+| D-053 | before the NY change | measured — **correct** |
+| **D-055 (M15)** | after D-054 | **flat, labelled measured** |
+| **D-056 / D-057 (TSMOM)** | after D-054 | **flat, labelled measured** |
+
+### D-057's stated cause was wrong
+
+D-057 explained the inert model as: *"the profile covers 2026-10-16 → 2026-11-13; the D1 history
+ends 2026-10-14; so 0 of 6,061 bars have a measured bucket."*
+
+That reasoning is **wrong**, and the check that produced it was measuring the wrong thing — it
+called `lookup()`, got `None` for every bar, and concluded the *dates* were uncovered. The real
+cause was that the store could not be read at all.
+
+**The profile does not expire.** Its key is hour-of-day, so an all-hours store covers **any**
+date — including 2005. With the read fixed, coverage over the D1 history is **100%**, not 0%.
+
+That matters beyond the explanation: it means the D1 backtests *should* have been charged the
+rollover spread on every entry all along. Fixing the read makes D1 results **worse**, not better.
+
+### The fix
+
+`from_store` reads **both schemas**: if `ny_hour` is absent it derives the bucket from `ts`,
+which is stored in every version and is a pure function. A store that exists can no longer read
+as empty.
+
+Verified against the real NAS store:
+
+```
+hour buckets read            : 144      (was 0)
+hour+weekday buckets         : 719
+coverage, D1 / H4 / M15      : 100% / 100% / 100%
+EURUSD at NY 13:00           : 1.10 pips
+EURUSD at NY 17:00           : 5.30 pips   <- the rollover, and it was being charged as 1.10
+```
+
+### The pattern, for the fifth time
+
+| | a confident label over an unexamined cause |
+|---|---|
+| D-045 | "the rollover is not expensive" — hour 21 unsampled |
+| D-052 | "21:00 UTC" — one DST era generalised to the year |
+| D-054 | `COLLECTED NOTHING (market closed?)` — a discarded return code |
+| D-057 | "0% coverage" — a swallowed `OperationalError` |
+| **D-058** | **"measured" — a store that would not read** |
+
+Four of the five are in code I wrote. **The common shape is not a wrong calculation but a
+swallowed signal**: something failed, the failure was absorbed, and the output named a plausible
+cause instead. `except ...: return cls()` is the same mistake as `except: pass`.
+
+The guard added in the same commit — a warning when the measured model covers under 5% of the
+period — would have caught this. It was written *before* the cause was understood, for a
+different reason, and it is the right shape: it checks the property the label claims, rather
+than trusting the label.
+
+### Consequence
+
+**D-055's M15 results and D-056/D-057's TSMOM results used flat (optimistic) costs.** The
+direction of each conclusion is unlikely to change — both were already failing on drawdown and
+period-consistency — but the figures are not trustworthy as stated and should be re-run before
+being quoted. Any *future* run now gets the measured model by default, which is the first time
+that has been true since D-054.
