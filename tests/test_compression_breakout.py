@@ -206,12 +206,17 @@ class TestBoundedHistory:
         assert s.get_required_history_length() >= needed
 
     def test_the_work_per_bar_does_not_grow_with_history(self):
-        """A coarse but non-flaky guard against reintroducing the quadratic scan.
+        """A coarse guard against reintroducing the quadratic scan.
 
         The history is passed as a **constant-size window**, because the harness's own
-        ``bars[:i+1]`` slicing is itself O(n^2) and would otherwise be what this measures —
-        the first version of this test did exactly that and failed on the harness rather than
-        the strategy. Holding the window fixed isolates the strategy's own work.
+        ``bars[:i+1]`` slicing is itself O(n^2) and would otherwise be what this measures — the
+        first version of this test did exactly that and failed on the harness rather than the
+        strategy.
+
+        **CPU time, not wall time.** An earlier version used ``perf_counter`` and failed
+        intermittently whenever another process was competing for the machine — a flaky test is
+        worse than no test, because it teaches you to ignore failures. ``process_time`` measures
+        this process's own CPU and is unaffected by load.
         """
         import time
 
@@ -219,19 +224,22 @@ class TestBoundedHistory:
 
         def step_count(bars: list) -> float:
             s = strategy()
-            start = time.perf_counter()
+            start = time.process_time()
             for index in range(len(bars)):
                 low = max(0, index + 1 - window)
                 s.on_bar(bars[index], bars[low: index + 1])
-            return time.perf_counter() - start
+            return time.process_time() - start
 
         short = (chop(36) + [expansion(36)] + [pullback(37, retrace=0.4)]) * 2
         long = short * 8
+        # Warm the interpreter first, so neither measurement pays for first-call setup.
+        step_count(short)
         small = step_count(short)
         large = step_count(long)
-        # 8x the bars; linear work is ~8x the time, quadratic would be ~64x.
-        assert large < max(small, 1e-4) * 20, (
-            f"work grew faster than the series: {len(short)} bars took {small:.4f}s, "
+        # 8x the bars; linear work is ~8x the CPU, quadratic would be ~64x. The regression this
+        # guards against was ~50x, so 25 is comfortably inside it and outside normal noise.
+        assert large < max(small, 1e-4) * 25, (
+            f"work grew faster than the series: {len(short)} bars took {small:.4f}s CPU, "
             f"{len(long)} took {large:.4f}s — the quadratic scan is back"
         )
 
