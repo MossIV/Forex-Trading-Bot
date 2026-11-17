@@ -68,6 +68,16 @@ class CarryStrategy(Strategy):
     #: Target distance in ATRs. Far, so the position is normally closed by a reversal.
     target_atr: float = 18.0
 
+    #: The **longer** of the two distances can never exceed this fraction of price, and the
+    #: other is scaled with it so the reward:risk ratio is preserved.
+    #:
+    #: An ATR multiple is unbounded in a way a price is not. AUDUSD in late 2008 sat near 0.60
+    #: with an ATR around 0.035, so 18×ATR is **0.63 — further than the price itself**, and the
+    #: target comes out negative. `Signal` correctly refuses a non-positive level, which is how
+    #: this surfaced: as a crash rather than as a silent nonsense order. Capping keeps the
+    #: geometry meaningful in exactly the stressed regimes a carry basket has to survive.
+    max_distance_fraction: float = 0.5
+
     def __init__(self, costs: CostModel, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.costs = costs
@@ -117,12 +127,25 @@ class CarryStrategy(Strategy):
         if atr_now is None or atr_now <= 0:
             return []
 
+        # Scale both distances together if the longer one would exceed the price cap, so the
+        # reward:risk ratio survives the clamp. See `max_distance_fraction`.
+        cap = self.max_distance_fraction * candle.close
+        longest = self.target_atr * atr_now
+        scale = min(1.0, cap / longest) if longest > 0 else 1.0
+        stop_distance = self.stop_atr * atr_now * scale
+        target_distance = self.target_atr * atr_now * scale
+
         if direction is Direction.LONG:
-            stop = candle.close - self.stop_atr * atr_now
-            target = candle.close + self.target_atr * atr_now
+            stop = candle.close - stop_distance
+            target = candle.close + target_distance
         else:
-            stop = candle.close + self.stop_atr * atr_now
-            target = candle.close - self.target_atr * atr_now
+            stop = candle.close + stop_distance
+            target = candle.close - target_distance
+
+        if stop <= 0 or target <= 0:
+            # Should be unreachable given the cap, but a non-positive level is a nonsense order
+            # and is better refused here with a reason than raised deep inside `Signal`.
+            return []
 
         return [self.signal(
             symbol=symbol, direction=direction, strength=1.0,

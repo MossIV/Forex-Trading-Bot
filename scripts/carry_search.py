@@ -1,0 +1,125 @@
+"""Carry, scored the way D-058 says every candidate must now be.
+
+**Two things this does differently from the previous searches**, both lessons already paid for:
+
+1. **It reports two windows and the recent one decides.** Whole-sample figures misled twice
+   (D-050's era-dependent sign, D-056's withdrawn result), and both times the split was what
+   exposed it. A candidate profitable historically and losing recently is rejected, and the
+   report says so in those words.
+2. **It executes on H4, not D1.** Every D1 bar's stamp is at NY hour 17 — the rollover — so a
+   D1 fill pays the worst spread of the day. D-059 measured that as ~3% of total P&L with the
+   costs finally correct; small, but free.
+
+**The signal is the broker's own swap schedule**, not an interest-rate feed. On this account it
+is a textbook carry basket: short JPY and CAD, long EUR.
+
+**What would falsify this.** Carry is a documented factor whose failure mode is a crash — a
+basket earning a little each day and losing a great deal when the funding currency rallies. So
+the shape to watch for is *positive median month, negative mean, brutal worst drawdown*. If the
+harness reports a majority of months positive but a drawdown beyond the halt, that is the
+family behaving exactly as the literature says it does, and it is still not tradeable.
+
+    .venv/Scripts/python.exe scripts/carry_search.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from backtest.engine import BacktestConfig, run_backtest  # noqa: E402
+from core.contracts import Timeframe, utcnow  # noqa: E402
+from data.cache import DEFAULT_CACHE_PATH, OHLCVCache  # noqa: E402
+from scripts.market_session import UNIVERSE, load_env, load_market  # noqa: E402
+from strategies.carry import CarryStrategy  # noqa: E402
+from validation.metrics import sharpe_ratio  # noqa: E402
+from validation.scoring import score_candidate  # noqa: E402
+
+#: (label, params). The deadband is the main lever: below it, a pair that pays a hundredth of a
+#: pip is a spread paid for nothing.
+VARIANTS: tuple[tuple[str, dict], ...] = (
+    ("carry, monthly", {"rebalance_days": 21, "min_carry_pips": 0.05}),
+    ("carry, daily", {"rebalance_days": 1, "min_carry_pips": 0.05}),
+    ("carry, no deadband", {"rebalance_days": 21, "min_carry_pips": 0.0}),
+    ("carry, deadband 0.5", {"rebalance_days": 21, "min_carry_pips": 0.5}),
+    ("carry, tight stop", {"rebalance_days": 21, "min_carry_pips": 0.05, "stop_atr": 3.0}),
+    ("carry, wide stop", {"rebalance_days": 21, "min_carry_pips": 0.05, "stop_atr": 10.0}),
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Carry on D1 signals, executed on H4.")
+    parser.add_argument("--bars", type=int, default=60000)
+    parser.add_argument("--balance", type=float, default=1700.0)
+    parser.add_argument("--lots", type=float, default=0.01)
+    parser.add_argument("--preset", default="ecn_standard")
+    parser.add_argument("--execution", default="H4", choices=["D1", "H4", "M15"])
+    parser.add_argument("--recent-years", type=float, default=5.0)
+    args = parser.parse_args()
+
+    if not load_env():
+        return 2
+    _, model, bars_by_symbol = load_market(preset=args.preset, bars=args.bars,
+                                           timeframe=Timeframe(args.execution))
+    if not bars_by_symbol:
+        print(f"no cached {args.execution} bars")
+        return 1
+
+    # D1 signals drive the strategy; H4 bars carry the fills.
+    signal_bars: dict[str, list] = {}
+    if args.execution != "D1":
+        with OHLCVCache(DEFAULT_CACHE_PATH) as cache:
+            signal_bars = {s: cache.read(s, Timeframe.D1) for s in bars_by_symbol}
+
+    config = BacktestConfig(initial_balance=args.balance, fixed_lots=args.lots,
+                            exit_on_reverse=True)
+    span = max(len(v) for v in bars_by_symbol.values())
+
+    print("=" * 100)
+    print("CARRY — hold the paid side, signal on D1, fill on " + args.execution)
+    print("=" * 100)
+    print(f"  {args.preset}, {args.lots} lots, {len(bars_by_symbol)} pairs, "
+          f"{span} {args.execution} bars")
+    print(f"  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries")
+    print(f"  windows: full sample AND the last {args.recent_years:g} years — "
+          f"the RECENT one decides\n")
+
+    results = []
+    for label, params in VARIANTS:
+        trades = []
+        for symbol, bars in bars_by_symbol.items():
+            strategy = CarryStrategy(model, symbols=[symbol], timeframe=Timeframe.D1,
+                                     params=params)
+            result = run_backtest({symbol: bars}, strategy, model, config,
+                                  signal_bars_by_symbol=signal_bars or None)
+            trades.extend(result.trades)
+
+        score = score_candidate(label, trades, args.balance,
+                                recent_years=args.recent_years, n_trials=len(VARIANTS))
+        results.append(score)
+
+    for score in results:
+        print(score.report())
+        print()
+
+    passing = [s for s in results if s.passes]
+    print("=" * 100)
+    if passing:
+        print(f"  {len(passing)} of {len(results)} PASS on the deciding window:")
+        for score in passing:
+            print(f"    {score.label}: recent net {score.recent.net:+.2f}, "
+                  f"months+ {score.recent.periods_positive}/{score.recent.periods}, "
+                  f"DSR {score.recent.deflated_sharpe:.3f}")
+    else:
+        print(f"  NO VARIANT PASSES the deciding window. {len(results)} tried.")
+        print("  Remember what a carry failure looks like: positive in most months and still")
+        print("  rejected, because one crash outweighs the drip. Check the DD column.")
+    print(f"\ngenerated {utcnow():%Y-%m-%d %H:%M:%S} UTC")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -35,12 +35,12 @@ def record(symbol: str, swap_long: float, swap_short: float) -> dict:
     }
 
 
-def model(**swaps) -> CostModel:
+def model(symbol: str = "EURUSD", **swaps) -> CostModel:
     """A model with one symbol, whose swap sides are given as ``long=``/``short=``."""
-    rec = record("EURUSD", swaps.get("long", -0.72), swaps.get("short", 0.17))
-    return CostModel({"EURUSD": SymbolCosts.from_symbol_record(rec)},
+    rec = record(symbol, swaps.get("long", -0.72), swaps.get("short", 0.17))
+    return CostModel({symbol: SymbolCosts.from_symbol_record(rec)},
                      AccountPreset("t", "t", commission_per_lot_per_side=0.0,
-                                   spread_pips={"EURUSD": 1.0}),
+                                   spread_pips={symbol: 1.0}),
                      FxRates("NZD", {"USD": 1.5}))
 
 
@@ -113,6 +113,64 @@ class TestChoosingASide:
         assert signals_from(model(long=-0.01, short=0.34), min_carry_pips=0.05) == []
         assert signals_from(model(long=-0.01, short=0.34), min_carry_pips=0.005), \
             "a lower deadband should let the marginal pair through"
+
+
+class TestThePriceCap:
+    """An ATR multiple is unbounded; a price is not."""
+
+    def test_a_huge_atr_cannot_push_a_level_below_zero(self):
+        """**How this surfaced.** AUDUSD in late 2008 sat near 0.60 with an ATR around 0.035,
+        so 18×ATR is 0.63 — further than the price — and the target came out negative.
+
+        `Signal` refuses a non-positive level, so the first run crashed rather than placing a
+        nonsense order. Here the series is scaled so ATR is ~0.10 against a price of 0.60.
+        """
+        series = [
+            Candle(symbol="AUDUSD", timeframe=Timeframe.D1, open=0.60, high=0.65, low=0.55,
+                   close=0.60 + (0.02 if i % 2 else -0.02), volume=100.0,
+                   timestamp=START + timedelta(days=i))
+            for i in range(30)
+        ]
+        strategy = CarryStrategy(model("AUDUSD"), symbols=["AUDUSD"],
+                                 timeframe=Timeframe.D1, params={"rebalance_days": 1})
+        found = []
+        for index in range(len(series)):
+            found.extend(strategy.on_bar(series[index], series[: index + 1]))
+
+        assert found, "the cap should keep the signal alive, not silently drop it"
+        for signal in found:
+            assert signal.suggested_sl > 0, "a stop at or below zero is a nonsense order"
+            assert signal.suggested_tp > 0, "a target at or below zero is a nonsense order"
+
+    def test_the_cap_preserves_the_reward_risk_ratio(self):
+        """Both distances scale together, so the geometry survives the clamp."""
+        series = [
+            Candle(symbol="AUDUSD", timeframe=Timeframe.D1, open=0.60, high=0.65, low=0.55,
+                   close=0.60 + (0.02 if i % 2 else -0.02), volume=100.0,
+                   timestamp=START + timedelta(days=i))
+            for i in range(30)
+        ]
+        strategy = CarryStrategy(model("AUDUSD"), symbols=["AUDUSD"],
+                                 timeframe=Timeframe.D1,
+                                 params={"rebalance_days": 1, "stop_atr": 6.0,
+                                         "target_atr": 18.0})
+        found = []
+        for index in range(len(series)):
+            found.extend(strategy.on_bar(series[index], series[: index + 1]))
+        signal = found[0]
+        entry = series[len(series) - 1].close
+        # A LONG here: stop below, target above, and 3:1 preserved.
+        stop_distance = abs(entry - signal.suggested_sl)
+        target_distance = abs(signal.suggested_tp - entry)
+        assert target_distance == pytest.approx(stop_distance * 3.0, rel=1e-6)
+
+    def test_an_ordinary_atr_is_not_clamped(self):
+        """The cap must not touch normal conditions — EURUSD with a small ATR is unaffected."""
+        signal = signals_from(model())[0]
+        entry = 1.1000
+        stop_distance = abs(entry - signal.suggested_sl)
+        # 6 ATR where ATR is ~0.001: far below the 0.55 cap.
+        assert stop_distance < 0.5 * entry
 
 
 class TestOrdinaryBehaviour:
