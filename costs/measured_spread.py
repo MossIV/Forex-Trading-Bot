@@ -24,7 +24,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 __all__ = ["MeasuredSpreadLookup"]
@@ -36,6 +36,12 @@ SESSION_TZ = ZoneInfo("America/New_York")
 #: A bucket needs at least this many samples before its median is trusted. Deliberately
 #: above 1: a single observation says what the spread *was*, not what it *is*.
 DEFAULT_MIN_SAMPLES = 5
+
+
+def _ny_parts(when: datetime) -> tuple[int, int]:
+    """``(hour, weekday)`` in the session timezone. Used to derive buckets from ``ts``."""
+    local = when.astimezone(SESSION_TZ)
+    return local.hour, local.weekday()
 
 
 def _median(values: list[float]) -> float:
@@ -72,8 +78,17 @@ class MeasuredSpreadLookup:
     ) -> "MeasuredSpreadLookup":
         """Build from a spread profile store. Missing store → an empty lookup.
 
-        An empty lookup is not an error: it means every lookup falls through to the flat
-        default, which is exactly the previous behaviour.
+        **Reads both schemas.** A store written before the New York migration has no
+        ``ny_hour`` column, and the first version of this function queried it unconditionally:
+        the query raised, an ``except`` swallowed it, and an *empty* lookup was returned — which
+        behaves exactly like "this store has no data". Three backtest runs were then labelled
+        "measured" while silently using flat spreads (see D-058).
+
+        ``ts`` is stored in every version, and the New York hour is a pure function of it, so a
+        pre-migration store is **derived** rather than given up on.
+
+        An empty lookup is still possible — an absent file, or a store with no usable rows — but
+        it is now a real answer about the data rather than a swallowed exception.
         """
         store = Path(path)
         if not store.exists():
@@ -81,12 +96,24 @@ class MeasuredSpreadLookup:
 
         connection = sqlite3.connect(str(store))
         try:
-            rows = connection.execute(
-                "SELECT symbol, ny_hour, ny_weekday, pips FROM spread_samples "
-                "WHERE ny_hour IS NOT NULL"
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return cls()          # not a profile store, or one predating the NY migration
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(spread_samples)")}
+            if not columns:
+                return cls()            # not a profile store
+            if "ny_hour" in columns:
+                rows = connection.execute(
+                    "SELECT symbol, ny_hour, ny_weekday, pips FROM spread_samples "
+                    "WHERE ny_hour IS NOT NULL"
+                ).fetchall()
+            else:
+                # Pre-migration store: derive the bucket from `ts`.
+                rows = [
+                    (str(symbol), hour, weekday, float(pips))
+                    for symbol, ts, pips in connection.execute(
+                        "SELECT symbol, ts, pips FROM spread_samples")
+                    for hour, weekday in (_ny_parts(datetime.fromtimestamp(ts, tz=timezone.utc)),)
+                ]
+        except sqlite3.DatabaseError:
+            return cls()
         finally:
             connection.close()
 
@@ -133,6 +160,25 @@ class MeasuredSpreadLookup:
         """Measured spread if available, else ``default`` unchanged."""
         measured = self.lookup(symbol, when)
         return default if measured is None else measured
+
+    # ------------------------------------------------------------------ #
+    def coverage_over(self, symbol: str, whens: Iterable[datetime]) -> float:
+        """Fraction of ``whens`` that have a measured bucket for this symbol.
+
+        **0.0 means the lookup is INERT** — every call falls back to the caller's flat default,
+        so a run labelled "measured" is really the flat model wearing a better name.
+
+        That happened silently on the D1 history (D-057): the profile covers one month, the D1
+        history ends before it starts, and **0 of 6,061** bars were covered. Every cost figure
+        was therefore the optimistic one while the output said "measured". The same defect
+        class as D-045's headline and D-052's blended bucket — a confident label over an
+        unexamined cause — and this is the check that makes it visible.
+        """
+        moments = list(whens)
+        if not moments:
+            return 0.0
+        covered = sum(1 for m in moments if self.lookup(symbol, m) is not None)
+        return covered / len(moments)
 
     # ------------------------------------------------------------------ #
     def measured_hours(self, symbol: str) -> list[int]:

@@ -169,4 +169,18 @@ def load_market(
             if rows:
                 bars_by_symbol[symbol] = rows[-bars:]
 
+    # **Say so when the measured model is inert.** A run labelled "measured" that silently
+    # falls back to the flat preset on every bar is not measured at all, and that happened on
+    # the whole D1 history without a word (D-057). A label that names the wrong thing is the
+    # defect this project keeps finding; this is the check that stops it here.
+    if lookup is not None and bars_by_symbol and not quiet:
+        worst = min(
+            lookup.coverage_over(symbol, [b.timestamp for b in rows])
+            for symbol, rows in bars_by_symbol.items()
+        )
+        if worst < 0.05:
+            print(f"  WARNING: the spread profile covers only {worst:.1%} of this period — the "
+                  f"measured model is effectively INERT here, so these are FLAT (optimistic) "
+                  f"costs, not measured ones.")
+
     return flat, measured, bars_by_symbol
