@@ -3408,3 +3408,113 @@ A different *family* of strategy, tested on this harness. The harness is the dur
 this work; the compression-pullback pattern is not. Any candidate from here must clear the
 gate that killed this one: positive in a majority of periods, no period beyond the soft halt,
 enough trades to judge, and a deflated Sharpe that clears 0.95 with the trials declared.
+
+---
+
+## D-056 — Time-series momentum: the first positive 21-year result, and still not tradeable
+
+**Date:** 2026-11-17
+**Status:** Accepted. **Fails the gate**, but it is the first candidate that is not simply
+losing money — and its best look-back lands exactly where the research said it would.
+
+### The capability that had to exist first
+
+The engine could not express trend following at all. `if open_trade is not None: continue` meant
+that while a position was open, signals were **not even evaluated**, so the only exits were
+price and time — and a trend system's defining exit is *the trend flipping*.
+`BacktestConfig.exit_on_reverse` closes on an opposite signal and falls through, so the same
+signal can open the other way (a flip, not a flat exit). Off by default; all prior results
+unchanged.
+
+The subtle part: the reversal exit needs a signal while a position is open, and the obvious
+implementation calls `on_bar` a second time — which would advance a **stateful** strategy twice
+per bar. The compression-pullback pattern counts bars while waiting, so that would have
+silently corrupted it. `signals` is computed at most once per bar and reused, with a
+counting-strategy test asserting it. A flat signal is explicitly **not** a reversal: treating
+silence as an exit would close every position a strategy stopped talking about.
+
+### The strategy
+
+Long if the look-back return is positive, short if negative, hold until it flips. No filters, no
+confirmation, no thresholds to tune — deliberately the simplest thing that could work, because
+if a family this plain cannot survive the costs, the lesson is about the costs.
+
+### The result (D1, 21 years, ~250 monthly periods)
+
+| variant | trades | net | months+ | worst DD | Sharpe |
+|---|---|---|---|---|---|
+| 12mo, daily | 1,030 | −786.71 | 81/223 | 96.2% | −0.021 |
+| 12mo, monthly | 361 | −1,566.42 | 66/187 | 140.6% | −0.050 |
+| **6mo, daily** | **1,458** | **+895.05** | 103/240 | **128.6%** | +0.023 |
+| 6mo, monthly | 423 | −743.39 | 81/212 | 142.1% | −0.021 |
+| 3mo, daily | 2,076 | −398.18 | 94/252 | 120.4% | −0.009 |
+| 12mo, deadband 1% | 491 | −1,190.18 | 71/209 | 115.5% | −0.032 |
+| 12mo, deadband 3% | 336 | −1,934.64 | 50/165 | 153.4% | −0.058 |
+
+**Six of seven lose money over twenty-one years.** One is positive: 6mo daily, +895.05 on 1,700
+— about **+53% over 21 years, roughly 2%/year**.
+
+### Two reasons it still fails, and both are decisive
+
+**1. The drawdowns exceed 100% — that is ruin, not a drawdown.** Every variant, including the
+positive one, has a worst drawdown above 100%: a cumulative loss larger than the account. On
+1,700 at 0.01 lots the **10%/15% kill switch (D-010) would have stopped every one of them** long
+before. Reporting these as percentages understates what they are; a figure above 100% means the
+account is gone.
+
+Risk-adjusted, the best variant earns **895 of net against 2,186 of maximum drawdown** — a
+return/drawdown ratio of **0.41 over twenty-one years**, or roughly 0.02/year. That is not a
+marginal edge; it is noise with a positive mean.
+
+**2. The deflated Sharpe is 0.428**, against the 0.95 the gate requires, with the seven trials
+declared. Not close.
+
+### What is genuinely interesting: the look-back peak is where the research said it is
+
+The research anchor reads: *"post-cost FX momentum returns **increase** as you lengthen the
+look-back to **~6 months**."*
+
+```
+3mo   -398.18
+6mo   +895.05     <- the only positive, and the peak
+12mo  -786.71
+```
+
+**The peak is at six months**, exactly where the literature puts it, and it is the only
+configuration that makes money. That is a real — if weak — out-of-sample confirmation of a
+published effect, arrived at without tuning towards it: the look-backs were chosen from the
+research *before* the run.
+
+It is also why the result is worth recording rather than discarding. The family is not noise in
+the sense the compression-pullback pattern was. It is a genuine effect whose magnitude, at
+retail costs and this sizing, is smaller than its own drawdown.
+
+### A modelling limitation that makes the costs optimistic
+
+**The measured spread model is entirely inert for D1.** The profile covers 2026-10-16 →
+2026-11-13; the D1 history ends **2026-10-14**. So **0 of 6,061** D1 bars have a measured
+bucket, every lookup falls back to the flat preset, and the two "models" in the run are the
+same numbers.
+
+Two consequences, stated rather than glossed:
+
+1. **Every D1 figure above uses calm-hour spreads.** The rollover — 7–11× wider (D-052/D-054) —
+   is not charged at all. The true costs are higher, so the positive variant is an **upper
+   bound**.
+2. **The D1 close coincides with the rollover.** Every D1 bar's stamp is at NY hour 17, so a
+   system trading the daily close trades at the worst spread of the day, and R-4.4's filter
+   cannot be applied to D1 at all because *every* entry falls inside the window. A real D1
+   system would time entries away from 17:00 New York; the engine's enter-at-bar-close
+   convention cannot express that. **This is now the largest known distortion in the backtester
+   and it lands squarely on the timeframe the research rates highest.**
+
+### What this changes about the plan
+
+The next infrastructure item is **entry timing**: let a strategy choose when within the bar to
+enter, so a D1 system is not forced to trade the rollover and R-4.4 becomes applicable to it.
+Until that exists, D1 results cannot be trusted in either direction — the costs are too low
+(no measured rollover) and the entry moment is pathological.
+
+The family is worth revisiting **after** that fix, not before. The look-back peak says there is
+something there; the drawdown says it is not tradeable as sized; the cost model says we do not
+yet know what it costs.
