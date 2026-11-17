@@ -3883,3 +3883,92 @@ about carry:
 
 Of these, (1) is the blocker and it is solvable. (2) is a design problem with known approaches.
 (3) is a standing caveat that does not go away.
+
+---
+
+## D-061 — The moments fix, and the first candidate to pass the gate
+
+**Date:** 2026-11-17
+**Status:** Accepted, **with a methodological caveat that matters more than the pass.**
+
+### The bug that was blocking it
+
+`moments()` returns `(mean, skew, kurt)`. Four call sites unpacked it as `(skew, kurt, _)`,
+feeding the **mean** in as skewness. The correction's denominator is
+`1 - skew*sr + (kurt-1)/4*sr²`, so a mean of 26 entering as a skew of 26 drove it to **−3.1** and
+every deflated Sharpe came back `nan`.
+
+Fixed in `validation/scoring.py`, `scripts/m15_resolution.py`, `scripts/pbo_survivor.py` and
+`scripts/tsmom_search.py`. The correct form was already used in `validation/harness.py`,
+`validation/metrics.py` and `tests/test_validation.py` — the Phase 4 code was right, and every
+site I added got it wrong. **The convention was documented and tested; the callers were not.**
+
+**This invalidates every deflated Sharpe computed outside the harness**: D-051's 0.003, D-055's
+0.003, D-056/D-057's TSMOM figure. All superseded.
+
+**And it means D-060's stated cause was wrong.** Carry's undefined DSR was blamed on a spiky
+monthly distribution. The distribution was fine; the arguments were swapped. I reached that
+conclusion from a probe that unpacked `moments` the same wrong way — so the probe **confirmed**
+the bug rather than exposing it. Same failure as the carry sign test, in the same session: **a
+check written from the same wrong premise cannot catch the error.**
+
+### The first pass
+
+With the correction actually computing:
+
+| variant | full | | | recent 5y | | | |
+|---|---|---|---|---|---|---|---|
+| | net | months+ | DD | DSR | net | months+ | DD | DSR |
+| carry, monthly | +3,054 | 16/44 | 81.0% | 0.977 | +3,068 | 7/14 | 12.7% | 0.995 |
+| carry, daily | +2,936 | 16/44 | 75.6% | 0.970 | +2,799 | 6/10 | 11.4% | 0.990 |
+| carry, tight stop | +3,133 | 22/87 | 85.8% | 0.977 | +2,491 | 7/16 | 18.8% | 0.995 |
+| **carry, wide stop** | +3,300 | 13/27 | 49.8% | 0.987 | **+2,519** | **4/5** | **8.9%** | **0.980** |
+| carry, deadband 0.5 | +1,261 | 6/15 | 24.5% | 0.963 | +1,023 | 3/4 | 5.4% | 0.927 |
+
+**`carry, wide stop` PASSES the deciding window**: positive in 4 of 5 months, drawdown 8.9%
+(inside the 10% soft halt), deflated Sharpe **0.980** against the 0.95 bar.
+
+**This is the first candidate to pass any gate in this project** — after three families and
+some twenty configurations, every one of which was rejected.
+
+### Why the pass should not be read as a green light
+
+Three things, and the third is the important one.
+
+**1. It rests on eight trades.** The recent window contains 8 trades across 5 months. "Positive
+in 4 of 5 months" is a statement about five observations. The deflated Sharpe corrects for the
+number of *configurations* tried, not for a sample this thin.
+
+**2. The full sample fails on drawdown for every variant** — 24.5% to 85.8%, against a 10% soft
+and 15% hard halt. `carry, wide stop` passes the recent window while its own history contains a
+**49.8%** drawdown.
+
+**3. The recent-window rule is wrong for this family, and it passed anyway.** That rule was
+introduced (D-058) to catch *decay* — TSMOM's edge existing historically and not now. It works
+because decay shows up as the recent window being worse.
+
+**Crash risk is the opposite shape.** A crash-prone family looks *better* recently when no crash
+has occurred, so a rule that decides on the recent window is structurally biased in carry's
+favour. `carry, wide stop` passes on a five-year period that, by the family's own history, has
+not yet contained the event that defines its risk.
+
+**The gate is not wrong to be satisfied — it is being asked the wrong question.** "Is this
+better than its history?" and "has this survived its own worst case?" are different tests, and
+only the first is implemented.
+
+### What this means for the plan
+
+The pass is real and it is thin, and the honest position is that **carry is the first family
+worth continuing with, and the harness cannot yet tell us whether it is safe.**
+
+Two things are now needed, in this order:
+
+1. **A worst-case gate alongside the recent-window gate.** The full sample's drawdown is not
+   noise to be outweighed by a good recent period — for a crash-prone family it is the most
+   informative number there is. A candidate should have to survive its own worst historical
+   episode, not merely its most recent five years.
+2. **Drawdown management, then re-judge.** A 49.8% drawdown at fixed 0.01 lots is a sizing
+   problem as much as a strategy problem, and volatility-scaled sizing is the standard answer.
+   Whether carry survives *that* is a different question from whether it is profitable.
+
+Only after both would a pass mean what it looks like it means.
