@@ -4313,3 +4313,104 @@ The remaining levers are all about the *ratio* rather than the size, and none ha
   not found an edge worth the capital
 
 The third is the honest default, and it is where the evidence points.
+
+---
+
+## D-066 — The risk layer runs inside the backtest, and it makes a material difference
+
+**Date:** 2026-11-18
+**Status:** Accepted. The layer is wired in and **OFF by default**; the first measurement with it
+on is below. No strategy verdict changes: everything still fails every gate.
+
+### What was actually wrong
+
+`risk/manager.py` and `risk/killswitch.py` had every veto, and **nothing called them**. A grep
+for `RiskManager` across the repo found its own module, its own tests and `risk/__init__.py` —
+no engine, no script. Only `scripts/carry_search.py` injected a *sizing* callable.
+
+So every published number was produced with **the 10%/15% halts, the margin ceiling, the spread
+rule and the R-4.4 windows described but not in force**. The worst-case gate (D-062) *measured*
+the drawdown a candidate would have produced; nothing *stopped* it. A limit that runs only in a
+unit test is not a limit, it is a description — and the earlier statement that "the risk layer is
+built" was true of the code and false of the system.
+
+### What changed
+
+- **`risk/gate.py`** — sizing plus every veto, with refusals counted **by reason**. Sizing comes
+  first so that the margin and heat checks receive real lots rather than placeholders; passing
+  zeros and sizing afterwards would have left those two structurally unable to fire.
+- **`backtest/engine.py`** — an optional `gate=`, **default OFF** so every existing result stays
+  reproducible, with refusals recorded in `BacktestResult.gate_vetoes`. Exit paths now go through
+  one `settle()` so the gate's book state is updated on all four of them; a hook on three of four
+  is how a position count goes quietly wrong.
+- **One leverage, one margin ceiling.** The manager hardcoded `/ 20.0` while `RiskBudget.leverage`
+  was configurable, so the sizer could cap at one ceiling and the manager veto against another,
+  making whichever ran first decisive and the other dead code. `RiskLimits.leverage` now holds the
+  single definition, and a test asserts the two layers never disagree on margin.
+
+### The measurement
+
+`scripts/risk_gate_impact.py`, one configuration twice — gate off, gate on. **Both arms risk-sized
+at 0.5%**, because the gate owns sizing: comparing against a fixed-lot arm changes two things at
+once (see below). Raw output: `docs/analysis/d066-risk-gate-ma-risk-sized.txt`.
+
+ma_crossover, H4, 6 pairs, 8,508 bars, 9,600 NZD:
+
+| | gate OFF | gate ON | difference |
+|---|---|---|---|
+| trades | 2,135 | 1,253 | **−882** |
+| full net | −6,278.93 | −3,382.59 | **+2,896.34** |
+| full drawdown | **79.2%** | **42.0%** | **−37.1 pts** |
+| recent net | −4,581.25 | −2,430.34 | +2,150.92 |
+| passes | no | no | — |
+
+Refusals: **631 kill-switch, 250 spread, 1 sizing**.
+
+Three things follow.
+
+**1. The drawdown figures already published were measured with no halt in force.** 79.2% →
+42.0% is the same family, the same bars and the same sizing: the only change is that the layer
+that exists to stop it was running. The gate's answer is not "trade this" — it is that the
+worst-case numbers in D-062 and D-065 describe paths a live account could not have travelled.
+
+**2. The spread veto fires, and it had never been tested with the cost charged.** 250 refusals
+at more than twice the trailing median. D-048's conclusion was that the rollover filter was
+uninterpretable because "a filter cannot be evaluated against a cost the model does not charge";
+with the measured profile attached, the rule now has a cost to act on and it acts. This is new
+evidence for R-4.4, and it is the first time it has been enforced rather than assumed.
+
+**3. The kill switch is doing most of the work, and it is not sufficient.** 631 of 882 refusals
+are the halt. It still ends at **42%** drawdown, far past the 15% hard limit, for two structural
+reasons: the halt blocks **new entries** while leaving open positions to be managed (reduce-only,
+by design), and it is evaluated on **one symbol's** equity path because the engine replays one
+symbol at a time. Neither is a tuning problem.
+
+### The trap this measurement set, and caught
+
+The first ma comparison ran the gate-off arm at a **fixed 0.01 lots** against a risk-sized
+gate-on arm and showed the gate making things **worse** — net −1,158 → −3,383, drawdown 15.4% →
+42.0%. That looked like an indictment of the layer and was entirely an artifact: two things had
+changed at once (sizing *and* the vetoes), and risk sizing on 9,600 with tight ATR stops implies
+lots far above 0.01. Kept as `docs/analysis/d066-risk-gate-ma-fixed-lot-confounded.txt`, because
+the shape is the lesson: **when a comparison moves two things, the difference cannot be
+attributed to either.**
+
+### What is still not wired
+
+- **The book-cumulative rules cannot bind.** Correlated heat and the cross-symbol position count
+  need a **time-interleaved replay**, and the engine walks one symbol at a time. Interleaving
+  changes every published result, so it is deliberately not smuggled into this change.
+- **The halt is per symbol and reduce-only**, per the two reasons above.
+- Two defects found while wiring, neither fixed here because each changes risk behaviour on its
+  own: the kill switch's `cooldown_trades` counts **`evaluate()` calls** (its docstring says
+  "call before every entry and after every close", so 20 "trades" is ~10), and the lot step is
+  floor-divided straight from a float, so a 1-ULP error in `equity x fraction` can drop a
+  position by a whole step — measured: equity 700 x 0.5% / 340 = 0.009999999999999998, floored to
+  **0.00 lots**, refusing a trade that is exactly at the minimum. Conservative direction, but the
+  size should not depend on floating-point noise near a step boundary.
+
+### The honest summary
+
+The layer was built and unused, and wiring it in changes a run materially — in the direction of
+"less destructive", never toward "tradeable". The family still fails every gate on every window.
+
