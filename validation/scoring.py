@@ -48,6 +48,7 @@ __all__ = [
     "compute_worst_case",
     "compute_economics",
     "attribute_by_hold",
+    "variance_of_trial_sharpes",
     "drawdown_fraction",
     "DEFAULT_RECENT_YEARS",
 ]
@@ -88,6 +89,26 @@ def _months_spanned(start: datetime, end: datetime) -> list[tuple[int, int]]:
         if month > 12:
             month, year = 1, year + 1
     return months or [(start.year, start.month)]
+
+
+def variance_of_trial_sharpes(scores: Sequence["CandidateScore"]) -> float:
+    """The variance of the deciding-window Sharpes across the configurations tried.
+
+    **This is the number the deflation needs, and no search script was supplying it.** The
+    deflated Sharpe's benchmark is ``E[max SR] = sqrt(Var(SR_trials)) * (...)``, so with
+    ``variance_of_sharpe=0`` the benchmark is **exactly zero whatever the trial count** — which
+    makes ``n_trials`` decoration. Measured on a realistic series: DSR 0.8919 at *n* = 1, 7, 50
+    and 500 alike with variance 0, and 0.8919 / 0.6477 / 0.4322 / 0.2576 with a variance of 0.01.
+    So a declared trial count with no variance does not deflate anything, and every DSR produced
+    that way is a plain PSR against zero — a much softer statement than it appears.
+
+    Returns 0.0 when there are fewer than two finite Sharpes, which is the honest answer for a
+    single configuration: with one trial there is nothing to correct for.
+    """
+    values = [s.recent.sharpe for s in scores if s.recent.sharpe == s.recent.sharpe]
+    if len(values) < 2:
+        return 0.0
+    return st.variance(values)
 
 
 def attribute_by_hold(trades: Sequence) -> dict[tuple[int, int], float]:
@@ -351,6 +372,21 @@ class CandidateScore:
     worst_case: WorstCase | None = None
     economics: Economics | None = None
     deciding: str = "recent"
+    #: The deflation's own inputs, kept so the report can say whether it did anything. Defaults
+    #: preserve every existing construction.
+    n_trials: int = 1
+    variance_of_sharpe: float = 0.0
+
+    @property
+    def deflation_inert(self) -> bool:
+        """True when a trial count was declared but the arithmetic cancels it.
+
+        `E[max SR]` is proportional to `sqrt(variance_of_sharpe)`, so a zero variance makes the
+        benchmark zero for **any** trial count. The declared number then changes no verdict while
+        looking like a correction — the "a parameter accepted and ignored" failure, which is why
+        this is reported rather than left to the reader to infer.
+        """
+        return self.n_trials > 1 and self.variance_of_sharpe <= 0
 
     @property
     def passes(self) -> bool:
@@ -404,6 +440,12 @@ class CandidateScore:
         if self.decay is not None and self.decay < 0 and self.full.net > 0 > self.recent.net:
             lines.append("    NOTE: profitable over the full sample and losing recently — "
                          "the D-056 signature")
+        if self.deflation_inert:
+            lines.append(
+                f"    NOTE: {self.n_trials} trials declared but variance_of_sharpe=0, so the "
+                f"deflation is INERT — the figure above is a plain PSR against zero, not a "
+                f"selection-corrected Sharpe. Either no variance was supplied, or fewer than two "
+                f"variants produced a finite Sharpe to take it from.")
         return "\n".join(lines)
 
 
@@ -427,7 +469,9 @@ def score_candidate(
     ordered = sorted(trades, key=lambda t: t.exit_time)
     if not ordered:
         empty = WindowScore(label="empty")
-        return CandidateScore(label=label, full=empty, recent=empty)
+        return CandidateScore(label=label, full=empty, recent=empty,
+                              n_trials=int(n_trials),
+                              variance_of_sharpe=float(variance_of_sharpe))
 
     latest = now or ordered[-1].exit_time
     cutoff = latest - timedelta(days=int(recent_years * 365.25))
@@ -479,4 +523,6 @@ def score_candidate(
         recent=build(f"recent {recent_years:g}y", window_trades),
         worst_case=worst,
         economics=economics,
+        n_trials=int(n_trials),
+        variance_of_sharpe=float(variance_of_sharpe),
     )

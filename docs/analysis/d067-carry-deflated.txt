@@ -1,0 +1,70 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on D1
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 6000 D1 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  trial variance of the deciding-window Sharpes: 0.28448 (0 would make the deflation inert)
+
+  carry, monthly
+    full       fail  trades    66  net   2707.23  months+ 199/259  DD  89.1%  DSR  0.000
+    recent 5y  fail  trades    14  net   2481.18  months+ 121/125  DD  12.3%  DSR  0.997   <- decides
+    worst case 89.1% at the tested size, which BREACHES the 10% halt; re-test at 0.11x (account ~15,143) — extrapolated net there +278.54
+    economics: +1.48%/yr on 15,143 over 10.3y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 12.3% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.11x and judge it on its own evidence
+    rejected: +1.48%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  carry, daily
+    full       fail  trades    64  net   2813.44  months+ 212/260  DD  78.0%  DSR  0.000
+    recent 5y  fail  trades    14  net   2797.92  months+ 209/215  DD  11.4%  DSR  0.770   <- decides
+    worst case 78.0% at the tested size, which BREACHES the 10% halt; re-test at 0.13x (account ~13,262) — extrapolated net there +358.64
+    economics: +1.87%/yr on 13,262 over 10.3y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 11.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.770 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.13x and judge it on its own evidence
+    rejected: +1.87%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  carry, no deadband
+    full       fail  trades    66  net   2707.23  months+ 199/259  DD  89.1%  DSR  0.000
+    recent 5y  fail  trades    14  net   2481.18  months+ 121/125  DD  12.3%  DSR  0.997   <- decides
+    worst case 89.1% at the tested size, which BREACHES the 10% halt; re-test at 0.11x (account ~15,143) — extrapolated net there +278.54
+    economics: +1.48%/yr on 15,143 over 10.3y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 12.3% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.11x and judge it on its own evidence
+    rejected: +1.48%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  carry, deadband 0.5
+    full       fail  trades    18  net   1098.03  months+ 168/258  DD  27.5%  DSR  0.001
+    recent 5y  PASS  trades     4  net    959.41  months+ 122/125  DD   2.5%  DSR  1.000   <- decides
+    worst case 27.5% at the tested size, which BREACHES the 10% halt; re-test at 0.36x (account ~4,673) — extrapolated net there +349.04
+    economics: +1.82%/yr on 4,673 over 10.3y vs a 9.00% hurdle — NOT worth it
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.36x and judge it on its own evidence
+    rejected: +1.82%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  carry, tight stop
+    full       fail  trades   129  net   2499.57  months+ 189/259  DD  98.0%  DSR  0.000
+    recent 5y  fail  trades    25  net   2355.45  months+ 108/124  DD  14.7%  DSR  0.985   <- decides
+    worst case 98.0% at the tested size, which BREACHES the 10% halt; re-test at 0.10x (account ~16,666) — extrapolated net there +240.26
+    economics: +1.31%/yr on 16,666 over 10.2y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 14.7% breaches the 10% halt
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.10x and judge it on its own evidence
+    rejected: +1.31%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  carry, wide stop
+    full       fail  trades    28  net   3109.82  months+ 224/259  DD  45.7%  DSR  0.400
+    recent 5y  PASS  trades     7  net   2811.54  months+ 214/217  DD   4.5%  DSR  1.000   <- decides
+    worst case 45.7% at the tested size, which BREACHES the 10% halt; re-test at 0.22x (account ~7,777) — extrapolated net there +614.60
+    economics: +3.08%/yr on 7,777 over 10.2y vs a 9.00% hurdle — NOT worth it
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.22x and judge it on its own evidence
+    rejected: +3.08%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+====================================================================================================
+  NO VARIANT PASSES the deciding window. 6 tried.
+  Remember what a carry failure looks like: positive in most months and still
+  rejected, because one crash outweighs the drip. Check the DD column.
+
+generated 2026-11-20 09:37:13 UTC

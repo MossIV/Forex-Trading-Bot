@@ -4125,6 +4125,14 @@ resolution problem again (D-051), now at the level of a single family rather tha
 
 ### The account answer, from two independent directions
 
+> ⚠️ **SUPERSEDED IN PART — see D-068.** These figures are **carry-specific**, and two of the three
+> routes below resolve to the same arithmetic at **266–300 pips** (carry's *tight* stop) even though
+> the paragraph above states carry's stops as **400–600 pips**, which the identical formula puts at
+> **14,550–21,826 NZD** at today's rate. They were also computed at **0.16 NZD per pip** (an NZD/USD
+> of ~1.6), where the table now reads **0.1819** (1.8188) — 14% higher on every requirement. The
+> shape of the conclusion survives; **use D-068's per-pair table for the number.** Kept unaltered
+> below because it shows how the reasoning went.
+
 | method | requirement |
 |---|---|
 | worst-case gate at flat lots (D-062) | ~8,462 |
@@ -4413,4 +4421,224 @@ attributed to either.**
 
 The layer was built and unused, and wiring it in changes a run materially — in the direction of
 "less destructive", never toward "tradeable". The family still fails every gate on every window.
+
+---
+
+## D-067 — The deflated Sharpe was never deflated, the rebalance schedule followed the cache, and three smaller labels that named the wrong thing
+
+**Date:** 2026-11-20
+**Status:** Accepted. Four defects fixed, one of them in the *method* rather than in a strategy.
+No candidate verdict changes, and the reason it does not is recorded below rather than assumed.
+
+### 1. The deflated Sharpe was a plain PSR, and the trial count was decoration
+
+`score_candidate` takes `n_trials` and `variance_of_sharpe`, and every search script passed the
+first and not the second. The benchmark is
+
+    E[max SR] = sqrt(Var(SR_trials)) * ( (1-g)*Z^-1(1 - 1/N) + g*Z^-1(1 - 1/(N*e)) )
+
+so at `variance_of_sharpe = 0` it is **exactly zero for any N**. Measured directly:
+
+| | n = 1 | n = 7 | n = 50 | n = 500 |
+|---|---|---|---|---|
+| variance 0.0 | 0.8919 | 0.8919 | 0.8919 | 0.8919 |
+| variance 0.01 | 0.8919 | 0.6477 | 0.4322 | 0.2576 |
+
+So the "deflated Sharpe" every search reported was a probabilistic Sharpe against zero, and the
+number of trials — the one input that exists to correct for selection — did nothing. The ledger
+and harness path (`validate_strategies.py` → `harness.py`) always passed the variance; the
+**scripts did not**, and the DSRs quoted in D-061 and D-064 came from `carry_search.py`.
+
+**Fixed, and then exercised rather than recommended.** `variance_of_trial_sharpes(scores)` takes
+the variance of the variants' deciding-window Sharpes, `carry_search` and `xsmom_search` now score
+in two passes (once to learn the dispersion, once to correct for it) and print the variance they
+used, and `CandidateScore.report()` **says so when the deflation is inert** — the label is on the
+number, not in a footnote.
+
+**The consequence is smaller than it looked, and that is the honest finding.** Re-running the
+D-061 setup with a live variance of **0.28448**:
+
+| variant | recent DSR, undeflated (D-061) | recent DSR, live variance |
+|---|---|---|
+| carry, monthly | 0.995 | **0.997** |
+| carry, daily | 0.990 | 0.770 |
+| carry, deadband 0.5 | 0.963 | 1.000 |
+| carry, tight stop | 0.927 | 0.985 |
+| carry, wide stop | 0.977 | 1.000 |
+
+Raw: `docs/analysis/d067-carry-deflated.txt`. **The correction is now live and the verdicts do not
+move**, because these variants' recent-window per-period Sharpes are large relative to the
+dispersion between trials. The defect was real — the method was not doing what its name said — and
+the practical consequence for this family is small. Reporting only the first half would have been
+a more dramatic entry and a less true one.
+
+### 2. `--gate` with a D1 execution was self-defeating, and seasonally biased
+
+Every D1 bar is stamped at NY 17:00, which *is* the broker's swap time, so `R-4.4` refuses the
+order — D-059 recorded this ("R-4.4 cannot be applied to D1 at all"). Measured on a real run: **67
+refusals, 66 of them `rollover_window`**. And because the window is a fixed 21:00 UTC while the
+stamp moves with US DST, what it actually admits is a *seasonal* subset:
+
+| months | refused by the window | admitted |
+|---|---|---|
+| Dec, Jan, Feb | 40, 46, 41 | **0, 0, 0** |
+| Apr – Sep | 0 | 34–46 |
+| Mar / Nov (DST edges) | 12 / 40 | 31 / 2 |
+
+So a gated D1 run trades only while New York is on EDT. `xsmom_search.py` now **refuses that
+combination** (exit 2, with the reason) and defaults to H4 fills with D1 signals — the same
+signal/fill decoupling the carry work uses.
+
+### 3. The rebalance schedule was a property of the data window
+
+All three rebalancing strategies used `len(history) % rebalance_days`, so which bars rebalanced
+depended on where the cached series started: re-fetching history or slicing a different `--bars`
+window moved every rebalance date and therefore every trade. Reproducible for one cache, not
+reproducible in principle. The rule now lives once in **`strategies/schedule.py`**, with two named
+anchors:
+
+- `calendar` — the trading-day ordinal (rolling at 17:00 New York), so the schedule is the same
+  set of dates whatever window is replayed. **`cross_sectional` uses this.**
+- `bars` — the old count-from-the-series-start rule. `carry` and `tsmom` still pass it, **and not
+  because it is better**: their published numbers were produced under it, and switching them moves
+  every rebalance bar. Unifying them is a separate, results-changing decision.
+
+`tests/test_schedule.py` demonstrates the window-dependence (same dates, two windows, different
+rebalance days) rather than asserting it, and asserts the calendar rule cannot see the bar count.
+The search labels changed from "monthly" to `21d` at the same time: 21 calendar days is not a
+month (a month averages 30.4), and the old label named neither the rule nor its anchor.
+
+### 4. Three smaller things that named the wrong thing
+
+- `Signal.metadata["rank_of"]` held **the size of the universe**, not the symbol's rank — and the
+  test pinned the misnomer (`== 4` for a four-pair book). Now `rank` (1 = weakest) and `universe`.
+- `min_spread` was named for transaction cost and justified as detecting "a ranking of noise". It
+  measures the **dispersion between the extremes**, which a volatile trendless book produces just
+  as readily. Renamed `min_dispersion`, and the docstring now says what it cannot detect — with a
+  test asserting that a big dispersion is taken whatever its cause.
+- `min_spread`/`min_carry_pips` style floors that reject nothing: measured, **"12mo 2v2 21d" and
+  "12mo 2v2 21d disp 2%" are byte-identical** on this universe, and so are "carry, monthly" and
+  "carry, no deadband" (fingerprint check, `docs/analysis/d067-carry-duplicate-check.txt`; the
+  full-sample carry log shows the same thing as identical trade counts and nets). Both searches now
+  fingerprint every variant and **report duplicates explicitly**, because a lever that changed
+  nothing is a finding, and identical columns make a winner's rank degenerate in any selection
+  statistic.
+
+### What was measured with the gate, and what it shows
+
+`xsmom_search.py`, seven variants, 25,000 NZD, **both arms risk-sized at 0.5%** so the only
+difference is the vetoes (D-066's confounded-comparison rule). Raw:
+`docs/analysis/d067-xsmom-gate-{off,on}.txt`. (Those two logs predate the duplicate-report block
+added later in this pass, so re-running the same command prints one extra `DUPLICATE
+CONFIGURATIONS` line and no different numbers.)
+
+| | gate OFF | gate ON |
+|---|---|---|
+| trades per variant | 28 – 67 | 28 – 67 |
+| net range | −1,228 … −2,044 | −1,228 … −2,044 |
+| entries judged | 0 (not wired) | 973 |
+| refusals | — | **628** (623 sizing, 5 spread) |
+| worst case | inside the halt, all seven | inside the halt, all seven |
+| DSR | 0.000, all seven | 0.000, all seven |
+| passes | **0 of 7** | **0 of 7** |
+
+**The gate refused 628 entries and changed almost no trade**, because 623 of those refusals are
+the sizer refusing exactly what it already refused in the other arm — the same "sizing dominates"
+result D-066 found on carry. The five spread refusals moved two variants' nets by pennies, and one
+of them *worsened* by 68 NZD (refusing a wide-spread entry removed a trade that would have paid).
+So on this family the layer's non-sizing vetoes are again nearly inert, and the honest reading is
+that **the account-size arithmetic is the binding constraint, not the risk rules**.
+
+That arithmetic is now printed rather than discovered later — the feasibility table at the top of
+the run shows the same pairs **REFUSED at both 1,700 and 3,400** and expressible only at ~25,000:
+
+| pair | ATR | stop | loss/lot | implied at 1,700 | at 3,400 | at 25,000 |
+|---|---|---|---|---|---|---|
+| EURUSD | 66 pips | 399 pips | 7,248 NZD | REFUSED | REFUSED | 0.02 lots |
+| EURJPY | 135 | 808 | 9,237 | REFUSED | REFUSED | 0.01 |
+| USDJPY | 105 | 629 | 7,192 | REFUSED | REFUSED | 0.02 |
+
+The default balance is now D-013's live 3,400 (not an invented 5,000), a fixed-lot run says in its
+own output that its sizes transfer to nothing, and `--sizing` exists on this script so two arms
+can be compared at the same sizing.
+
+> **Correction (D-068): "~25,000" above is not the requirement — it was the balance this run was
+> launched at.** The requirement is per pair and the run now prints it: **EURJPY needs 18,523 NZD**
+> at 0.5% risk (9,262 at 1.0%), EURUSD 14,494. The sentence should have read "expressible on the
+> balance this run chose", not "expressible only at ~25,000".
+
+### The honest summary
+
+Four defects, one of them in the measurement method, and the family's answer is unchanged: seven
+variants, seven losses, no variant passes, DSR 0.000. The most useful output of this pass is not
+a number — it is that the deflation now *is* a deflation (and moves little), the gate/dataset
+interaction is refused instead of silently seasoning a sample, and the rebalance schedule no
+longer depends on which cache happens to be on disk.
+
+---
+
+## D-068 — The account requirement is per pair, and both published figures were loose
+
+**Date:** 2026-11-20
+**Status:** Accepted. Supersedes **D-067's "~25,000"** and **D-063's "~9,000–12,000"** as the
+figure to use. Both wrong entries are kept with a banner, per the rule that a decision record is
+corrected by superseding it.
+
+### The question
+
+D-063/D-065 concluded the account needs **~9,000–12,000 NZD** and ran everything at 9,600. D-067
+then wrote that the cross-sectional family is "expressible only at **~25,000**". Both cannot be the
+requirement, and the answer is that **neither was**.
+
+### The arithmetic, once
+
+A stop is expressible when the **minimum lot's** loss at that stop fits inside the risk band:
+
+    min equity = min_lots x loss_per_lot / risk_fraction
+
+`loss_per_lot` is the strategy's own stop distance in pips times the pip value of a full lot, in
+NZD. The requirement therefore depends on the **strategy's stop distances**, which are a property
+of the family — not of the account, and not of the balance a run was launched at.
+
+### What each family actually needs
+
+Measured by `xsmom_search.py`'s feasibility table (now printed on every run), 0.5% risk, 0.01-lot
+minimum, NZD/USD **1.8188**:
+
+| family | stop | binding pair | needs at 0.5% | at 1.0% |
+|---|---|---|---|---|
+| **xsmom** | 6 x ATR, D1 | EURJPY 808 pips | **18,523** | 9,262 |
+| xsmom | | EURUSD 399 pips | 14,494 | 7,247 |
+| xsmom | | USDCAD 382 pips | 9,699 | 4,850 |
+| **carry** | 3 x ATR (tight) ≈ 300 pips | any USD-quoted | 10,913 | 5,456 |
+| carry | 6 x ATR ≈ 400 pips | any USD-quoted | **14,550** | 7,275 |
+| carry | 10 x ATR (wide) ≈ 600 pips | any USD-quoted | 21,826 | 10,913 |
+
+At today's rate a **USD-quoted** pair costs **0.1819 NZD per pip per 0.01 lot**; the older figure
+used **0.16** (an NZD/USD of ~1.6), so every requirement computed then is **~14% low** in NZD.
+
+### What was wrong with each figure
+
+- **D-067's "~25,000"** was the balance the A/B run was *launched* at, presented as if it were the
+  requirement. The requirement for the same family is **18,523** (binding pair, 0.5%) — 35% lower —
+  and **9,262** at the top of the permitted band.
+- **D-063's "~9,000–12,000"** is carry-specific and its **three routes are not independent**: the
+  "worst-case gate at flat lots" and "risk budget against carry's stop distances" both reduce to the
+  same formula at **266–300 pips**, which is carry's *tight* (3 x ATR) variant — while the paragraph
+  directly above them states carry's stops are **400–600 pips**. At 400–600 pips the identical
+  formula gives **14,550–21,826 NZD**. So the headline both understates the default family's
+  requirement and rests on two routes that are one route, twice, at the wrong stop distance.
+- **The stated risk band was also not held fixed**: 1.0% risk halves every number above, and no
+  entry said which end of the band its figure assumed.
+
+### What changes
+
+- **Use the per-pair table**, not a single headline. `xsmom_search.py` prints the requirement beside
+  the implied sizes on every run, and names the binding pair, because a requirement and a run's
+  balance are different facts and conflating them is exactly this error.
+- **State the risk fraction with any requirement.** "9,000" is meaningless without "at 0.5%".
+- **D-063's account conclusion survives in shape** — a small retail account cannot express D1
+  stop distances, and the account, not the idea, is the binding constraint. It is the *number* that
+  moves, and it moves to **~10,900–18,500 NZD** depending on the family and the risk fraction
+  chosen, rather than a flat "9,000–12,000".
 

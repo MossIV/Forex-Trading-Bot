@@ -1,0 +1,60 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+CARRY — hold the paid side, signal on D1, fill on H4
+====================================================================================================
+  ecn_standard, 0.01 lots, 6 pairs, 300 H4 bars
+  measured spreads (the store now reads), R-4.4 NOT applied to D1 entries
+  windows: full sample AND the last 5 years — the RECENT one decides
+
+  trial variance of the deciding-window Sharpes: 0.08683 (0 would make the deflation inert)
+  DUPLICATE CONFIGURATIONS — identical trades, so the lever did nothing:
+    carry, monthly == carry, no deadband
+
+  carry, monthly
+    full       fail  trades     4  net     41.85  months+   3/3    DD   5.7%  DSR  0.950
+    recent 5y  fail  trades     4  net     41.85  months+   3/3    DD   5.7%  DSR  0.950   <- decides
+    worst case 5.7% — inside the 10% halt at the tested size
+    economics: +19.44%/yr on 1,700 over 0.1y vs a 9.00% hurdle — worth it
+    rejected: deflated Sharpe 0.950 < 0.95
+
+  carry, daily
+    full       fail  trades     4  net      5.77  months+   3/3    DD   4.2%  DSR    nan
+    recent 5y  fail  trades     4  net      5.77  months+   3/3    DD   4.2%  DSR    nan   <- decides
+    worst case 4.2% — inside the 10% halt at the tested size
+    economics: +1.95%/yr on 1,700 over 0.2y vs a 9.00% hurdle — NOT worth it
+    rejected: deflated Sharpe undefined
+    rejected: +1.95%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  carry, no deadband
+    full       fail  trades     4  net     41.85  months+   3/3    DD   5.7%  DSR  0.950
+    recent 5y  fail  trades     4  net     41.85  months+   3/3    DD   5.7%  DSR  0.950   <- decides
+    worst case 5.7% — inside the 10% halt at the tested size
+    economics: +19.44%/yr on 1,700 over 0.1y vs a 9.00% hurdle — worth it
+    rejected: deflated Sharpe 0.950 < 0.95
+
+  carry, deadband 0.5
+    full       fail  trades     1  net     27.35  months+   2/2    DD   0.0%  DSR    nan
+    recent 5y  fail  trades     1  net     27.35  months+   2/2    DD   0.0%  DSR    nan   <- decides
+    worst case 0.0% — inside the 10% halt at the tested size
+    economics: +14.89%/yr on 1,700 over 0.1y vs a 9.00% hurdle — worth it
+    rejected: deflated Sharpe undefined
+
+  carry, tight stop
+    full       fail  trades     5  net     45.07  months+   3/3    DD   5.5%  DSR  0.929
+    recent 5y  fail  trades     5  net     45.07  months+   3/3    DD   5.5%  DSR  0.929   <- decides
+    worst case 5.5% — inside the 10% halt at the tested size
+    economics: +21.06%/yr on 1,700 over 0.1y vs a 9.00% hurdle — worth it
+    rejected: deflated Sharpe 0.929 < 0.95
+
+  carry, wide stop
+    full       PASS  trades     4  net     44.23  months+   3/3    DD   5.5%  DSR  0.960
+    recent 5y  PASS  trades     4  net     44.23  months+   3/3    DD   5.5%  DSR  0.960   <- decides
+    worst case 5.5% — inside the 10% halt at the tested size
+    economics: +21.59%/yr on 1,700 over 0.1y vs a 9.00% hurdle — worth it
+
+====================================================================================================
+  1 of 6 PASS on the deciding window:
+    carry, wide stop: recent net +44.23, months+ 3/3, DSR 0.960
+
+generated 2026-11-20 09:43:17 UTC

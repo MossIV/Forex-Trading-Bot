@@ -14,6 +14,7 @@ visible rather than silent.
 from __future__ import annotations
 
 import sqlite3
+import statistics
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -23,8 +24,11 @@ from costs.measured_spread import MeasuredSpreadLookup
 from validation.scoring import (
     DEFLATED_SHARPE_BAR,
     SOFT_HALT,
+    CandidateScore,
+    WindowScore,
     drawdown_fraction,
     score_candidate,
+    variance_of_trial_sharpes,
 )
 
 UTC = timezone.utc
@@ -434,6 +438,70 @@ class TestRefusals:
     def test_every_failure_is_named(self):
         score = score_candidate("empty", [], BALANCE)
         assert score.recent.failures(), "an empty score must explain itself"
+
+
+def noisy(months: int = 60) -> list[FakeTrade]:
+    """Alternating small wins and losses: a modest per-period Sharpe with a real variance.
+
+    Deliberately not a level series (zero variance gives an undefined Sharpe) and deliberately
+    not a strongly trending one (a Sharpe of ~3 saturates the ratio at 1.0 whatever the
+    benchmark, making the deflation invisible and the test vacuous). Here the Sharpe is about
+    0.05 per month, so the correction has room to bite.
+    """
+    base = datetime(2015, 1, 1, tzinfo=UTC)
+    return [FakeTrade(net=+5.25 if index % 2 else -4.75,
+                      exit_time=base + timedelta(days=31 * index))
+            for index in range(months)]
+
+
+class TestTheDeflationIsLive:
+    """**A declared trial count that corrects for nothing is the defect (D-067).**
+
+    ``E[max SR]`` is proportional to ``sqrt(variance_of_sharpe)``, so a zero variance makes the
+    benchmark zero for *any* trial count: ``n_trials`` changes no verdict while reading as a
+    correction. Every search script was in that state — declared trials, no variance — so the
+    numbers they called "deflated Sharpe" were plain PSRs against zero.
+    """
+
+    def test_the_variance_comes_from_the_trials_recent_sharpes(self):
+        quiet = CandidateScore("quiet", WindowScore("full"), WindowScore("r", sharpe=0.05))
+        loud = CandidateScore("loud", WindowScore("full"), WindowScore("r", sharpe=0.15))
+        assert variance_of_trial_sharpes([quiet, loud]) == \
+            pytest.approx(statistics.variance([0.05, 0.15]))
+
+    def test_one_trial_has_nothing_to_correct_for(self):
+        only = CandidateScore("only", WindowScore("full"), WindowScore("r", sharpe=0.05))
+        assert variance_of_trial_sharpes([only]) == 0.0
+        assert variance_of_trial_sharpes([]) == 0.0
+
+    def test_an_undefined_sharpe_is_not_a_variance(self):
+        finite = CandidateScore("f", WindowScore("full"), WindowScore("r", sharpe=0.05))
+        undefined = CandidateScore("u", WindowScore("full"),
+                                   WindowScore("r", sharpe=float("nan")))
+        assert variance_of_trial_sharpes([finite, undefined]) == 0.0
+
+    def test_declaring_trials_without_a_variance_is_reported_as_inert(self):
+        trades = month_trades("2015-01-01", 60, per_month=+8.0)
+        score = score_candidate("inert", trades, BALANCE, n_trials=7)
+        assert score.deflation_inert
+        assert "INERT" in score.report(), "the report must say the correction did nothing"
+
+    def test_a_single_trial_is_not_inert_it_is_just_undeclared(self):
+        trades = month_trades("2015-01-01", 60, per_month=+8.0)
+        assert not score_candidate("one", trades, BALANCE, n_trials=1).deflation_inert
+
+    def test_supplying_the_variance_makes_it_live_and_lowers_the_number(self):
+        """The measurement that makes the point: same trades, same declared trials, one number
+        that corrects for selection and one that does not."""
+        trades = noisy()
+        inert = score_candidate("inert", trades, BALANCE, n_trials=7)
+        live = score_candidate("live", trades, BALANCE, n_trials=7, variance_of_sharpe=0.01)
+
+        assert inert.deflation_inert and not live.deflation_inert
+        assert 0.0 < inert.recent.deflated_sharpe < 1.0, \
+            "premise: the undeflated figure must be off both rails or the comparison is vacuous"
+        assert live.recent.deflated_sharpe < inert.recent.deflated_sharpe, \
+            "a real variance must deflate the figure, or the correction is still inert"
 
 
 class TestDrawdown:
