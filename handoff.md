@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 926 tests passing, 65 decisions (D-001…D-065). `docs/DEV_STATE.md`
+**Current state:** `main`, 958 tests passing, 66 decisions (D-001…D-066). `docs/DEV_STATE.md`
 is **stale** (last updated at D-049) and describes a phase structure the project has since moved
 past. Trust `DECISIONS.md` and this file over it.
 
@@ -56,6 +56,16 @@ the pipe returns 0 and the exit code is lost, which has already let a red suite 
 - **No credentials in any output, ever.** Not the FIX password, not the client secret, not the
   access or refresh token, not an account identifier. Raw protocol dumps go to gitignored files
   only. The `.env` is gitignored and its values must never be echoed — not even a prefix.
+- **The risk layer is wired in through `risk/gate.py`, and it is inert unless a run asks for it**
+  (D-066). `run_backtest(..., gate=...)` is opt-in, and `scripts/risk_gate_impact.py` is the
+  measurement. Published drawdowns before D-066 were produced with **no halt in force** — 79.2%
+  became 42.0% on the same family once the layer ran. Do not read a pre-D-066 drawdown as
+  something an account could have travelled.
+- **The engine replays one symbol at a time**, so every risk number is per symbol. Correlated
+  heat and the cross-symbol position count **cannot bind** until the replay is time-interleaved;
+  do not report them as enforced. Any comparison that changes **two** things at once — sizing
+  *and* the vetoes, say — attributes nothing; D-066 keeps one such comparison as the worked
+  example of that trap.
 
 ## The traps
 

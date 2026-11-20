@@ -1,0 +1,55 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+RISK GATE IMPACT — one configuration, with and without the Phase-5 risk layer
+====================================================================================================
+  ma_crossover, signal on H4, fill on H4, 6 pairs, 8508 bars
+  account 9,600 NZD, risk 0.50%/trade, preset ecn_standard
+  gate-OFF arm sizes by: fixed (0.01 lots)
+  spread: MEASURED profile attached — the spread veto can fire.
+  per symbol: the halt is that symbol's equity path, not the account's; the
+  book-cumulative rules (correlated heat, cross-symbol count) cannot bind at all.
+
+----------------------------------------------------------------------------------------------------
+  gate OFF (existing path)
+  gate OFF (existing path)
+    full       fail  trades  2135  net  -1158.25  months+  33/67   DD  15.4%  DSR  0.035
+    recent 5y  fail  trades  1913  net   -850.38  months+  32/61   DD  13.3%  DSR  0.086   <- decides
+    worst case 15.4% at the tested size, which BREACHES the 10% halt; re-test at 0.65x (account ~14,762) — extrapolated net there -553.00
+    economics: -1.18%/yr on 14,762 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 13.3% breaches the 10% halt
+    rejected: deflated Sharpe 0.086 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.65x and judge it on its own evidence
+    rejected: -1.18%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    entries judged by the gate: 0 (gate not wired)
+
+----------------------------------------------------------------------------------------------------
+  gate ON
+  gate ON
+    full       fail  trades  1253  net  -3382.59  months+  30/67   DD  42.0%  DSR  0.027
+    recent 5y  fail  trades  1064  net  -2430.34  months+  29/61   DD  35.2%  DSR  0.064   <- decides
+    worst case 42.0% at the tested size, which BREACHES the 10% halt; re-test at 0.24x (account ~40,368) — extrapolated net there -577.97
+    economics: -1.24%/yr on 40,368 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 29/61 periods
+    rejected: drawdown 35.2% breaches the 10% halt
+    rejected: deflated Sharpe 0.064 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.24x and judge it on its own evidence
+    rejected: -1.24%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    entries judged by the gate: 2135, refused 882
+        631  kill_switch
+        250  spread_too_wide
+          1  sizing_refused
+
+====================================================================================================
+  THE DIFFERENCE
+    trades      2135  ->  1253   (-882)
+    full net    -1158.25  ->  -3382.59   (-2224.34)
+    recent       -850.38  ->  -2430.34   (-1579.96)
+    full DD        15.4%  ->  42.0%      (+26.7%)
+    passes         False  ->  False     
+
+  A smaller, calmer number is not automatically a better one, and a larger one is
+  not automatically a worse one: the gate is removing trades the live system could
+  not have taken. Read the veto breakdown above, not the net alone.
+
+generated 2026-11-18 09:55:46 UTC

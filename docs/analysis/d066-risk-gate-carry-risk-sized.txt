@@ -1,0 +1,46 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+====================================================================================================
+RISK GATE IMPACT — one configuration, with and without the Phase-5 risk layer
+====================================================================================================
+  carry (monthly), signal on D1, fill on H4, 6 pairs, 8508 bars
+  account 9,600 NZD, risk 0.50%/trade, preset ecn_standard
+  gate-OFF arm sizes by: risk
+  spread: MEASURED profile attached — the spread veto can fire.
+  per symbol: the halt is that symbol's equity path, not the account's; the
+  book-cumulative rules (correlated heat, cross-symbol count) cannot bind at all.
+
+----------------------------------------------------------------------------------------------------
+  gate OFF (existing path)
+  gate OFF (existing path)
+    full       PASS  trades     9  net    277.73  months+  34/41   DD   0.8%  DSR  0.990
+    recent 5y  PASS  trades     9  net    277.73  months+  34/41   DD   0.8%  DSR  0.990   <- decides
+    worst case 0.8% — inside the 10% halt at the tested size
+    economics: +0.52%/yr on 9,600 over 5.5y vs a 9.00% hurdle — NOT worth it
+    rejected: +0.52%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    entries judged by the gate: 0 (gate not wired)
+
+----------------------------------------------------------------------------------------------------
+  gate ON
+  gate ON
+    full       PASS  trades     9  net    277.73  months+  34/41   DD   0.8%  DSR  0.990
+    recent 5y  PASS  trades     9  net    277.73  months+  34/41   DD   0.8%  DSR  0.990   <- decides
+    worst case 0.8% — inside the 10% halt at the tested size
+    economics: +0.52%/yr on 9,600 over 5.5y vs a 9.00% hurdle — NOT worth it
+    rejected: +0.52%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    entries judged by the gate: 1288, refused 1279
+       1279  sizing_refused
+
+====================================================================================================
+  THE DIFFERENCE
+    trades         9  ->  9      (+0)
+    full net      277.73  ->  277.73     (+0.00)
+    recent        277.73  ->  277.73     (+0.00)
+    full DD         0.8%  ->  0.8%       (+0.0%)
+    passes         False  ->  False     
+
+  A smaller, calmer number is not automatically a better one, and a larger one is
+  not automatically a worse one: the gate is removing trades the live system could
+  not have taken. Read the veto breakdown above, not the net alone.
+
+generated 2026-11-18 09:53:39 UTC

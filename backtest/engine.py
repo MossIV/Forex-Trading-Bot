@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from core.contracts import Candle, Direction, Signal, Timeframe
 from core.timeframe_context import HigherTimeframeSeries, closes_at
@@ -42,6 +42,7 @@ __all__ = [
     "BacktestResult",
     "run_backtest",
     "FixedLotSizing",
+    "RiskGateProtocol",
 ]
 
 #: A gap longer than this is an archive hole or a holiday, not a market move. Trades
@@ -159,6 +160,11 @@ class BacktestResult:
     deferred_expired: int = 0
     #: Positions closed by an opposite signal (``exit_on_reverse``).
     reversals: int = 0
+    #: Entries the risk gate judged, and how many it refused **by reason**. A run that trades
+    #: less because of a veto is only explicable if it says which veto — "fewer trades" is not
+    #: a finding, and an unlabelled refusal is indistinguishable from a bug.
+    gate_checks: int = 0
+    gate_vetoes: dict[str, int] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ #
     # Metrics
@@ -203,6 +209,28 @@ class BacktestResult:
 Sizing = Callable[[Signal, Candle, SymbolCosts, float], float]
 
 
+class RiskGateProtocol(Protocol):
+    """What a risk gate must provide (see ``risk/gate.py``).
+
+    Declared structurally on purpose: the engine calls the risk layer by duck type, so
+    `backtest/` never imports `risk/`. The gate owns sizing **and** the vetoes, because a
+    refusal is a refusal — whether it came from the risk budget, the kill switch or the
+    rollover window is the gate's business, and the engine only needs the verdict.
+    """
+
+    def evaluate(self, *, symbol: str, direction: Direction, entry_price: float,
+                 stop_price: float | None, when: datetime, equity: float,
+                 costs: SymbolCosts, history: Sequence[Candle] = ...,
+                 previous_bar: datetime | None = ...) -> Any: ...
+
+    def position_opened(self, symbol: str, direction: str, lots: float,
+                        risk_amount: float) -> None: ...
+
+    def position_closed(self, symbol: str, equity: float) -> None: ...
+
+    def equity_changed(self, equity: float) -> None: ...
+
+
 def FixedLotSizing(lots: float) -> Sizing:      # noqa: N802 — reads as a constructor
     """The Phase 3 placeholder: every trade is the same size."""
     def sizing(signal: Signal, candle: Candle, costs: SymbolCosts, equity: float) -> float:
@@ -244,6 +272,7 @@ def run_backtest(
     sizing: Sizing | None = None,
     fx: FxRates | None = None,
     signal_bars_by_symbol: Mapping[str, Sequence[Candle]] | None = None,
+    gate: "RiskGateProtocol | None" = None,
 ) -> BacktestResult:
     """Replay bars and simulate fills. One position per symbol at a time.
 
@@ -257,12 +286,21 @@ def run_backtest(
     the rollover, so entering at a D1 close means entering at the worst spread of the day; and
     the *next* D1 bar opens at that same instant, so no reordering of D1 bars avoids it. The
     only way to a sane entry moment is to execute on a shorter bar, which is what this does.
+
+    **``gate`` is the Phase-5 risk layer's seat**, and it is **OFF by default** so every
+    existing result stays reproducible. When supplied, every candidate entry is judged by it
+    (sizing *and* the vetoes) and refusals are counted by reason in
+    :attr:`BacktestResult.gate_vetoes`; the gate is also told what the book did, so its
+    position and equity state stay true. One symbol is replayed at a time, so the book-cumulative
+    rules (correlated heat, the cross-symbol position count) cannot bind here — see `risk/gate.py`.
     """
     config = config or BacktestConfig()
     sizing = sizing or FixedLotSizing(config.fixed_lots)
     fx = fx or costs.fx
     result = BacktestResult(preset=costs.preset.name)
     balance = config.initial_balance
+    if gate is not None:
+        gate.equity_changed(balance)
 
     for symbol in sorted(candles_by_symbol):
         bars = list(candles_by_symbol[symbol])
@@ -308,6 +346,22 @@ def run_backtest(
         pending_signal = None
         pending_age = 0
 
+        def settle(exit_mid: float, reason: str, exit_bar: Candle) -> None:
+            """Close the open trade, move the balance, and tell the gate the book changed.
+
+            One place rather than four, because the gate's book state has to be updated on
+            **every** exit path — stop, target, time, reversal, end of series. A hook attached
+            to three of the four is the shape that makes a heat or position count wrong by an
+            amount nobody can see.
+            """
+            nonlocal balance, open_trade
+            _close_trade(open_trade, exit_bar, exit_mid, reason, costs, fx, result)
+            balance += open_trade["trade"].net
+            result.balance_curve.append((exit_bar.timestamp, balance))
+            open_trade = None
+            if gate is not None:
+                gate.position_closed(symbol, balance)
+
         for index in range(len(bars)):
             bar = bars[index]
             result.bars_replayed += 1
@@ -325,18 +379,12 @@ def run_backtest(
                     # Pessimistic: if BOTH are touched on the same bar, take the stop.
                     reason = "stop" if hit_stop else "target"
                     exit_mid = open_trade["stop_mid"] if hit_stop else open_trade["target_mid"]
-                    _close_trade(open_trade, bar, exit_mid, reason, costs, fx, result)
-                    balance += open_trade["trade"].net
-                    result.balance_curve.append((bar.timestamp, balance))
-                    open_trade = None
+                    settle(exit_mid, reason, bar)
                 elif config.max_hold_bars is not None \
                         and (index - open_trade["entry_index"]) >= config.max_hold_bars:
                     # The time stop. Checked AFTER the price levels so a bar that also
                     # hit a stop or target is still resolved by price.
-                    _close_trade(open_trade, bar, bar.close, "time", costs, fx, result)
-                    balance += open_trade["trade"].net
-                    result.balance_curve.append((bar.timestamp, balance))
-                    open_trade = None
+                    settle(bar.close, "time", bar)
                 elif config.exit_on_reverse and index >= required - 1:
                     # **A trend system has to leave when the trend flips**, and without this
                     # the engine could only exit on price or time — which is why no
@@ -347,10 +395,7 @@ def run_backtest(
                         if fresh:
                             result.signals_seen += len(signals)
                     if signals and _is_reversal(signals[0], open_trade):
-                        _close_trade(open_trade, bar, bar.close, "reverse", costs, fx, result)
-                        balance += open_trade["trade"].net
-                        result.balance_curve.append((bar.timestamp, balance))
-                        open_trade = None
+                        settle(bar.close, "reverse", bar)
                         result.reversals += 1
                         # Falls through: the same signal may open the opposite position,
                         # which is what makes this a flip rather than a flat exit.
@@ -414,14 +459,37 @@ def run_backtest(
                 )
                 continue
 
-            lots = sizing(signal, bar, symbol_costs, balance)
-            if lots <= 0:
-                continue
-
             # The spread is crossed once per round trip, split across the two fills, and
             # each side pays what applied AT THAT MOMENT. Asking for the spread here — rather
             # than at close — is what makes a 21:00 entry pay the rollover spread (D-046).
             entry_spread_pips = costs.spread_pips(symbol, bar.timestamp)
+
+            # ---- the risk layer's verdict, when one is wired in ----------- #
+            risk_amount = 0.0
+            if gate is not None:
+                outcome = gate.evaluate(
+                    symbol=symbol,
+                    direction=signal.direction,
+                    entry_price=bar.close,
+                    stop_price=signal.suggested_sl,
+                    when=bar.timestamp,
+                    equity=balance,
+                    costs=symbol_costs,
+                    history=history,
+                    previous_bar=bars[index - 1].timestamp if index else None,
+                )
+                result.gate_checks += 1
+                if not outcome.approved:
+                    # Counted by reason: a run that trades less must say which veto did it.
+                    result.gate_vetoes[outcome.code] = \
+                        result.gate_vetoes.get(outcome.code, 0) + 1
+                    continue
+                lots, risk_amount = outcome.lots, outcome.risk_amount
+            else:
+                lots = sizing(signal, bar, symbol_costs, balance)
+                if lots <= 0:
+                    continue
+
             half_spread = entry_spread_pips * symbol_costs.pip_size / 2.0
             is_long = signal.direction is Direction.LONG
             entry_fill = bar.close + half_spread if is_long else bar.close - half_spread
@@ -438,13 +506,12 @@ def run_backtest(
                 "half_spread": half_spread,
                 "entry_spread_pips": entry_spread_pips,
             }
+            if gate is not None:
+                gate.position_opened(symbol, signal.direction.value, lots, risk_amount)
 
         # ---- close anything still open at the end of the series ----------- #
         if open_trade is not None and bars:
-            last = bars[-1]
-            _close_trade(open_trade, last, last.close, "end", costs, fx, result)
-            balance += open_trade["trade"].net
-            result.balance_curve.append((last.timestamp, balance))
+            settle(bars[-1].close, "end", bars[-1])
 
     return result
 

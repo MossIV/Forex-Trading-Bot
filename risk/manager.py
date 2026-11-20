@@ -92,6 +92,12 @@ class RiskLimits:
     #: Total correlation-adjusted heat, as a fraction of equity.
     max_heat_fraction: float = 0.02
     max_margin_fraction: float = 0.25          # D-014
+    #: The assumed account leverage, used to turn notional into margin. **One definition,**
+    #: shared with `RiskBudget.leverage` in `risk/sizing.py`: when the two disagreed — this
+    #: layer hardcoded 20.0 while the sizer's was configurable — the sizer would cap at one
+    #: ceiling and the manager would veto against another, so whichever ran first decided the
+    #: outcome and the other was dead code. `test_the_two_margin_ceilings_agree` pins them.
+    leverage: float = 20.0
     max_positions_per_symbol: int = 1
     #: Reject when the live spread exceeds this multiple of its trailing median (R-4.4).
     spread_multiple: float = 2.0
@@ -264,7 +270,7 @@ class RiskManager:
 
         # 7. Margin (D-014).
         notional = entry_price * costs.base_units_per_lot * lots
-        margin = notional * self.account_rate / 20.0
+        margin = notional * self.account_rate / self.limits.leverage
         if equity > 0 and margin > equity * self.limits.max_margin_fraction:
             return Approval(
                 False,
