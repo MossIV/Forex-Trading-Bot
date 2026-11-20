@@ -44,6 +44,13 @@ from strategies.cross_sectional import CrossSectionalMomentum  # noqa: E402
 from strategies.indicators import atr  # noqa: E402
 from validation.scoring import score_candidate, variance_of_trial_sharpes  # noqa: E402
 
+from risk.sizing import RiskBudget  # noqa: E402
+
+#: The broker's minimum lot, taken from the sizing layer rather than written again here. A stop
+#: the account cannot express at this size is REFUSED by the sizer (R-10.15), so the equity at
+#: which it becomes expressible is a property of the account, not of the run.
+MIN_LOTS = RiskBudget().min_lots
+
 #: (label, params). The look-back and the book width are the two real levers; the dispersion
 #: floor is a floor on how far apart the extremes must be (it does NOT detect "no trend").
 #:
@@ -175,19 +182,34 @@ def main() -> int:
     print(f"  deflation: {len(VARIANTS)} trials declared, with the variance of their Sharpes")
 
     print("\n  ACCOUNT-SIZE FEASIBILITY (run before any statistic — R-10.15)")
-    print(f"    {'pair':<9}{'ATR':>9}{'stop':>9}{'loss/lot':>12}   implied size at")
+    print(f"    {'pair':<9}{'ATR':>7}{'stop':>7}{'loss/lot':>11}"
+          f"{'needs equity':>14}   implied size at")
     header = "".join(f"{label:>14}" for _, label in REFERENCE_BALANCES)
-    print(f"    {'':<9}{'pips':>9}{'pips':>9}{'NZD':>12}  {header}{'this run':>14}")
+    print(f"    {'':<9}{'pips':>7}{'pips':>7}{'NZD':>11}{'at ' + f'{args.risk_fraction:.1%}':>14}"
+          f"  {header}{'this run':>14}")
     rows = stop_arithmetic(model, signal_bars, VARIANTS[0][1], args.balance, args.risk_fraction)
+    requirements: list[tuple[float, str]] = []
     for symbol, atr_pips, stop_pips, loss_per_lot, implied in rows:
+        # The equity at which the MINIMUM lot fits inside the risk band. This is the number that
+        # says what account the strategy needs; the implied-size columns say what the balance in
+        # this run happens to support. Conflating the two is how "expressible at 25,000" gets
+        # written down when the requirement is 18,500 (D-068).
+        needs = MIN_LOTS * loss_per_lot / args.risk_fraction
+        requirements.append((needs, symbol))
         cells = ""
         for reference, _ in REFERENCE_BALANCES:
             raw = reference * args.risk_fraction / loss_per_lot
-            cells += f"{'REFUSED' if raw < 0.01 else f'{raw:.2f}':>14}"
-        mine = f"{'REFUSED' if implied < 0.01 else f'{implied:.2f}':>14}"
-        print(f"    {symbol:<9}{atr_pips:>9.0f}{stop_pips:>9.0f}{loss_per_lot:>12,.0f}  "
-              + cells + mine)
-    refused_here = sum(1 for *_, implied in rows if implied < 0.01)
+            cells += f"{'REFUSED' if raw < MIN_LOTS else f'{raw:.2f}':>14}"
+        mine = f"{'REFUSED' if implied < MIN_LOTS else f'{implied:.2f}':>14}"
+        print(f"    {symbol:<9}{atr_pips:>7.0f}{stop_pips:>7.0f}{loss_per_lot:>11,.0f}"
+              f"{needs:>14,.0f}  {cells}{mine}")
+    binding_needs, binding_symbol = max(requirements)
+    print(f"    -> the binding pair is {binding_symbol}: at {args.risk_fraction:.1%} risk the "
+          f"minimum {MIN_LOTS:g} lots needs an account of {binding_needs:,.0f} NZD")
+    print(f"       (a wider risk allowance scales it down: "
+          f"{binding_needs * args.risk_fraction / 0.01:,.0f} NZD at 1.0% risk, the top of the "
+          f"permitted band)")
+    refused_here = sum(1 for *_, implied in rows if implied < MIN_LOTS)
     if refused_here and not args.gate and args.sizing == "fixed":
         print(f"    NOTE: {refused_here} of {len(rows)} pairs cannot be sized on this balance at "
               f"{args.risk_fraction:.2%} risk under")

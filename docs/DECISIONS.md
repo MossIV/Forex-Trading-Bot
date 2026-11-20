@@ -4125,6 +4125,14 @@ resolution problem again (D-051), now at the level of a single family rather tha
 
 ### The account answer, from two independent directions
 
+> ⚠️ **SUPERSEDED IN PART — see D-068.** These figures are **carry-specific**, and two of the three
+> routes below resolve to the same arithmetic at **266–300 pips** (carry's *tight* stop) even though
+> the paragraph above states carry's stops as **400–600 pips**, which the identical formula puts at
+> **14,550–21,826 NZD** at today's rate. They were also computed at **0.16 NZD per pip** (an NZD/USD
+> of ~1.6), where the table now reads **0.1819** (1.8188) — 14% higher on every requirement. The
+> shape of the conclusion survives; **use D-068's per-pair table for the number.** Kept unaltered
+> below because it shows how the reasoning went.
+
 | method | requirement |
 |---|---|
 | worst-case gate at flat lots (D-062) | ~8,462 |
@@ -4554,6 +4562,11 @@ The default balance is now D-013's live 3,400 (not an invented 5,000), a fixed-l
 own output that its sizes transfer to nothing, and `--sizing` exists on this script so two arms
 can be compared at the same sizing.
 
+> **Correction (D-068): "~25,000" above is not the requirement — it was the balance this run was
+> launched at.** The requirement is per pair and the run now prints it: **EURJPY needs 18,523 NZD**
+> at 0.5% risk (9,262 at 1.0%), EURUSD 14,494. The sentence should have read "expressible on the
+> balance this run chose", not "expressible only at ~25,000".
+
 ### The honest summary
 
 Four defects, one of them in the measurement method, and the family's answer is unchanged: seven
@@ -4561,4 +4574,71 @@ variants, seven losses, no variant passes, DSR 0.000. The most useful output of 
 a number — it is that the deflation now *is* a deflation (and moves little), the gate/dataset
 interaction is refused instead of silently seasoning a sample, and the rebalance schedule no
 longer depends on which cache happens to be on disk.
+
+---
+
+## D-068 — The account requirement is per pair, and both published figures were loose
+
+**Date:** 2026-11-20
+**Status:** Accepted. Supersedes **D-067's "~25,000"** and **D-063's "~9,000–12,000"** as the
+figure to use. Both wrong entries are kept with a banner, per the rule that a decision record is
+corrected by superseding it.
+
+### The question
+
+D-063/D-065 concluded the account needs **~9,000–12,000 NZD** and ran everything at 9,600. D-067
+then wrote that the cross-sectional family is "expressible only at **~25,000**". Both cannot be the
+requirement, and the answer is that **neither was**.
+
+### The arithmetic, once
+
+A stop is expressible when the **minimum lot's** loss at that stop fits inside the risk band:
+
+    min equity = min_lots x loss_per_lot / risk_fraction
+
+`loss_per_lot` is the strategy's own stop distance in pips times the pip value of a full lot, in
+NZD. The requirement therefore depends on the **strategy's stop distances**, which are a property
+of the family — not of the account, and not of the balance a run was launched at.
+
+### What each family actually needs
+
+Measured by `xsmom_search.py`'s feasibility table (now printed on every run), 0.5% risk, 0.01-lot
+minimum, NZD/USD **1.8188**:
+
+| family | stop | binding pair | needs at 0.5% | at 1.0% |
+|---|---|---|---|---|
+| **xsmom** | 6 x ATR, D1 | EURJPY 808 pips | **18,523** | 9,262 |
+| xsmom | | EURUSD 399 pips | 14,494 | 7,247 |
+| xsmom | | USDCAD 382 pips | 9,699 | 4,850 |
+| **carry** | 3 x ATR (tight) ≈ 300 pips | any USD-quoted | 10,913 | 5,456 |
+| carry | 6 x ATR ≈ 400 pips | any USD-quoted | **14,550** | 7,275 |
+| carry | 10 x ATR (wide) ≈ 600 pips | any USD-quoted | 21,826 | 10,913 |
+
+At today's rate a **USD-quoted** pair costs **0.1819 NZD per pip per 0.01 lot**; the older figure
+used **0.16** (an NZD/USD of ~1.6), so every requirement computed then is **~14% low** in NZD.
+
+### What was wrong with each figure
+
+- **D-067's "~25,000"** was the balance the A/B run was *launched* at, presented as if it were the
+  requirement. The requirement for the same family is **18,523** (binding pair, 0.5%) — 35% lower —
+  and **9,262** at the top of the permitted band.
+- **D-063's "~9,000–12,000"** is carry-specific and its **three routes are not independent**: the
+  "worst-case gate at flat lots" and "risk budget against carry's stop distances" both reduce to the
+  same formula at **266–300 pips**, which is carry's *tight* (3 x ATR) variant — while the paragraph
+  directly above them states carry's stops are **400–600 pips**. At 400–600 pips the identical
+  formula gives **14,550–21,826 NZD**. So the headline both understates the default family's
+  requirement and rests on two routes that are one route, twice, at the wrong stop distance.
+- **The stated risk band was also not held fixed**: 1.0% risk halves every number above, and no
+  entry said which end of the band its figure assumed.
+
+### What changes
+
+- **Use the per-pair table**, not a single headline. `xsmom_search.py` prints the requirement beside
+  the implied sizes on every run, and names the binding pair, because a requirement and a run's
+  balance are different facts and conflating them is exactly this error.
+- **State the risk fraction with any requirement.** "9,000" is meaningless without "at 0.5%".
+- **D-063's account conclusion survives in shape** — a small retail account cannot express D1
+  stop distances, and the account, not the idea, is the binding constraint. It is the *number* that
+  moves, and it moves to **~10,900–18,500 NZD** depending on the family and the risk fraction
+  chosen, rather than a flat "9,000–12,000".
 
