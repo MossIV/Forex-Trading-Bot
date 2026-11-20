@@ -4510,9 +4510,11 @@ month (a month averages 30.4), and the old label named neither the rule nor its 
   test asserting that a big dispersion is taken whatever its cause.
 - `min_spread`/`min_carry_pips` style floors that reject nothing: measured, **"12mo 2v2 21d" and
   "12mo 2v2 21d disp 2%" are byte-identical** on this universe, and so are "carry, monthly" and
-  "carry, no deadband". Both searches now fingerprint every variant and **report duplicates
-  explicitly**, because a lever that changed nothing is a finding, and identical columns make a
-  winner's rank degenerate in any selection statistic.
+  "carry, no deadband" (fingerprint check, `docs/analysis/d067-carry-duplicate-check.txt`; the
+  full-sample carry log shows the same thing as identical trade counts and nets). Both searches now
+  fingerprint every variant and **report duplicates explicitly**, because a lever that changed
+  nothing is a finding, and identical columns make a winner's rank degenerate in any selection
+  statistic.
 
 ### What was measured with the gate, and what it shows
 
