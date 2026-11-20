@@ -1,0 +1,100 @@
+Loaded 15 setting(s) from .env (values not shown).
+  live symbol records refreshed (SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 0h ago))
+========================================================================================================
+CROSS-SECTIONAL MOMENTUM — rank the pairs, long the top, short the bottom
+========================================================================================================
+  ecn_standard, 25,000 NZD, 6 pairs, 6000 H4 bars
+  ranking on D1, fill on H4; risk 0.50%/trade; gate ON
+  sizing: gate owns it (risk-based)
+  to compare arms, re-run WITHOUT --gate and --sizing risk: otherwise the sizing
+  regime changes as well as the vetoes, and the difference attributes to neither.
+  windows: full sample AND the recent one — the RECENT one decides
+  deflation: 7 trials declared, with the variance of their Sharpes
+
+  ACCOUNT-SIZE FEASIBILITY (run before any statistic — R-10.15)
+    pair           ATR     stop    loss/lot   implied size at
+                  pips     pips         NZD           paper          live      this run
+    AUDUSD          48      285       5,186         REFUSED       REFUSED          0.02
+    EURJPY         135      808       9,237         REFUSED       REFUSED          0.01
+    EURUSD          66      399       7,248         REFUSED       REFUSED          0.02
+    GBPUSD          73      440       7,999         REFUSED       REFUSED          0.02
+    USDCAD          64      382       4,849         REFUSED       REFUSED          0.03
+    USDJPY         105      629       7,192         REFUSED       REFUSED          0.02
+
+  trial variance of the deciding-window Sharpes: 0.00342 (0 would make the deflation inert)
+
+  12mo 2v2 21d
+    full       fail  trades    38  net  -1588.50  months+  14/48   DD   7.0%  DSR  0.000
+    recent 5y  fail  trades    38  net  -1588.50  months+  14/48   DD   7.0%  DSR  0.000   <- decides
+    worst case 7.0% — inside the 10% halt at the tested size
+    economics: -1.78%/yr on 25,000 over 3.6y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 14/48 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.78%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  12mo 2v2 daily
+    full       fail  trades    54  net  -1873.10  months+  10/48   DD   7.7%  DSR  0.000
+    recent 5y  fail  trades    54  net  -1873.10  months+  10/48   DD   7.7%  DSR  0.000   <- decides
+    worst case 7.7% — inside the 10% halt at the tested size
+    economics: -1.99%/yr on 25,000 over 3.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 10/48 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.99%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  6mo 2v2 21d
+    full       fail  trades    58  net  -1913.22  months+  10/48   DD   8.7%  DSR  0.000
+    recent 5y  fail  trades    58  net  -1913.22  months+  10/48   DD   8.7%  DSR  0.000   <- decides
+    worst case 8.7% — inside the 10% halt at the tested size
+    economics: -2.06%/yr on 25,000 over 3.8y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 10/48 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -2.06%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  3mo 2v2 21d
+    full       fail  trades    62  net  -1690.86  months+  15/48   DD   6.8%  DSR  0.000
+    recent 5y  fail  trades    62  net  -1690.86  months+  15/48   DD   6.8%  DSR  0.000   <- decides
+    worst case 6.8% — inside the 10% halt at the tested size
+    economics: -1.79%/yr on 25,000 over 3.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 15/48 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.79%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  12mo 1v1 21d
+    full       fail  trades    28  net  -1227.76  months+  18/47   DD   6.1%  DSR  0.000
+    recent 5y  fail  trades    28  net  -1227.76  months+  18/47   DD   6.1%  DSR  0.000   <- decides
+    worst case 6.1% — inside the 10% halt at the tested size
+    economics: -1.37%/yr on 25,000 over 3.6y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 18/47 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.37%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  12mo 3v3 21d
+    full       fail  trades    67  net  -2044.40  months+  14/48   DD   8.9%  DSR  0.000
+    recent 5y  fail  trades    67  net  -2044.40  months+  14/48   DD   8.9%  DSR  0.000   <- decides
+    worst case 8.9% — inside the 10% halt at the tested size
+    economics: -2.21%/yr on 25,000 over 3.8y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 14/48 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -2.21%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+  12mo 2v2 21d disp 2%
+    full       fail  trades    38  net  -1588.50  months+  14/48   DD   7.0%  DSR  0.000
+    recent 5y  fail  trades    38  net  -1588.50  months+  14/48   DD   7.0%  DSR  0.000   <- decides
+    worst case 7.0% — inside the 10% halt at the tested size
+    economics: -1.78%/yr on 25,000 over 3.6y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 14/48 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.78%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+
+========================================================================================================
+  RISK GATE: 973 entries judged, 628 refused
+    sizing_refused: 623
+    spread_too_wide: 5
+  (the halt is per symbol and reduce-only, and the book-cumulative rules
+   cannot bind because the engine replays one symbol at a time — D-066)
+========================================================================================================
+  NO VARIANT PASSES. 7 tried.
+  A cross-sectional book's edge is the DISPERSION between pairs, so a failure
+  here says the pairs do not diverge predictably — not that they do not diverge.
+
+generated 2026-11-20 09:35:28 UTC

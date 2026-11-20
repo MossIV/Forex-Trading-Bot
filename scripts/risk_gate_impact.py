@@ -141,7 +141,13 @@ def main() -> int:
             vetoes.update(result.gate_vetoes)
             checks += result.gate_checks
         score = score_candidate(label, trades, args.balance,
-                                recent_years=args.recent_years, n_trials=2)
+                                recent_years=args.recent_years,
+                                # **One trial, deliberately.** The two arms are the SAME
+                                # configuration under two policies, not independent attempts at
+                                # the same question, so there is no selection to correct for. An
+                                # earlier version declared two here, which would have deflated a
+                                # number that was never a selection in the first place (D-067).
+                                n_trials=1)
         arms[label] = (score, vetoes, checks, trades)
 
     for label, (score, vetoes, checks, trades) in arms.items():

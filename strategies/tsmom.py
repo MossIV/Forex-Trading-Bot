@@ -36,6 +36,7 @@ from typing import Any
 from core.contracts import Candle, Direction, Signal, Timeframe
 from strategies.base import Strategy
 from strategies.indicators import atr
+from strategies.schedule import rebalance_due_bars
 
 __all__ = ["TimeSeriesMomentum"]
 
@@ -84,8 +85,10 @@ class TimeSeriesMomentum(Strategy):
 
         # Rebalance schedule. The signal only needs recomputing every `rebalance_days`; the
         # engine holds the position in between, and the reversal exit is checked on the bars
-        # the strategy does speak.
-        if self.rebalance_days > 1 and len(history) % self.rebalance_days:
+        # the strategy does speak. The rule lives in `strategies/schedule.py` — one definition,
+        # shared with carry and cross_sectional, and anchored to the BAR COUNT here so the
+        # published carry/tsmom numbers stay reproducible. See that module for the trade-off.
+        if not rebalance_due_bars(len(history), self.rebalance_days):
             return []
 
         closes = [c.close for c in window]

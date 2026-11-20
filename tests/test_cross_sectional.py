@@ -18,6 +18,7 @@ import pytest
 
 from core.contracts import Candle, Direction, Timeframe
 from strategies.cross_sectional import CrossSectionalMomentum
+from strategies.schedule import rebalance_due_calendar
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 LOOKBACK = 5
@@ -82,13 +83,34 @@ class TestTheRanking:
         signal = next(s for s in signals_at_end(market, n_long=1, n_short=1)
                       if s.symbol == "EURUSD")
         assert signal.metadata["setup"] == "xsmom"
-        assert signal.metadata["rank_of"] == 4
+        # 4 = strongest of 4 by past return (1 would be the weakest). This asserted
+        # `rank_of == 4` while the value was the size of the universe — a key that named the
+        # wrong thing, pinned by its own test.
+        assert signal.metadata["rank"] == 4
+        assert signal.metadata["universe"] == 4
         assert signal.metadata["momentum"] > 0
+        assert signal.metadata["dispersion"] > 0
+
+    def test_the_rank_counts_up_from_the_weakest(self):
+        market = build(eurusd=0.10, gbpusd=0.02, usdjpy=-0.02, audusd=-0.10)
+        ranks = {s.symbol: s.metadata["rank"]
+                 for s in signals_at_end(market, n_long=2, n_short=2)}
+        assert ranks["EURUSD"] == 4 and ranks["AUDUSD"] == 1
 
     def test_a_flat_book_is_not_traded(self):
-        """A ranking of noise is not a ranking. Without the deadband this pays six spreads."""
+        """A quiet dispersion is not worth six spreads. Note what this does and does not test:
+        the filter floors how far apart the extremes must be — it does NOT detect "no trend",
+        and a volatile, trendless book passes it readily."""
         market = build(eurusd=0.0010, gbpusd=0.0008, usdjpy=-0.0008, audusd=-0.0010)
-        assert signals_at_end(market, n_long=1, n_short=1, min_spread=0.05) == []
+        assert signals_at_end(market, n_long=1, n_short=1, min_dispersion=0.05) == []
+        assert signals_at_end(market, n_long=1, n_short=1, min_dispersion=0.0), \
+            "premise: without the floor the same book IS traded"
+
+    def test_a_volatile_but_trendless_book_still_passes_the_dispersion_floor(self):
+        """The honest limit of the filter, asserted so the docstring cannot drift from it."""
+        market = build(eurusd=0.25, gbpusd=0.001, usdjpy=-0.001, audusd=-0.25)
+        assert signals_at_end(market, n_long=1, n_short=1, min_dispersion=0.05), \
+            "a large dispersion is taken whatever its cause — dispersion is not trend"
 
     def test_it_says_nothing_until_every_pair_has_history(self):
         market = build(eurusd=0.10, gbpusd=0.02)
@@ -105,6 +127,63 @@ class TestTheRanking:
         bars = market["EURUSD"]
         every = sum(len(s.on_bar(b, bars[: i + 1])) for i, b in enumerate(bars))
         assert every < len(bars), "a rebalance schedule must skip most bars"
+
+
+def daily_series(symbol: str, total_return: float, days: int = 60,
+                 start: float = 1.0000) -> list[Candle]:
+    """One D1 bar per day at 22:00 UTC — 17:00/18:00 New York, where the broker stamps."""
+    first = datetime(2025, 11, 1, 22, 0, tzinfo=timezone.utc)
+    closes = [start * (1.0 + total_return * i / (days - 1)) for i in range(days)]
+    return [Candle(symbol=symbol, timeframe=Timeframe.D1, open=c, high=c + 0.0005,
+                   low=c - 0.0005, close=c, volume=100.0,
+                   timestamp=first + timedelta(days=i))
+            for i, c in enumerate(closes)]
+
+
+class TestTheRebalanceAnchor:
+    """**The schedule follows the calendar, not the history length** (D-067).
+
+    Before this, the rule was `len(history) % rebalance_days`, so which bars rebalanced depended
+    on where the series started — slicing a different window silently moved every rebalance date.
+    This test is written so that the OLD rule cannot pass it: the same date is offered with two
+    different run-up lengths, and the bar counts are chosen so that neither is a multiple of the
+    cadence. Under the bar rule the date would produce nothing at both lengths; under the
+    calendar rule it rebalances at both.
+    """
+
+    def _market(self) -> dict:
+        return {"EURUSD": daily_series("EURUSD", 0.20), "GBPUSD": daily_series("GBPUSD", 0.02),
+                "USDJPY": daily_series("USDJPY", -0.02), "AUDUSD": daily_series("AUDUSD", -0.20)}
+
+    def test_the_same_date_rebalances_whatever_the_run_up_length(self):
+        market = self._market()
+        s = strategy(market, n_long=1, n_short=1, rebalance_days=21)
+        bars = market["EURUSD"]
+
+        due = [i for i, b in enumerate(bars)
+               if i >= 5 and rebalance_due_calendar(b.timestamp, 21)]
+        assert due, "premise: a 60-day span must contain a calendar rebalance day"
+        i = due[0]
+
+        full = s.on_bar(bars[i], bars[: i + 1])
+        short = s.on_bar(bars[i], bars[i - 4: i + 1])
+
+        assert full, ("the calendar rebalance day produced nothing — the schedule is not "
+                      "calendar-anchored")
+        assert [(x.symbol, x.direction) for x in full] == \
+               [(x.symbol, x.direction) for x in short], \
+               "the same date rebalanced differently under a different run-up length"
+        # And the bar rule would have been silent at both lengths, which is what makes this test
+        # discriminating rather than decorative.
+        assert (i + 1) % 21 and 5 % 21, "the two lengths must both miss the bar-count grid"
+
+    def test_a_non_rebalance_date_says_nothing(self):
+        market = self._market()
+        s = strategy(market, n_long=1, n_short=1, rebalance_days=21)
+        bars = market["EURUSD"]
+        quiet = [i for i, b in enumerate(bars)
+                 if i >= 5 and not rebalance_due_calendar(b.timestamp, 21)]
+        assert quiet and s.on_bar(bars[quiet[0]], bars[: quiet[0] + 1]) == []
 
 
 class TestLookAheadSafety:

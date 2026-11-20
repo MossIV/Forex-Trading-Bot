@@ -47,6 +47,7 @@ from core.contracts import Candle, Direction, Signal, Timeframe
 from costs.model import CostModel
 from strategies.base import Strategy
 from strategies.indicators import atr
+from strategies.schedule import rebalance_due_bars
 
 __all__ = ["CarryStrategy"]
 
@@ -116,7 +117,7 @@ class CarryStrategy(Strategy):
         if len(history) < required:
             return []
 
-        if self.rebalance_days > 1 and len(history) % self.rebalance_days:
+        if not rebalance_due_bars(len(history), self.rebalance_days):
             return []
 
         symbol = candle.symbol

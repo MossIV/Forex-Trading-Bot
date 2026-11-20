@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 958 tests passing, 66 decisions (D-001…D-066). `docs/DEV_STATE.md`
+**Current state:** `main`, 992 tests passing, 67 decisions (D-001…D-067). `docs/DEV_STATE.md`
 is **stale** (last updated at D-049) and describes a phase structure the project has since moved
 past. Trust `DECISIONS.md` and this file over it.
 
@@ -66,6 +66,20 @@ the pipe returns 0 and the exit code is lost, which has already let a red suite 
   do not report them as enforced. Any comparison that changes **two** things at once — sizing
   *and* the vetoes, say — attributes nothing; D-066 keeps one such comparison as the worked
   example of that trap.
+- **A declared trial count deflates nothing without `variance_of_sharpe`** (D-067). `E[max SR]` is
+  proportional to `sqrt(Var(SR_trials))`, so `n_trials` is decoration at variance 0 — measured:
+  DSR identical at *n* = 1/7/50/500. Every search script was in that state, so the DSRs in
+  D-061/D-064 came from a path that corrected for nothing. `score_candidate` now reports the
+  inert case in its own output; `variance_of_trial_sharpes(scores)` is the fix.
+- **`--gate` with a D1 execution is refused** (D-067). Every D1 bar is stamped at the rollover, so
+  R-4.4 refuses nearly every entry — and because the window is fixed in UTC while the stamp moves,
+  it refuses them only while New York is on EDT. That seasons the sample rather than measuring
+  anything. Signals on D1, fills on H4.
+- **The rebalance schedule has two anchors, in `strategies/schedule.py`** (D-067). `calendar` is
+  anchored to the trading day and is what `cross_sectional` uses; `bars` counts from the series
+  start, which makes the schedule a property of the DATA WINDOW — re-fetching history moves every
+  rebalance date. `carry`/`tsmom` still pass `bars` because their published numbers were produced
+  under it. Unifying them is a results-changing change with its own decision.
 
 ## The traps
 

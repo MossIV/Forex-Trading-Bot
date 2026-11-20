@@ -33,6 +33,7 @@ from typing import Any
 from core.contracts import Candle, Direction, Signal, Timeframe
 from strategies.base import Strategy
 from strategies.indicators import atr
+from strategies.schedule import rebalance_due
 
 __all__ = ["CrossSectionalMomentum"]
 
@@ -45,17 +46,28 @@ class CrossSectionalMomentum(Strategy):
     #: Bars of look-back for the ranking.
     lookback: int = 126
 
-    #: Bars between re-rankings. Carry changes slowly; so does a rank.
+    #: Calendar days between re-rankings, anchored to the TRADING DAY rather than to the bar
+    #: count — see `strategies/schedule.py`. The bar-count anchor would make the schedule a
+    #: property of the data window, so re-fetching history would move every rebalance date.
+    #: **21 calendar days is not a month** (a month averages 30.4), which is why the labels say
+    #: `21d` rather than "monthly".
     rebalance_days: int = 21
 
     #: How many pairs on each side. With a six-pair universe, 2/2 leaves two unheld.
     n_long: int = 2
     n_short: int = 2
 
-    #: The long side's return must exceed the short side's by at least this much, or nothing is
-    #: taken. Without it the book trades the noise in a flat market, paying six spreads for a
-    #: ranking that means nothing.
-    min_spread: float = 0.0
+    #: The minimum DISPERSION between the two sides — the best long's return minus the worst
+    #: short's — for a book to be taken at all.
+    #:
+    #: **Named for what it measures, not for what it was hoped to do.** It was called
+    #: `min_spread` and justified as "a book whose best and worst are equally flat is a ranking
+    #: of noise". That rationale is wrong in two ways: `spread` means transaction cost everywhere
+    #: else in this project, and the quantity is a magnitude of DISPERSION, which a volatile and
+    #: trendless market produces just as readily as a trending one. So it filters out *quiet*
+    #: dispersions and does not detect "no trend" at all. It is a floor on how far apart the
+    #: extremes must be, and it is documented as that.
+    min_dispersion: float = 0.0
 
     atr_period: int = 20
     stop_atr: float = 6.0
@@ -78,22 +90,34 @@ class CrossSectionalMomentum(Strategy):
     # ------------------------------------------------------------------ #
     # The market view, as of a moment
     # ------------------------------------------------------------------ #
-    def _close_at(self, symbol: str, when: Any) -> float | None:
-        """The most recent close **at or before** ``when``. Look-ahead-safe by construction."""
+    def _index_of(self, symbol: str, when: Any) -> tuple[list[Any], list[float], int] | None:
+        """``(stamps, closes, i)`` where ``i`` is the most recent bar **at or before** ``when``.
+
+        One bisect, one definition: `_close_at` and `_return_over` used to compute this
+        separately, which is two chances to get the ``- 1`` wrong and one of the two ended up
+        unused outside the tests.
+        """
         entry = self._index.get(symbol)
         if entry is None:
             return None
         stamps, closes = entry
         index = bisect_right(stamps, when) - 1
+        return stamps, closes, index
+
+    def _close_at(self, symbol: str, when: Any) -> float | None:
+        """The most recent close **at or before** ``when``. Look-ahead-safe by construction."""
+        found = self._index_of(symbol, when)
+        if found is None:
+            return None
+        _, closes, index = found
         return closes[index] if index >= 0 else None
 
     def _return_over(self, symbol: str, when: Any, bars_back: int) -> float | None:
         """Return over ``bars_back`` bars, using only closes at or before ``when``."""
-        entry = self._index.get(symbol)
-        if entry is None:
+        found = self._index_of(symbol, when)
+        if found is None:
             return None
-        stamps, closes = entry
-        now = bisect_right(stamps, when) - 1
+        _, closes, now = found
         then = now - bars_back
         if now < 0 or then < 0:
             return None
@@ -115,7 +139,10 @@ class CrossSectionalMomentum(Strategy):
     def on_bar(self, candle: Candle, history: list[Candle]) -> list[Signal]:
         if len(history) < self.get_required_history_length():
             return []
-        if self.rebalance_days > 1 and len(history) % self.rebalance_days:
+        # Calendar-anchored, so the rebalance dates are a property of the calendar rather than of
+        # the window replayed. See `strategies/schedule.py`.
+        if not rebalance_due(anchor="calendar", when=candle.timestamp,
+                             bar_count=len(history), rebalance_days=self.rebalance_days):
             return []
 
         scores = self.ranking(candle.timestamp)
@@ -123,14 +150,14 @@ class CrossSectionalMomentum(Strategy):
             return []
 
         ranked = sorted(scores, key=lambda s: scores[s])
+        ranks = {symbol: position + 1 for position, symbol in enumerate(ranked)}
         longs = set(ranked[len(ranked) - self.n_long:])
         shorts = set(ranked[: self.n_short])
 
-        # A deadband on the SPREAD between the two sides, not on either return alone: a book
-        # whose best and worst are equally flat is a ranking of noise.
-        best_long = max(scores[s] for s in longs)
-        worst_short = min(scores[s] for s in shorts)
-        if best_long - worst_short < self.min_spread:
+        # The DISPERSION between the two extremes, not a judgement about trend: a volatile,
+        # trendless book produces a large dispersion too. See the attribute's docstring.
+        dispersion = max(scores[s] for s in longs) - min(scores[s] for s in shorts)
+        if dispersion < self.min_dispersion:
             return []
 
         symbol = candle.symbol.upper()
@@ -168,14 +195,18 @@ class CrossSectionalMomentum(Strategy):
             timestamp=candle.timestamp, suggested_sl=stop, suggested_tp=target,
             metadata={
                 "setup": "xsmom",
-                "rank_of": len(ranked),
+                # **1 = weakest, `universe` = strongest.** This used to be a single key called
+                # `rank_of` holding the SIZE of the universe, which named the wrong thing — and
+                # the test pinned the misnomer. Both facts are here now, each under its own name.
+                "rank": ranks[symbol],
+                "universe": len(ranked),
                 "momentum": round(scores[symbol], 6),
-                "best_long": round(best_long, 6),
-                "worst_short": round(worst_short, 6),
+                "dispersion": round(dispersion, 6),
             },
         )]
 
     def describe(self) -> str:
         return (f"{self.name}: rank {len(self._index)} pairs by {self.lookback}-bar return, "
                 f"long top {self.n_long} / short bottom {self.n_short}, "
-                f"rebalance every {self.rebalance_days} bars, min spread {self.min_spread}")
+                f"rebalance every {self.rebalance_days} calendar days, "
+                f"min dispersion {self.min_dispersion}")
