@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 992 tests passing, 67 decisions (D-001…D-067). `docs/DEV_STATE.md`
+**Current state:** `main`, 992 tests passing, 68 decisions (D-001…D-068). `docs/DEV_STATE.md`
 is **stale** (last updated at D-049) and describes a phase structure the project has since moved
 past. Trust `DECISIONS.md` and this file over it.
 
@@ -80,6 +80,12 @@ the pipe returns 0 and the exit code is lost, which has already let a red suite 
   start, which makes the schedule a property of the DATA WINDOW — re-fetching history moves every
   rebalance date. `carry`/`tsmom` still pass `bars` because their published numbers were produced
   under it. Unifying them is a results-changing change with its own decision.
+- **An account requirement is per pair and per risk fraction — never a single headline** (D-068).
+  `min equity = min_lots x loss_per_lot / risk_fraction`, so it follows the family's stop distances:
+  ~10,900 for carry's 300-pip stops, **18,523 for xsmom's 808-pip EURJPY stop**, and every one of
+  those halves at 1.0%. D-063's flat "~9,000–12,000" and D-067's "~25,000" were both loose (the
+  first used 266–300 pips at an NZD/USD of 1.6; the second was the balance a run was launched at).
+  `xsmom_search.py` prints the requirement beside the implied sizes on every run.
 
 ## The traps
 
