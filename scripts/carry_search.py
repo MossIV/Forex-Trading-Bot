@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -64,6 +65,10 @@ def main() -> int:
                              "'risk' sizes each position to a fixed fraction of equity")
     parser.add_argument("--risk-fraction", type=float, default=0.005,
                         help="fraction of equity risked per trade when --sizing risk")
+    parser.add_argument("--gate", action="store_true",
+                        help="run the Phase-5 risk layer INSIDE the backtest (D-066): the "
+                             "halts, margin ceiling, spread rule and R-4.4 windows, which "
+                             "otherwise are described but not in force")
     args = parser.parse_args()
 
     if not load_env():
@@ -100,25 +105,56 @@ def main() -> int:
           f"the RECENT one decides\n")
 
     results = []
+    all_vetoes: Counter[str] = Counter()
+    all_checks = 0
     for label, params in VARIANTS:
         trades = []
+        vetoes: Counter[str] = Counter()
+        checks = 0
         for symbol, bars in bars_by_symbol.items():
             strategy = CarryStrategy(model, symbols=[symbol], timeframe=Timeframe.D1,
                                      params=params)
+            gate = None
+            if args.gate:
+                # The gate owns sizing as well as the vetoes — a gate-off arm sized by
+                # something else would change two things at once (D-066).
+                from risk.gate import RiskGate
+                from risk.manager import RiskLimits, RiskManager
+                from risk.sizing import RiskBudget
+
+                rate = model.fx.convert(1.0, model.symbols[symbol].quote_currency)
+                gate = RiskGate(
+                    RiskManager(cost_model=model, limits=RiskLimits(), account_rate=rate),
+                    budget=RiskBudget(risk_fraction=args.risk_fraction),
+                    account_rate_for=lambda ccy, m=model: m.fx.convert(1.0, ccy),
+                )
             result = run_backtest({symbol: bars}, strategy, model, config,
-                                  sizing=sizing,
-                                  signal_bars_by_symbol=signal_bars or None)
+                                  sizing=None if args.gate else sizing,
+                                  signal_bars_by_symbol=signal_bars or None,
+                                  gate=gate)
             trades.extend(result.trades)
+            vetoes.update(result.gate_vetoes)
+            checks += result.gate_checks
 
         score = score_candidate(label, trades, args.balance,
                                 recent_years=args.recent_years, n_trials=len(VARIANTS))
         results.append(score)
+        if args.gate:
+            all_vetoes.update(vetoes)
+            all_checks += checks
 
     for score in results:
         print(score.report())
         print()
 
     passing = [s for s in results if s.passes]
+    if args.gate and all_checks:
+        print("=" * 100)
+        print(f"  RISK GATE: {all_checks} entries judged, {sum(all_vetoes.values())} refused")
+        for reason, count in all_vetoes.most_common():
+            print(f"    {reason}: {count}")
+        print("  (the halt is per symbol and reduce-only, and the book-cumulative rules")
+        print("   cannot bind because the engine replays one symbol at a time — D-066)")
     print("=" * 100)
     if passing:
         print(f"  {len(passing)} of {len(results)} PASS on the deciding window:")
