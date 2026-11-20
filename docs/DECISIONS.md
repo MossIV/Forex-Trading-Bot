@@ -4520,7 +4520,9 @@ month (a month averages 30.4), and the old label named neither the rule nor its 
 
 `xsmom_search.py`, seven variants, 25,000 NZD, **both arms risk-sized at 0.5%** so the only
 difference is the vetoes (D-066's confounded-comparison rule). Raw:
-`docs/analysis/d067-xsmom-gate-{off,on}.txt`.
+`docs/analysis/d067-xsmom-gate-{off,on}.txt`. (Those two logs predate the duplicate-report block
+added later in this pass, so re-running the same command prints one extra `DUPLICATE
+CONFIGURATIONS` line and no different numbers.)
 
 | | gate OFF | gate ON |
 |---|---|---|
