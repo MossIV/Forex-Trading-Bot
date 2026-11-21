@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main` only, 992 tests passing, 68 decisions (D-001…D-068). The merged feature
+**Current state:** `feat/strategy-improvements` branched off `main`, 1,003 tests passing, 69 decisions (D-001…D-069). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are

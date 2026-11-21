@@ -35,6 +35,7 @@ from core.trading_windows import is_rollover, is_week_open_bar
 from costs.model import CostModel, FxRates
 from costs.symbol_costs import SymbolCosts
 from strategies.base import Strategy
+from strategies.indicators import atr as _compute_atr
 
 __all__ = [
     "BacktestConfig",
@@ -93,6 +94,13 @@ class BacktestConfig:
     #: following needs this: without it the engine can only exit on price or time, so a
     #: position opened on a trend can never be closed when the trend flips. Off by default.
     exit_on_reverse: bool = False
+    #: Chandelier / ATR trailing stop multiplier. When set, after each bar that does NOT stop
+    #: the position out, the stop tightens in the favourable direction to
+    #: ``best_price -/+ trailing_stop_atr * ATR(trailing_atr_period)``. Checked strictly AFTER
+    #: intrabar stop/target touches so the current bar can never peek at its own extreme to
+    #: tighten its own stop. Off (``None``) by default so all prior results stay reproducible.
+    trailing_stop_atr: float | None = None
+    trailing_atr_period: int = 14
 
 
 @dataclass
@@ -377,8 +385,13 @@ def run_backtest(
                 hit_stop, hit_target = _touches(bar, open_trade)
                 if hit_stop or hit_target:
                     # Pessimistic: if BOTH are touched on the same bar, take the stop.
-                    reason = "stop" if hit_stop else "target"
-                    exit_mid = open_trade["stop_mid"] if hit_stop else open_trade["target_mid"]
+                    if hit_stop:
+                        trailed = open_trade.get("trailed", False)
+                        reason = "trailing_stop" if trailed else "stop"
+                        exit_mid = open_trade["stop_mid"]
+                    else:
+                        reason = "target"
+                        exit_mid = open_trade["target_mid"]
                     settle(exit_mid, reason, bar)
                 elif config.max_hold_bars is not None \
                         and (index - open_trade["entry_index"]) >= config.max_hold_bars:
@@ -399,6 +412,13 @@ def run_backtest(
                         result.reversals += 1
                         # Falls through: the same signal may open the opposite position,
                         # which is what makes this a flip rather than a flat exit.
+
+                if open_trade is not None and config.trailing_stop_atr is not None:
+                    _advance_trailing_stop(
+                        open_trade, bar, bars, index,
+                        multiplier=config.trailing_stop_atr,
+                        period=config.trailing_atr_period,
+                    )
 
             # ---- look for a new entry ------------------------------------- #
             if open_trade is not None:
@@ -502,6 +522,9 @@ def run_backtest(
                 "entry_mid": bar.close,
                 "entry_fill": entry_fill,
                 "stop_mid": signal.suggested_sl,
+                "initial_stop_mid": signal.suggested_sl,
+                "best_price": bar.close,
+                "trailed": False,
                 "target_mid": signal.suggested_tp,
                 "half_spread": half_spread,
                 "entry_spread_pips": entry_spread_pips,
@@ -557,6 +580,51 @@ def _touches(bar: Candle, state: dict) -> tuple[bool, bool]:
     if state["is_long"]:
         return bar.low <= state["stop_mid"], bar.high >= state["target_mid"]
     return bar.high >= state["stop_mid"], bar.low <= state["target_mid"]
+
+
+def _advance_trailing_stop(
+    state: dict,
+    bar: Candle,
+    bars: Sequence[Candle],
+    index: int,
+    *,
+    multiplier: float,
+    period: int,
+) -> None:
+    """Ratchet the stop in the favourable direction using a bounded ATR window.
+
+    Called strictly AFTER `_touches` so the current bar is judged against the stop
+    that existed at the close of the previous bar (no intrabar look-ahead).
+    """
+    if multiplier <= 0 or period <= 0:
+        return
+    start = max(0, index - period - 1)
+    window = bars[start: index + 1]
+    if len(window) < period + 1:
+        return
+    atr_values = _compute_atr(
+        [c.high for c in window],
+        [c.low for c in window],
+        [c.close for c in window],
+        period,
+    )
+    atr_now = atr_values[-1]
+    if atr_now is None or atr_now <= 0:
+        return
+
+    distance = multiplier * atr_now
+    if state["is_long"]:
+        state["best_price"] = max(state["best_price"], bar.high)
+        candidate = state["best_price"] - distance
+        if candidate > state["stop_mid"]:
+            state["stop_mid"] = candidate
+            state["trailed"] = True
+    else:
+        state["best_price"] = min(state["best_price"], bar.low)
+        candidate = state["best_price"] + distance
+        if candidate < state["stop_mid"]:
+            state["stop_mid"] = candidate
+            state["trailed"] = True
 
 
 def _close_trade(

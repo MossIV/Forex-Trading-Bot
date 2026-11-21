@@ -4642,3 +4642,89 @@ used **0.16** (an NZD/USD of ~1.6), so every requirement computed then is **~14%
   moves, and it moves to **~10,900–18,500 NZD** depending on the family and the risk fraction
   chosen, rather than a flat "9,000–12,000".
 
+---
+
+## D-069 — Interleaved portfolio replay, ATR trailing stops, and Donchian breakout: 0 of 8 pass
+
+**Date:** 2026-11-21
+**Status:** Accepted (prepared on branch `feat/strategy-improvements`). **Closes D-066's
+book-cumulative replay gap.** No strategy or portfolio clears all five gates.
+
+### What was built
+
+Three structural upgrades aimed at the two remaining levers (drawdown control and multi-leg
+diversification) plus closing D-066's single-symbol replay limitation:
+
+1. **Time-interleaved portfolio replay (`backtest/portfolio.py`).** Walks the unified chronological
+   timeline across all symbols and legs under one shared `balance` and one `RiskGate`, so
+   `max_positions`, correlation-adjusted `max_heat_fraction` (D-016), cross-symbol margin, and the
+   portfolio-level `KillSwitch` actually bind. Also fixed `RiskManager.evaluate` to accept a
+   per-symbol `account_rate` (wired from `RiskGate._rate`) so JPY margin is not evaluated at a
+   single USD rate.
+2. **Opt-in ATR Chandelier trailing stop (`BacktestConfig.trailing_stop_atr`, default `None`).**
+   Ratchets stops only in the favourable direction strictly *after* intrabar touch checks (zero
+   intrabar look-ahead), closing the choice between a capped fixed TP and full-reversal giveback.
+3. **Donchian channel breakout (`strategies/donchian.py`).** Low-turnover 55-bar breakout with
+   bounded history reads and `max_distance_fraction` clamping.
+
+### The measurement (interleaved, RiskGate ON, live DSR deflation, 15,000 NZD, 0.5% risk)
+
+`scripts/portfolio_improvement_study.py` ran 8 pre-declared configurations (2 baselines + 6
+structural variants) across **both** `ecn_standard` (measured NY spread profile) and `ecn_prime`
+(raw preset spreads + $3/lot/side — without double-charging the spread-only demo profile), and
+across **both** the full H4 window (2021-04..2026-10) and a **strict post-2022-04 window** (4.5y)
+that removes 2021 static-swap look-ahead. Raw output:
+`docs/analysis/d069-portfolio-improvement-study.txt`.
+
+**Strict post-2022-04 window (`n_trials=8`, live `trial_variance=0.233` std / `0.230` prime):**
+
+| variant | ECN Standard net | DD | DSR | econ/yr | ECN Prime net | DD | DSR | econ/yr |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| B1: `ma(12,26)` H4 | −941 | 10.5% | 0.000 | −4.29% | −1,031 | 11.2% | 0.000 | −4.07% |
+| B2: `carry(3ATR)` D1→H4 | +1,500 | **1.6%** | **0.996** | +2.16% | +1,502 | **1.6%** | **0.996** | +2.17% |
+| V1: `donchian(55)` H4 (price-only) | −775 | 11.7% | 0.000 | −2.35% | −895 | 11.6% | 0.000 | −2.76% |
+| V2: `donchian(55)` + trail(3ATR) | −549 | 11.7% | 0.004 | −3.44% | −365 | 11.1% | 0.005 | −2.40% |
+| V3: `donchian(55)+carry` H4 | +1,292 | 12.8% | 0.000 | +1.53% | +1,214 | 13.0% | 0.000 | +1.42% |
+| V4: `donchian(55)+carry` + trail | +494 | 11.7% | 0.001 | +1.49% | +572 | 11.9% | 0.001 | +1.69% |
+| V5: `ma(12,26)+carry` + trail | +118 | 11.6% | 0.000 | +0.27% | **+4,638** | 12.0% | 0.000 | **+5.20%** |
+| V6: PORTFOLIO carry + donchian+carry | +2,098 | 11.8% | 0.000 | +2.52% | +1,353 | 12.3% | 0.000 | +1.58% |
+
+**Summary: 0 of 8 pass all five gates in any of the four suites.**
+
+### Four findings from the run
+
+1. **Interleaved portfolio risk kills naive multi-leg optimism.** Before interleaving, summing
+   independent per-symbol runs of `carry(3ATR)` + `donchian(55)+carry` looked like `+8.65%/yr` at
+   `9.4%` DD. Under real time-interleaved replay, `heat_exceeded` (10–274 vetoes), `max_positions`
+   (5–208 vetoes), and the shared `kill_switch` (103–2,364 vetoes) genuinely bound, pulling V6
+   down to `+1.58–2.52%/yr` post-2022-04 at `11.8–12.3%` DD and DSR `0.000`.
+2. **Trailing stops help pure-price trend and hurt carry-aligned trend.** On pure price-only
+   `Donchian(55)`, a 3×ATR Chandelier stop cut swap drag by 70% (`+660 → +195` full std) and
+   improved net (`−895 → −350` std, `−1,441 → −65` prime), still negative. On carry-aligned
+   `Donchian(55)+carry`, trailing exited winning holds early and cut swap credit (`−1,533 → −390`).
+3. **Static 2026 swap look-ahead was material in 2021.** Stripping 2021 (before the 2022 Fed hike
+   cycle) cut `donchian(55)+carry` net from `+4,303` to `+1,292` (std) and `ma+carry+trail` on
+   Prime from `+9,204` (`+6.96%/yr`) to `+4,638` (`+5.20%/yr`). Any carry-filtered result over
+   multi-year history must either restrict to the matching rate regime or use historical policy
+   rates.
+4. **The economics + halt gate demands Calmar ≥ 0.90.** Requiring ≥ 9.0%/yr (NZX 50's return,
+   which carries 30–50% DD) inside a 10% soft halt asks for 3–5× the equity index's risk-adjusted
+   efficiency. Even the strongest post-2022-04 H4 variant (`ma+carry+trail` on Prime at
+   `+5.20%/yr`) clears the 3.5% NZ term deposit yet still fails DD (`12.0%`), live-deflated DSR
+   (`0.000`), and the 9% hurdle.
+
+### Also tested and closed in the same pass
+
+- **FX Value (5-year D1 mean reversion, quarterly rebalance — D-009 deferred item):** fails
+  cleanly standalone (`−606` over 21y D1, `−2,673` on D1→H4, DSR `0.000`), matching the contested
+  SSRN finding in `docs/research/01-edge-and-strategy.md` §1.3.
+
+### Verdict
+
+Six families tested (including Donchian breakout, Chandelier trailing exits, FX Value, and
+interleaved Carry+Breakout portfolio). **Still 0 strategies worth trading under the five-gate
+harness.** The durable gain is infrastructure: book-cumulative risk (`heat_exceeded`,
+`max_positions`, portfolio `kill_switch`) is now actually enforced in backtests rather than
+described in unit tests.
+
+

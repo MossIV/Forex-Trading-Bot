@@ -181,12 +181,13 @@ class RiskGate:
         # Sizing is derived from the stop, never chosen. `size_position` refuses a stop the
         # account cannot express, and a refusal here must stay a refusal: rounding up to the
         # 0.01-lot minimum to "make the trade happen" multiplies the risk by 3-9x.
+        rate = self._rate(request)
         decision = size_position(
             equity=request.equity,
             entry_price=request.entry_price,
             stop_price=request.stop_price,
             costs=request.costs,
-            account_rate=self._rate(request),
+            account_rate=rate,
             budget=self.budget,
         )
         if not decision.approved:
@@ -204,6 +205,7 @@ class RiskGate:
             previous_bar=request.previous_bar,
             live_spread_pips=self._live_spread(request),
             trailing_spread_pips=self._trailing_spread(request),
+            account_rate=rate,
         )
         if not parsed.approved:
             self.counts[parsed.code.value if parsed.code else "vetoed"] += 1
