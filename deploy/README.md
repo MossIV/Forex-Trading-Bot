@@ -20,11 +20,22 @@ chmod 600 .env
 ## 2. Verify Read-Only Dry Run First
 
 ```bash
-.venv/bin/python scripts/alpaca_macro_runner.py --dry-run --preset m3 --capital-cap-usd 1860
-.venv/bin/python scripts/alpaca_macro_runner.py --status
+./start_paper_daemon.sh --dry-run
+./start_paper_daemon.sh --status
 ```
 
-## 3. Enable 24/7 `systemd` Service
+## 3. Launch 24/7 Unattended Paper Daemon
+
+### Option A — One-Click Script (Fastest, Any Linux / macOS / Git Bash)
+
+```bash
+./start_paper_daemon.sh              # Start 24/7 background paper daemon (M3, $1,860 cap, 15m verbose heartbeat)
+./start_paper_daemon.sh --logs       # Follow rotating log (logs/alpaca_macro_rp.log, max 25 MB)
+./start_paper_daemon.sh --status     # Check PID + Alpaca portfolio / KillSwitch / fill slippage
+./start_paper_daemon.sh --stop       # Graceful SIGTERM shutdown
+```
+
+### Option B — `systemd` Service (Auto-Start Across VPS Reboots)
 
 Edit `User=` and paths in `deploy/alpaca-macro-rp.service` if needed, then:
 
@@ -34,6 +45,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now alpaca-macro-rp.service
 sudo journalctl -u alpaca-macro-rp.service -f
 ```
+
+> **Heartbeat & Logging Overhead:** Both options run with `--heartbeat-minutes 15 --verbose`, logging one structured status line + per-position breakdown every 15 minutes (`~4 lines/hr`, 2 tiny GETs / 15m vs Alpaca's 200 req/min limit, `< 1 ms` CPU, hard-capped at `25 MB` rotating log disk). Pass `HEARTBEAT_MINUTES=0` to disable heartbeats or `VERBOSE=0` for compact lines.
 
 ## Safety Guarantees Built Into the Runner
 

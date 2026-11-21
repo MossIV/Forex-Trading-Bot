@@ -8,9 +8,9 @@ Type=simple
 User=trader
 WorkingDirectory=/opt/forex-trading-bot
 Environment=PYTHONUNBUFFERED=1
-# Runs 24/7: daily 16:05 NY MTM equity snapshot + weekly Monday 09:35 NY rebalance.
+# Runs 24/7: daily 16:05 NY MTM equity snapshot + weekly Monday 09:35 NY rebalance + 15m verbose heartbeat.
 # Adjust --capital-cap-usd (e.g. 1860 ~= 3,400 NZD) or omit to trade 100% of paper account equity.
-ExecStart=/opt/forex-trading-bot/.venv/bin/python scripts/alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860
+ExecStart=/opt/forex-trading-bot/.venv/bin/python scripts/alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860 --heartbeat-minutes 15 --verbose --log-file /opt/forex-trading-bot/logs/alpaca_macro_rp.log
 Restart=always
 RestartSec=30
 

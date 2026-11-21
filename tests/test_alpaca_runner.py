@@ -13,9 +13,15 @@ from broker.alpaca_client import (
     AlpacaPosition,
     AlpacaQuote,
 )
+from core.env import load_env
 from risk.alpaca_state import AlpacaStateStore, rebalance_period_key
 from risk.killswitch import KillState
-from scripts.alpaca_macro_runner import execute_rebalance_cycle, last_completed_trading_day
+from scripts.alpaca_macro_runner import (
+    execute_rebalance_cycle,
+    format_heartbeat,
+    last_completed_trading_day,
+    setup_logging,
+)
 from strategies.macro_risk_parity import PRESETS
 from tests.test_macro_risk_parity import _fixture_universe
 
@@ -225,3 +231,70 @@ class TestStateAndRunner:
             assert len(busy_client.submitted) == 0
         finally:
             store.close()
+
+    def test_heartbeat_formatting_compact_and_verbose(self):
+        now = datetime(2026, 8, 17, 14, 0, tzinfo=timezone.utc)
+        clock = AlpacaClock(now, is_open=True, next_open=now, next_close=now)
+        positions = {
+            "BIL": AlpacaPosition("BIL", 13.0, 1200.0, 91.5, 92.3, 10.4),
+            "UUP": AlpacaPosition("UUP", 22.0, 660.0, 29.8, 30.0, 4.4),
+        }
+        compact = format_heartbeat(
+            mode="PAPER_EXEC",
+            cfg=PRESETS["m3"],
+            clock=clock,
+            equity_usd=1860.0,
+            peak_usd=1880.0,
+            drawdown_pct=0.0106,
+            kill_state="NORMAL",
+            period_key="2026-W34",
+            period_done=True,
+            positions=positions,
+            uptime_seconds=5400.0,
+            verbose=False,
+        )
+        assert "HEARTBEAT | mode=PAPER_EXEC preset=m3 market=OPEN" in compact
+        assert "pos=2 | uptime=1h30m" in compact
+        assert "holdings=[" not in compact
+
+        verbose = format_heartbeat(
+            mode="PAPER_EXEC",
+            cfg=PRESETS["m3"],
+            clock=clock,
+            equity_usd=1860.0,
+            peak_usd=1880.0,
+            drawdown_pct=0.0106,
+            kill_state="NORMAL",
+            period_key="2026-W34",
+            period_done=True,
+            positions=positions,
+            uptime_seconds=5400.0,
+            verbose=True,
+        )
+        assert "holdings=[" in verbose
+        assert "BIL:$1,200.00(64.5%)" in verbose
+        assert "UUP:$660.00(35.5%)" in verbose
+
+    def test_setup_logging_writes_rotating_file(self, tmp_path):
+        log_path = tmp_path / "logs" / "daemon.log"
+        log = setup_logging(log_path, verbose=True)
+        try:
+            log.info("HEARTBEAT smoke line")
+            for h in log.handlers:
+                h.flush()
+            text = log_path.read_text(encoding="utf-8")
+            assert "HEARTBEAT smoke line" in text
+        finally:
+            for h in list(log.handlers):
+                h.close()
+                log.removeHandler(h)
+
+    def test_core_load_env_overrides_and_handles_missing(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TEST_CORE_ENV_KEY", "old_val")
+        env_file = tmp_path / ".env"
+        env_file.write_text("# comment\nTEST_CORE_ENV_KEY='new_val'\n", encoding="utf-8")
+        assert load_env(env_file, quiet=True) is True
+        import os
+
+        assert os.environ["TEST_CORE_ENV_KEY"] == "new_val"
+        assert load_env(tmp_path / "does_not_exist.env", quiet=True) is False

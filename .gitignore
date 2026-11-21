@@ -32,6 +32,7 @@ credentials*.json
 state/*.db
 state/*.sqlite
 state/*.sqlite3
+state/*.pid
 state/backups/
 data/*.csv
 data/*.parquet

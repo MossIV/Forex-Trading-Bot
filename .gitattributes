@@ -1,0 +1,5 @@
+# Ensure shell scripts and Linux systemd unit files ALWAYS use Unix LF line endings,
+# even when edited on Windows.
+*.sh text eol=lf
+deploy/*.service text eol=lf
+deploy/*.timer text eol=lf

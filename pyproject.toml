@@ -1,7 +1,7 @@
 [project]
 name = "forex-trading-bot"
 version = "0.1.0"
-description = "Automated forex trading bot — Pepperstone/cTrader, H4+D1, risk-managed (see docs/SPECIFICATIONS.md)"
+description = "Systematic multi-asset trading research harness & Alpaca 5-Macro Risk-Parity paper runner (D-001..D-076)"
 requires-python = ">=3.11"
 dependencies = [
     "pandas>=2.0",
