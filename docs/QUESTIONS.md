@@ -1,5 +1,24 @@
 # QUESTIONS — Answers Needed
 
+> **CLOSED — all 20 answered.** This file is kept as the record of what was **asked**;
+> `DECISIONS.md` is authoritative for what was **decided**, and for several of these the answer
+> recorded below has since been superseded. The header and tail of this file (and the Tier 1
+> "blocks Phase 0" framing) describe a state the project left behind long ago — **G-0 passed and
+> Phases 0–5 are complete.**
+>
+> Three answers are no longer the operative one, and one question is moot — kept here because
+> the trail matters:
+>
+> | question | answer recorded | superseded by |
+> |---|---|---|
+> | Q1 — capital | 500 NZD | **Q19 → D-013**: paper at 1,700, live target 3,400 |
+> | Q2 — broker | (b) Pepperstone | **D-003, then D-017**: Pepperstone does not accept NZ retail; **BlackBull** (FMA FSP403326) |
+> | Q14 — leverage | "no leverage" | **Q20 → D-014**: conservative leverage, nothing assumed above 30:1 |
+> | Q15 — IBKR margin model | portfolio margin | **moot**: IB disqualified by D-017 (20,000-unit minimum order) |
+>
+> Verification tasks V1–V6 are likewise historical: the broker and platform questions they were
+> checking were settled in D-017/D-026/D-027/D-028.
+
 Fill in the **Answer:** lines. When answered, each becomes a numbered decision in
 `DECISIONS.md` and updates `DEV_STATE.md` §5.
 
@@ -264,6 +283,14 @@ of equity, expected notional leverage ~3–5:1 in practice.
 
 ## MINIMUM TO UNBLOCK
 
+> ⚠️ **STALE — nothing here is outstanding.** Q1–Q18 are answered, and **Q19 and Q20 are both
+> RESOLVED** (as D-013 and D-014, recorded in place above). There is no Phase 0 blocker; G-0
+> passed and Phases 0–5 are complete. The paragraph below is kept because it records what was
+> thought to be blocking at the time.
+
 Q1–Q18 are answered. **Q19 is now the only Phase 0 blocker** — and it blocks Phase 7 (live
 money), not Phases 1–6, which can start immediately. Phases 1–6 are broker-connected but
 capital-independent, and D-003's Pepperstone/cTrader choice already unblocks the build.
+
+*(Also superseded in that sentence: D-003's Pepperstone choice was replaced by D-017's BlackBull,
+and the interface by the cTrader Open API in D-026/D-027/D-028.)*
