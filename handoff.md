@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `feat/strategy-improvements` branched off `main`, 1,026 tests passing, 74 decisions (D-001…D-074). The merged feature
+**Current state:** `feat/strategy-improvements` branched off `main`, 1,026 tests passing, 75 decisions (D-001…D-075). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
@@ -169,13 +169,14 @@ acting on the finding.
 (D-071) under time-interleaved risk gating, live-deflated DSR, and the D-070 DD-matched hurdle
 (5.07%/yr at 10% DD): 0 strategies currently pass all 5 gates.** On H4/D1 FX and macro CFDs,
 high minimum-lot capital (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr`
-on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **Path A (D-071–D-073, 5m ORB on BlackBull CFDs) and Option 2 (D-074, 2–5d equity CFD
-mean-reversion)** are closed/rejected. **D-074's head-to-head study surfaced the strongest
-candidate in project history — `A4` Weekly 5-Macro Risk-Parity Trend (`SPY/TLT/GLD/DBC/UUP + SHY`)
-on Alpaca Cash (`$0` comm, `$0` overnight swap, fractional shares at 3,400 NZD, 24/7 native Linux
-REST API):** **`+7.58%/yr` CAGR**, **`5.39%` daily MTM max DD**, **`+1.25` MTM Sharpe**,
-**`+1.41` Calmar**, **6/6 calendar years positive** (`2022: +3.5%` vs `SPY −18.2%`), **`0`
-KillSwitch halts**, and **`+6.76%/yr` under 2× cost stress** (`20 bps RT`), clearing **4 of 5
-gates** (`DSR = 0.909` vs `0.95` at an artificially wide `10 bps RT` spread). Next mandatory step:
-**D-075 18-year (`2008–2026`, incl. 2008 GFC & 2020 COVID) crash-test and `BIL` T-bill safe-harbor
-verification** before any live/paper deployment.
+on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **FIRST 5-GATE PASS IN PROJECT HISTORY (D-075):** After 74 zero-pass studies on BlackBull CFDs,
+**5-Macro Risk-Parity Trend (`SPY/TLT/GLD/DBC/UUP` + `SHY`/`BIL`) on Alpaca 1× Cash (`$0` comm,
+`$0` overnight swap, fractional shares at 3,400 NZD, 24/7 native Linux REST API)** passed **all 5
+acceptance gates + 18.9-year daily MTM max DD `< 10%`** (`2008-01..2026-11`, `227` months, `13.5y`
+out-of-sample prior to D-074). Exact D-074 replica **`M1` (`Weekly, SHY, 7%v`)** delivered
+**`+5.76%/yr` over 18.9y (`7.55%` MTM DD, `MTM_SR +0.96`, `16/19` years+, `0` halts)**,
+**`+8.57%/yr` recent 5y (`4.78%` MTM DD, `MTM_SR +1.37`, `DSR 0.963` even under D-074 cross-family
+variance)**, **earned `+6.8%` in 2008 GFC, `+0.8%` in 2020 COVID, `+6.5%` in 2022 bear market**,
+and passed even at **5× cost stress (`20 bps RT`)**. **`M3` (`Weekly, BIL, 7%v, 2%db`)** delivered
+`+8.79%/yr` recent 5y (`MTM_SR +1.45`, `DSR 0.985`, `+9.4%` in 2022). Next step: build the
+production **Alpaca Paper Trading execution module + 24/7 Linux runner** for `M1`/`M3`.
