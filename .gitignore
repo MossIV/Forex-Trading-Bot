@@ -31,6 +31,8 @@ credentials*.json
 # Runtime state & data artifacts
 state/*.db
 state/*.sqlite
+state/*.sqlite-wal
+state/*.sqlite-shm
 state/*.sqlite3
 state/*.pid
 state/backups/

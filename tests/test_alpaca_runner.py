@@ -298,3 +298,42 @@ class TestStateAndRunner:
 
         assert os.environ["TEST_CORE_ENV_KEY"] == "new_val"
         assert load_env(tmp_path / "does_not_exist.env", quiet=True) is False
+
+    def test_runner_stack_has_zero_third_party_dependencies_and_uses_wal(self, tmp_path):
+        """Guarantees Oracle Linux 10.2 aarch64 system Python 3.12 runs with zero pip installs."""
+        import ast
+        from pathlib import Path
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        local_roots = {"core", "broker", "strategies", "risk", "scripts"}
+        visited: set[Path] = set()
+        third_party: list[tuple[str, str]] = []
+
+        def walk(fp: Path) -> None:
+            if fp in visited or not fp.exists():
+                return
+            visited.add(fp)
+            tree = ast.parse(fp.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                names = (
+                    [a.name for a in node.names]
+                    if isinstance(node, ast.Import)
+                    else ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+                )
+                for name in names:
+                    top = name.split(".")[0]
+                    if top in local_roots:
+                        walk(root.joinpath(*name.split(".")).with_suffix(".py"))
+                    elif top not in sys.stdlib_module_names:
+                        third_party.append((str(fp.relative_to(root)), name))
+
+        walk(root / "scripts" / "alpaca_macro_runner.py")
+        assert third_party == [], f"Unexpected non-stdlib imports in production runner: {third_party}"
+
+        store = AlpacaStateStore(tmp_path / "wal_check.sqlite")
+        try:
+            mode = store._conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            assert str(mode).lower() == "wal"
+        finally:
+            store.close()

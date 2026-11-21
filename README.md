@@ -1,6 +1,6 @@
 # Quantitative Trading Research & Execution Harness
 
-A disciplined, test-driven systematic trading research and execution repository built for a **3,400 NZD** retail account (Python 3.11, **1,051 unit tests**, **76 recorded decisions** in [`docs/DECISIONS.md`](docs/DECISIONS.md)).
+A disciplined, test-driven systematic trading research and execution repository built for a **3,400 NZD** retail account (Python 3.11+, **1,052 unit tests**, **76 recorded decisions** in [`docs/DECISIONS.md`](docs/DECISIONS.md)).
 
 Every strategy claim is verified offline against real broker cost records, strict zero-lookahead replay, time-interleaved risk gating, true daily mark-to-market (MTM) drawdown tracking, live two-pass Deflated Sharpe Ratio (`DSR >= 0.95`), and crash-regime stress tests.
 
@@ -45,7 +45,7 @@ scripts/                Active operational runner (`alpaca_macro_runner.py`), da
   └── legacy_probes/    Archived cTrader FIX / Open API bring-up probes
 deploy/                 24/7 Linux `systemd` service unit (`alpaca-macro-rp.service`) and VPS deployment guide
 docs/                   `DECISIONS.md` (authoritative D-001..D-076 log) and raw study outputs in `docs/analysis/`
-tests/                  1,051 unit tests covering contracts, Alpaca/cTrader clients, risk parity math, risk gates, and runner
+tests/                  1,052 unit tests covering contracts, Alpaca/cTrader clients, risk parity math, risk gates, and runner
 ```
 
 ---
@@ -84,9 +84,12 @@ copy .env.example .env
 
 ### 3. One-Click 24/7 Alpaca Paper Daemon (`D-075` / `D-076`)
 
-On Linux, macOS, or Windows Git Bash:
+Runs with **zero third-party pip packages** (100% Python 3.11+ stdlib) — works out-of-the-box on **Oracle Linux 10.2 `aarch64`** (system Python 3.12, SELinux Enforcing), Ubuntu/Debian, macOS, and Windows Git Bash:
 
 ```bash
+# Preflight check (OS/arch, Python >= 3.11, sqlite3, SSL, NY tzdata, .env, Alpaca Paper API):
+./start_paper_daemon.sh --check
+
 # One-click start in 24/7 unattended paper mode (M3, $1,860 cap, 15m verbose heartbeat, rotating 25 MB log cap):
 ./start_paper_daemon.sh
 
