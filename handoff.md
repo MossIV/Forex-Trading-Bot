@@ -3,9 +3,13 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 992 tests passing, 68 decisions (D-001…D-068). `docs/DEV_STATE.md`
-is **stale** (last updated at D-049) and describes a phase structure the project has since moved
-past. Trust `DECISIONS.md` and this file over it.
+**Current state:** `main` only, 992 tests passing, 68 decisions (D-001…D-068). The merged feature
+branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
+`archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
+where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
+already in `main`'s history, so there is nothing to recover.
+`docs/DEV_STATE.md` is **stale** (last updated at D-049) and describes a phase structure the
+project has since moved past. Trust `DECISIONS.md` and this file over it.
 
 ## What this is
 
@@ -17,9 +21,9 @@ Python 3.11 in `.venv`. Broker access is **cTrader Open API over hand-rolled JSO
 core/         contracts, bar grid, session windows, higher-timeframe alignment
 broker/       openapi protocol, client, adapter, FIX session layer (built, then ruled out)
 costs/        spread, commission, swap — measured from the broker's own symbol records
-strategies/   indicators, base, registry, the strategies tried
-backtest/     the engine: replay, fills, costs, exits
-risk/         sizing, kill switch, correlated heat
+strategies/   indicators, base, registry, schedule.py (the rebalance rules), the strategies tried
+backtest/     the engine: replay, fills, costs, exits — and the optional risk-gate seat
+risk/         sizing, kill switch, correlated heat, gate.py (the layer running inside a backtest)
 validation/   metrics, splits, PBO, monte carlo, and scoring.py (the gates)
 scripts/      every run is a script; each writes to docs/analysis/
 ```
@@ -106,32 +110,72 @@ code cannot find the code's error.
 it would have changed no verdict while looking like protection. Before trusting any assertion,
 ask **what input would make it fail**, and if there is none, delete it or fix it.
 
-**Timing is the wrong instrument for a correctness property.** A performance guard based on
-wall-clock time failed intermittently under load, then failed alone but passed in the suite,
-then the reverse. It now counts the elements the strategy actually reads, which is deterministic.
+**A limit that runs only in a unit test is a description, not a limit.** The whole risk layer —
+halts, margin ceiling, spread rule, R-4.4 windows — had a test per veto and **no caller**: the
+engine took a `sizing` callable and one script injected one. So every published drawdown had been
+produced with no halt in force until D-066 wired it in (`risk/gate.py`, opt-in). Wiring it moved
+one family from a 79.2% drawdown to 42.0% on identical bars. **Before quoting a number, check the
+thing that would have bounded it was actually running.**
+
+**A parameter that feeds a correction must be exercised with a non-default value.** `n_trials` was
+declared by every search script while its sibling `variance_of_sharpe` defaulted to 0 — and the
+benchmark is proportional to `sqrt(variance)`, so the trial count corrected for nothing at all
+(D-067). It read as a working multiple-testing correction for the whole project's life.
+
+**`SPECIFICATIONS.md` is stale on the interface, and it is nominally the source of truth for
+*what*.** **R-7.5 still mandates FIX 4.4** (and the Phase-1 row with it) while D-026/D-027/D-028
+settled the FIX refusal and the cTrader Open API pivot. Read requirements there, but take the
+interface from `DECISIONS.md`.
 
 **The D1 bar close *is* the rollover.** Every D1 bar is stamped at NY 17:00, so a system trading
 the daily close trades at the widest spread of the day, and R-4.4 cannot be applied to D1 at all
 because every entry falls inside the window. Execute on a shorter bar
-(`signal_bars_by_symbol=`).
+(`signal_bars_by_symbol=`). The interaction is worse than useless in a gated run: because the
+window is fixed in UTC while the stamp moves with US DST, a gated D1 backtest admits entries
+**only while New York is on EDT** (D-067) — a seasonal sample, not a measurement.
+
+**Timing is the wrong instrument for a correctness property.** A performance guard based on
+wall-clock time failed intermittently under load, then failed alone but passed in the suite,
+then the reverse. It now counts the elements the strategy actually reads, which is deterministic.
 
 **A test's own harness can be what it measures.** Two versions of the performance guard measured
 the harness's `bars[:i+1]` slicing rather than the strategy. When a measurement surprises you,
 check what else it could be measuring.
 
+**A check can be right about the file and wrong about the question.** A grep for `^\*\*Answer:\*\*$`
+reported QUESTIONS.md as 18 unanswered while all 20 were answered — the answers sit on the line
+*after* the marker. The file was correct and the check was written from the wrong premise, which
+is this repo's most repeated defect. When a check reports a problem, confirm the premise before
+acting on the finding.
+
 ## Where things are
 
 - **Every recorded result has its raw output in `docs/analysis/`**, named for its decision. If a
   number in `DECISIONS.md` looks wrong, the log that produced it is there.
-- **`validation/scoring.py` holds all four gates.** `score_candidate()` is the entry point;
-  `CandidateScore.passes` requires every gate and `report()` names which one refused.
+- **`validation/scoring.py` holds the gates** — fold/period consistency, two windows with the
+  recent one deciding, worst case at the size tested, deflated Sharpe with the trials *and their
+  variance* declared, and economics. `score_candidate()` is the entry point; `CandidateScore.passes`
+  requires every one and `report()` names which refused, plus a **NOTE when the deflation is inert**
+  (variance 0 — see D-067).
 - **`scripts/`** — each search writes to stdout; redirect to a file and append to `docs/analysis/`.
+  `xsmom_search.py` and `carry_search.py` also print the **account requirement** per pair and
+  **duplicate configurations**, so neither a misleading headline nor a lever that did nothing can
+  pass unnoticed.
 - **`reports/`** is gitignored and holds data, not source: the bar cache, the symbol-record
   cache, the spread profile. Deleting it is safe but means re-fetching.
+- **`docs/QUESTIONS.md` is CLOSED** — all 20 answered, banner at the top naming where four of the
+  answers were later superseded (D-013, D-017, D-014). Do not go answering it again.
+- **Deleted branches live on as tags**: `git tag` lists `archive/<branch>`, each annotated with
+  what it did and which merge commit it landed in.
 
 ## The honest summary
 
-Four families tested, three closed, one that passes the gates and returns under 1% a year. **No
-strategy found is worth trading.** The remaining levers are about the ratio between return and
-risk rather than the size of either. The harness is the durable output — it has killed six
-candidates including five of the author's own claims, for stated and checkable reasons.
+**Five families tested, four closed, and the one that survives the statistics is not worth
+trading.** Carry passes every statistical gate and fails the economics gate, returning under 1% a
+year on the capital it requires; cross-sectional momentum fails all of them (0 of 7 variants, DSR
+0.000); compression-pullback and time-series momentum were withdrawn earlier, each for a stated
+reason. **No strategy found is worth trading.** The remaining levers are about the ratio between
+return and risk rather than the size of either — and the binding constraint on a small account is
+the **account size itself**, at ~10,900–18,500 NZD depending on the family (D-068), not a better
+signal. The harness is the durable output: it has killed every candidate it has examined,
+including several of the author's own claims, for stated and checkable reasons.

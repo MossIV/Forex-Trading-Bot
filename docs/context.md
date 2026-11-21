@@ -17,6 +17,7 @@ The other documents are:
 | `research/` | Six research passes with citations, written before any code. |
 | `analysis/` | Raw run outputs — one file per recorded result, kept so a number can be re-checked. |
 | `DEV_STATE.md` | The phase tracker. **Stale**: last updated at D-049. `DECISIONS.md` is current. |
+| `QUESTIONS.md` | The questions asked before the build. **Closed** — all 20 answered, with the four answers since superseded flagged at the top. |
 | `../handoff.md` | Read before editing: the decisions not to reopen, and the traps. |
 | This file | The story: what happened, in order, and why. |
 
@@ -46,7 +47,7 @@ ignores costs will always look good; one that charges them honestly will usually
 
 ## 3. What was built
 
-The durable output is a **validation harness**, not a strategy. It has four gates, and each was
+The durable output is a **validation harness**, not a strategy. It has five gates, and each was
 added because a candidate got past the previous set for a reason that turned out not to be
 evidence:
 
@@ -56,7 +57,9 @@ evidence:
 3. **Worst case at the size tested** — because a rule that decides on the recent window is
    structurally blind to crash risk: a crash-prone strategy looks *better* recently, having not
    yet crashed.
-4. **Economics** — because a result can be statistically real and still not worth doing. The
+4. **Deflated Sharpe, with the trials and their variance declared** — because trying enough
+   configurations makes the best of them look good by selection alone.
+5. **Economics** — because a result can be statistically real and still not worth doing. The
    return on the capital the strategy *requires* must clear the better of two alternatives: a
    term deposit (no drawdown, no work) or an equity index (risky, no work).
 
@@ -67,7 +70,7 @@ signals on.
 
 ## 4. The families, and how each ended
 
-Four were tested. Three are closed.
+Five were tested. Four are closed.
 
 **Compression-pullback** — chop, then a volume-backed expansion candle, then enter on the
 correction. On H4 it produced 81 trades in five and a half years, which is too few to judge; on
@@ -94,11 +97,19 @@ passes the statistical gates and returns **under 1% a year** on the capital it r
 a term deposit's 3.5–4% with no drawdown and no work. It also needs roughly five to seven times
 the account it was tested on.
 
+**Cross-sectional momentum** — rank the pairs against each other, hold the strongest long and the
+weakest short, so a market-wide move is held on both sides and cancels. It is the only family that
+reads data the engine never handed it — a market snapshot queried with a bisect — which makes it
+the family most able to fabricate an edge, so the look-ahead property is asserted directly: rebuild
+every series with the future replaced by a crash and require the ranking at a past moment to be
+unchanged. Seven variants, seven losses, no variant close, deflated Sharpe 0.000. **A failure here
+says the pairs do not diverge predictably, not that they do not diverge.**
+
 ## 5. What went wrong
 
-Seven bugs were found. **All seven were in code written during this project**, and none was an
-arithmetic error. They share one shape: **a check that looked like it was asking a question it
-was structurally unable to ask.**
+Seven bugs were found in code written during this project, and later three more in what the code
+was *wired to*. **None was a computational error.** They share one shape: **a check that looked
+like it was asking a question it was structurally unable to ask.**
 
 - A silent `except` swallowed a schema mismatch, so three backtest runs were labelled "measured"
   while quietly using flat spreads — the more optimistic model.
@@ -116,19 +127,36 @@ was structurally unable to ask.**
 - And a commit message claimed "verified by running it three times" from output that showed
   three **failures**.
 
+The three later ones were not in a strategy but in what surrounded it:
+
+- **The whole risk layer was built, tested, and called by nothing.** Every veto had a unit test;
+  the engine took a `sizing` callable and one script injected one, so the halts, the margin
+  ceiling, the spread rule and the R-4.4 windows were **described but not in force**. Every
+  published drawdown had been produced with no halt running — one family moved from 79.2% to 42.0%
+  on identical bars once it was wired in. A limit exercised only by its own test is a description,
+  not a limit.
+- **The multiple-testing correction corrected for nothing.** The trial count was declared by every
+  search script while the variance that scales the benchmark was left at its default of zero, and
+  the benchmark is proportional to its square root — so `n_trials` changed no verdict while reading
+  as a correction, and every "deflated" figure outside the harness was an undeflated one.
+- **The rebalance schedule was a property of the data window.** Counting bars from wherever the
+  cached series began meant re-fetching history silently moved every rebalance date, so results
+  were reproducible for one cache and not in principle.
+
 Every fix came from one question: **what input would make this fail?** — and finding none.
 
 ## 6. Where it stands
 
 **No strategy found is worth trading.** That is the answer the harness produced, and it is a
-measured answer rather than an absence of one: four families, dozens of configurations, and the
+measured answer rather than an absence of one: five families, dozens of configurations, and the
 deflated Sharpe computed with the trials declared.
 
 The constraint is no longer methodology. It is that **no edge found at retail costs and retail
-account sizes is large enough to matter.** The remaining levers are all about the ratio between
-return and risk rather than the size of either — a different family, tighter-spread instruments,
-or a broker with finer lot granularity than 0.01.
+account sizes is large enough to matter.** On a small account the binding constraint is the
+**account size itself**: a D1 stop on a cross needs an account of ~18,500 NZD for the minimum lot
+to sit inside a 0.5% risk budget, and ~10,900 for a 300-pip one — so the levers are a different
+family, tighter-spread instruments, or a broker with finer lot granularity than 0.01.
 
-What is genuinely reusable is the harness. It has killed six candidates including five of the
-author's own claims, and it did so for stated, checkable reasons. A future candidate that
-survives all four gates will have earned the description.
+What is genuinely reusable is the harness. It has killed every candidate it has examined —
+including the author's own claims, several times over — and it did so for stated, checkable
+reasons. A future candidate that survives all five gates will have earned the description.
