@@ -22,7 +22,10 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import logging
+from logging.handlers import RotatingFileHandler
 import os
+import signal
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -39,16 +42,17 @@ from broker.alpaca_client import (  # noqa: E402
     AlpacaApiError,
     AlpacaAsset,
     AlpacaClient,
+    AlpacaClock,
     AlpacaOrder,
     AlpacaPosition,
     AlpacaQuote,
 )
+from core.env import load_env  # noqa: E402
 from risk.alpaca_state import (  # noqa: E402
     DEFAULT_ALPACA_STATE_PATH,
     AlpacaStateStore,
     rebalance_period_key,
 )
-from scripts.fix_probe import load_env  # noqa: E402
 from strategies.macro_risk_parity import (  # noqa: E402
     PRESETS,
     MacroRiskParityConfig,
@@ -60,6 +64,86 @@ from strategies.macro_risk_parity import (  # noqa: E402
 
 NY = ZoneInfo("America/New_York")
 TERMINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "rejected", "suspended"})
+DEFAULT_LOG_PATH = Path("logs/alpaca_macro_rp.log")
+
+logger = logging.getLogger("alpaca_macro_rp")
+
+
+def setup_logging(log_file: Path | None = None, *, verbose: bool = False) -> logging.Logger:
+    """Configure console + 25 MB-capped rotating file logging (zero unbounded disk growth)."""
+    level = logging.DEBUG if verbose else logging.INFO
+    logger.setLevel(level)
+    logger.handlers.clear()
+    logger.propagate = False
+
+    fmt = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%SZ",
+    )
+    fmt.converter = time.gmtime
+
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setLevel(level)
+    sh.setFormatter(fmt)
+    logger.addHandler(sh)
+
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(
+            str(log_file),
+            maxBytes=5 * 1024 * 1024,  # 5 MB per file
+            backupCount=5,             # max 25 MB total on disk
+            encoding="utf-8",
+        )
+        fh.setLevel(level)
+        fh.setFormatter(fmt)
+        logger.addHandler(fh)
+
+    return logger
+
+
+def _emit(msg: str, *, error: bool = False) -> None:
+    """Emit to rotating logger when running as daemon, else stdout/stderr cleanly."""
+    if any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
+        for line in msg.splitlines():
+            (logger.error if error else logger.info)("%s", line)
+    else:
+        print(msg, file=sys.stderr if error else sys.stdout)
+
+
+def format_heartbeat(
+    *,
+    mode: str,
+    cfg: MacroRiskParityConfig,
+    clock: AlpacaClock,
+    equity_usd: float,
+    peak_usd: float,
+    drawdown_pct: float,
+    kill_state: str,
+    period_key: str,
+    period_done: bool,
+    positions: Mapping[str, AlpacaPosition],
+    uptime_seconds: float,
+    verbose: bool = False,
+) -> str:
+    """Format a compact 1-line heartbeat (plus per-position detail when verbose=True)."""
+    hrs, rem = divmod(int(uptime_seconds), 3600)
+    mins = rem // 60
+    managed = {s: positions[s] for s in cfg.all_symbols if s in positions}
+    mkt = "OPEN" if clock.is_open else f"CLOSED(next={clock.next_open.astimezone(NY):%a %H:%M %Z})"
+    line = (
+        f"HEARTBEAT | mode={mode} preset={cfg.preset} market={mkt} | "
+        f"eq=${equity_usd:,.2f} peak=${peak_usd:,.2f} DD={drawdown_pct:.2%} ks={kill_state} | "
+        f"period={period_key} done={'yes' if period_done else 'no'} | "
+        f"pos={len(managed)} | uptime={hrs}h{mins:02d}m"
+    )
+    if verbose and managed:
+        parts = [
+            f"{s}:${p.market_value:,.2f}({(p.market_value / equity_usd * 100.0 if equity_usd > 0 else 0.0):.1f}%)"
+            for s, p in sorted(managed.items())
+        ]
+        line += " | holdings=[" + " ".join(parts) + "]"
+    return line
 
 
 def last_completed_trading_day(now_utc: datetime) -> date:
@@ -309,7 +393,7 @@ def execute_rebalance_cycle(
     )
 
     mode_label = "DRY RUN (NO ORDERS)" if dry_run else ("LIVE" if not client.is_paper else "PAPER EXECUTE")
-    print(
+    _emit(
         format_blotter(
             mode_label=mode_label,
             account=account,
@@ -339,7 +423,7 @@ def execute_rebalance_cycle(
 
     if not plan.all_orders:
         store.finish_rebalance_run(run_id, "completed", "no_orders_needed")
-        print("Rebalance complete: zero orders required.")
+        _emit("Rebalance complete: zero orders required.")
         return 0, plan
 
     # Phase 1: Execute ALL sells first and wait for fills
@@ -362,7 +446,7 @@ def execute_rebalance_cycle(
                 quote_mid=q_mid,
             )
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
-            print(
+            _emit(
                 f"  SELL {planned.symbol:<4} status={res.status} filled={res.filled_qty:.6g} "
                 f"@ {res.filled_avg_price or 0.0:.4f} (slip={slip_s})"
             )
@@ -370,7 +454,7 @@ def execute_rebalance_cycle(
                 failed_orders.append(f"SELL {planned.symbol}:{res.status}")
         except AlpacaApiError as exc:
             failed_orders.append(f"SELL {planned.symbol}:ERROR")
-            print(f"  ERROR submitting SELL {planned.symbol}: {exc}", file=sys.stderr)
+            _emit(f"  ERROR submitting SELL {planned.symbol}: {exc}", error=True)
 
     # Refresh cash & positions before buys so 1x cash account never exceeds settled buying power
     acct_post_sell = client.get_account()
@@ -393,7 +477,7 @@ def execute_rebalance_cycle(
         if buy_scale < 0.9999 and planned.notional_usd is not None:
             scaled_usd = round(planned.notional_usd * buy_scale, 2)
             if scaled_usd < cfg.min_order_usd:
-                print(f"  SKIP BUY {planned.symbol}: scaled notional ${scaled_usd:.2f} < min ${cfg.min_order_usd:.2f}")
+                _emit(f"  SKIP BUY {planned.symbol}: scaled notional ${scaled_usd:.2f} < min ${cfg.min_order_usd:.2f}")
                 continue
             adj = PlannedOrder(
                 symbol=planned.symbol,
@@ -425,7 +509,7 @@ def execute_rebalance_cycle(
                 quote_mid=q_mid,
             )
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
-            print(
+            _emit(
                 f"  BUY  {adj.symbol:<4} status={res.status} filled={res.filled_qty:.6g} "
                 f"@ {res.filled_avg_price or 0.0:.4f} (slip={slip_s})"
             )
@@ -433,11 +517,11 @@ def execute_rebalance_cycle(
                 failed_orders.append(f"BUY {adj.symbol}:{res.status}")
         except AlpacaApiError as exc:
             failed_orders.append(f"BUY {adj.symbol}:ERROR")
-            print(f"  ERROR submitting BUY {adj.symbol}: {exc}", file=sys.stderr)
+            _emit(f"  ERROR submitting BUY {adj.symbol}: {exc}", error=True)
 
     status = "completed" if not failed_orders else "partial_failure"
     store.finish_rebalance_run(run_id, status, "; ".join(failed_orders))
-    print(f"Rebalance run #{run_id} finished: status={status}")
+    _emit(f"Rebalance run #{run_id} finished: status={status}")
     return (0 if not failed_orders else 5), plan
 
 
@@ -496,7 +580,7 @@ def run_snapshot(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskPa
         decision=kd,
         positions={s: round(p.market_value, 2) for s, p in positions.items() if s in cfg.all_symbols},
     )
-    print(f"Snapshot saved ({ny_today}): eq=${tracked_eq:,.2f} peak=${pk:,.2f} DD={ks_dd:.2%} state={kd.state.value}")
+    _emit(f"Snapshot saved ({ny_today}): eq=${tracked_eq:,.2f} peak=${pk:,.2f} DD={ks_dd:.2%} state={kd.state.value}")
     return 0
 
 
@@ -508,40 +592,112 @@ def run_daemon(
     execute: bool,
     capital_cap_usd: float | None,
     feed: str,
+    heartbeat_minutes: float = 15.0,
+    verbose: bool = False,
+    poll_seconds: float = 60.0,
 ) -> int:
-    """24/7 Linux-friendly scheduler loop: daily 16:05 NY snapshot + weekly/biweekly 09:35 NY rebalance."""
-    print(
-        f"Starting 24/7 Alpaca Macro Risk-Parity daemon (preset={cfg.preset}, "
-        f"mode={'EXECUTE' if execute else 'DRY-RUN'}, cadence={cfg.rebalance_cadence})...",
-        flush=True,
+    """24/7 Linux-friendly scheduler loop: daily 16:05 NY snapshot + weekly/biweekly 09:35 NY rebalance.
+
+    Emits a lightweight structured heartbeat on startup and every ``heartbeat_minutes`` (default 15m;
+    0 disables). Uses a single 60-second wake cycle with rotating log cap (max 25 MB on disk) so
+    CPU, network, and disk overhead are negligible.
+    """
+    stop_requested = False
+
+    def _handle_stop(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        logger.info("DAEMON SHUTDOWN requested by signal %s; exiting cleanly after current tick.", signum)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_stop)
+            except ValueError:  # non-main thread during tests
+                pass
+
+    mode_str = "PAPER_EXEC" if (execute and client.is_paper) else ("LIVE_EXEC" if execute else "DRY_RUN")
+    logger.info(
+        "DAEMON START | mode=%s preset=%s cadence=%s cap=%s heartbeat=%gm verbose=%s",
+        mode_str,
+        cfg.preset,
+        cfg.rebalance_cadence,
+        f"${capital_cap_usd:,.2f}" if capital_cap_usd else "100%_equity",
+        heartbeat_minutes,
+        verbose,
     )
+
+    started_mono = time.monotonic()
+    last_hb_mono = -1e9  # emit first heartbeat immediately on startup
+    hb_interval_s = max(0.0, float(heartbeat_minutes) * 60.0)
     last_snapshot_date: date | None = None
-    while True:
+
+    while not stop_requested:
         try:
             now_utc = datetime.now(timezone.utc)
             ny_now = now_utc.astimezone(NY)
             clock = client.get_clock()
+            pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
+            period_done = store.has_completed_period(pkey, cfg.preset)
 
             # 1. Rebalance window: first open market day of the period, >= 09:35 NY (5m auction settle)
-            if clock.is_open and (ny_now.hour, ny_now.minute) >= (9, 35) and (ny_now.hour, ny_now.minute) < (15, 45):
-                pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
-                if not store.has_completed_period(pkey, cfg.preset):
-                    print(f"[{ny_now:%Y-%m-%d %H:%M %Z}] Triggering rebalance for {pkey}...", flush=True)
-                    execute_rebalance_cycle(
-                        client, store, cfg,
-                        dry_run=not execute,
-                        capital_cap_usd=capital_cap_usd,
-                        feed=feed,
-                    )
+            if clock.is_open and (9, 35) <= (ny_now.hour, ny_now.minute) < (15, 45) and not period_done:
+                logger.info("REBALANCE TRIGGER | ny=%s period=%s preset=%s", ny_now.strftime("%Y-%m-%d %H:%M %Z"), pkey, cfg.preset)
+                rc, _ = execute_rebalance_cycle(
+                    client, store, cfg,
+                    dry_run=not execute,
+                    capital_cap_usd=capital_cap_usd,
+                    feed=feed,
+                )
+                logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
+                period_done = store.has_completed_period(pkey, cfg.preset)
 
             # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays
             if ny_now.weekday() < 5 and (ny_now.hour, ny_now.minute) >= (16, 5) and last_snapshot_date != ny_now.date():
                 run_snapshot(client, store, cfg, capital_cap_usd)
                 last_snapshot_date = ny_now.date()
-        except Exception as exc:  # noqa: BLE001 — daemon logs loud error and retries next tick
-            print(f"[DAEMON ERROR {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}Z] {exc}", file=sys.stderr, flush=True)
+                logger.info("EOD SNAPSHOT recorded for %s", ny_now.date().isoformat())
 
-        time.sleep(60.0)
+            # 3. Lightweight verbose heartbeat (zero overhead: fires every heartbeat_minutes)
+            now_mono = time.monotonic()
+            if hb_interval_s > 0.0 and (now_mono - last_hb_mono) >= hb_interval_s:
+                account = client.get_account()
+                positions = client.list_positions()
+                managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
+                tracked_eq = (
+                    min(account.equity, max(managed_val, capital_cap_usd))
+                    if capital_cap_usd
+                    else account.equity
+                )
+                _, kd, ks_dd = store.build_kill_switch(tracked_eq)
+                peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
+                hb = format_heartbeat(
+                    mode=mode_str,
+                    cfg=cfg,
+                    clock=clock,
+                    equity_usd=tracked_eq,
+                    peak_usd=peak,
+                    drawdown_pct=ks_dd,
+                    kill_state=kd.state.value,
+                    period_key=pkey,
+                    period_done=period_done,
+                    positions=positions,
+                    uptime_seconds=now_mono - started_mono,
+                    verbose=verbose,
+                )
+                logger.info("%s", hb)
+                last_hb_mono = now_mono
+        except Exception as exc:  # noqa: BLE001 — daemon logs loud error and retries next tick
+            logger.error("DAEMON TICK ERROR: %s", exc)
+
+        # Interruptible sleep so SIGTERM exits within 1 second
+        sleep_end = time.monotonic() + poll_seconds
+        while not stop_requested and time.monotonic() < sleep_end:
+            time.sleep(min(1.0, max(0.05, sleep_end - time.monotonic())))
+
+    logger.info("DAEMON STOPPED cleanly.")
+    return 0
 
 
 def main() -> int:
@@ -556,12 +712,17 @@ def main() -> int:
     parser.add_argument("--preset", choices=sorted(PRESETS.keys()), default="m3", help="m3=Weekly BIL 2%db (default), m1=Weekly SHY, m4=Bi-Weekly BIL")
     parser.add_argument("--capital-cap-usd", type=float, default=None, help="optional USD capital cap (e.g. 1860 to mirror 3,400 NZD on a $100k paper account)")
     parser.add_argument("--state", type=Path, default=DEFAULT_ALPACA_STATE_PATH)
+    parser.add_argument("--log-file", type=Path, default=DEFAULT_LOG_PATH, help="rotating log file path (default logs/alpaca_macro_rp.log, max 25 MB)")
+    parser.add_argument("--heartbeat-minutes", type=float, default=15.0, help="daemon heartbeat interval in minutes (default 15; 0 disables)")
+    parser.add_argument("--verbose", action="store_true", help="include per-position holdings in heartbeats and verbose debug logs")
     parser.add_argument("--feed", choices=("iex", "sip"), default="iex")
     parser.add_argument("--force", action="store_true", help="allow re-running an already-completed rebalance period")
     parser.add_argument("--wait-for-open", action="store_true", help="if --execute called pre-market, wait until market open + 5m settle")
     parser.add_argument("--daemon-execute", action="store_true", help="enable real paper order submission inside --daemon")
     parser.add_argument("--allow-live", action="store_true", help="required (alongside ALPACA_ALLOW_LIVE=YES_I_UNDERSTAND) to use api.alpaca.markets")
     args = parser.parse_args()
+
+    setup_logging(args.log_file if args.daemon else None, verbose=args.verbose)
 
     load_env()
     api_key = os.environ.get("ALPACA_API_KEY", "").strip()
@@ -587,6 +748,8 @@ def main() -> int:
                 execute=args.daemon_execute,
                 capital_cap_usd=args.capital_cap_usd,
                 feed=args.feed,
+                heartbeat_minutes=args.heartbeat_minutes,
+                verbose=args.verbose,
             )
 
         dry_run = not args.execute

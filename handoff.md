@@ -3,10 +3,10 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 1,048 tests passing, 76 decisions (D-001…D-076). The merged feature
+**Current state:** `main`, 1,051 tests passing, 76 decisions (D-001…D-076). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional`, `archive/feat-strategy-improvements`,
-`archive/feat-alpaca-macro-runner` — each annotated with what it did and
+`archive/feat-alpaca-macro-runner`, `archive/chore-repo-organise-and-launcher` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
 already in `main`'s history, so there is nothing to recover.
 `docs/DEV_STATE.md` is **stale** (last updated at D-049) and describes a phase structure the
@@ -19,14 +19,16 @@ Python 3.11 in `.venv`. Broker access is **cTrader Open API over hand-rolled JSO
 (D-027). Everything runs from a cache; a backtest needs no broker connection at all.
 
 ```
-core/         contracts, bar grid, session windows, higher-timeframe alignment
-broker/       openapi protocol, client, adapter, FIX session layer (built, then ruled out)
-costs/        spread, commission, swap — measured from the broker's own symbol records
-strategies/   indicators, base, registry, schedule.py (the rebalance rules), the strategies tried
-backtest/     the engine: replay, fills, costs, exits — and the optional risk-gate seat
-risk/         sizing, kill switch, correlated heat, gate.py (the layer running inside a backtest)
-validation/   metrics, splits, PBO, monte carlo, and scoring.py (the gates)
-scripts/      every run is a script; each writes to docs/analysis/
+start_paper_daemon.sh   one-click 24/7 Alpaca paper daemon launcher (15m verbose heartbeat, 25 MB rotating log)
+core/                   contracts, bar grid, session windows, higher-timeframe alignment, env loader (`env.py`)
+broker/                 Alpaca REST v2 client (paper-locked), cTrader Open API client/adapter, legacy FIX layer
+costs/                  spread, commission, swap — measured from the broker's own symbol records
+strategies/             indicators, base, registry, schedule.py, `macro_risk_parity.py` (D-075 PASS), FX/CFD families
+backtest/               the engine: replay, fills, costs, exits — and the optional risk-gate seat
+risk/                   sizing, kill switch, correlated heat, gate.py, persistent `alpaca_state.py` ledger
+validation/             metrics, splits, PBO, monte carlo, and scoring.py (the gates)
+scripts/                active runner (`alpaca_macro_runner.py`), data fetchers, shared helpers;
+                        historical studies in `scripts/research/`, archived probes in `scripts/legacy_probes/`
 ```
 
 Run the tests with `.venv/Scripts/python.exe -m pytest`. **Never pipe pytest through `tail`** —

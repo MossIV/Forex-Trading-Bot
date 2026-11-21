@@ -1,6 +1,6 @@
 # Quantitative Trading Research & Execution Harness
 
-A disciplined, test-driven systematic trading research and execution repository built for a **3,400 NZD** retail account (Python 3.11, **1,048 unit tests**, **76 recorded decisions** in [`docs/DECISIONS.md`](docs/DECISIONS.md)).
+A disciplined, test-driven systematic trading research and execution repository built for a **3,400 NZD** retail account (Python 3.11, **1,051 unit tests**, **76 recorded decisions** in [`docs/DECISIONS.md`](docs/DECISIONS.md)).
 
 Every strategy claim is verified offline against real broker cost records, strict zero-lookahead replay, time-interleaved risk gating, true daily mark-to-market (MTM) drawdown tracking, live two-pass Deflated Sharpe Ratio (`DSR >= 0.95`), and crash-regime stress tests.
 
@@ -31,18 +31,21 @@ Across **75 decisions**, eight strategy families, four timeframes (`M5`, `M15`, 
 ## Repository Layout
 
 ```text
-core/         Data contracts (Candle, Signal, OrderIntent, Timeframe incl. M5), bar grid, NY session windows
-broker/       Alpaca REST v2 Trading+Data client (paper-locked by default) & cTrader Open API JSON-over-TLS client
-costs/        Broker-measured spreads, commissions, PIPS & PERCENTAGE (360-day) swaps, FX conversion
-data/         SQLite OHLCV bar cache (`data/cache/`, gitignored) and broker symbol-record cache
-strategies/   D-075 5-Macro Risk-Parity Trend (`macro_risk_parity.py`) + FX/CFD trend, Donchian, Carry, MA, XSMOM
-backtest/     Replay engine (single-symbol & time-interleaved portfolio), pessimistic fills, cost accounting
-risk/         Sizing, D-010 KillSwitch (10%/15%), correlated heat, RiskGate, persistent `alpaca_state.py` ledger
-validation/   5-gate acceptance harness (`scoring.py`), live two-pass DSR, PBO, Monte Carlo, `diagnostics.py`
-scripts/      `alpaca_macro_runner.py` (paper runner/daemon) + reproducible research, audit, and fetch scripts
-deploy/       24/7 Linux `systemd` service unit (`alpaca-macro-rp.service`) and VPS deployment guide
-docs/         `DECISIONS.md` (authoritative D-001..D-076 log) and raw study outputs in `docs/analysis/`
-tests/        1,048 unit tests covering contracts, Alpaca/cTrader clients, risk parity math, risk gates, and runner
+start_paper_daemon.sh   One-click 24/7 unattended Alpaca paper daemon launcher (--fg, --status, --logs, --stop, --dry-run)
+core/                   Data contracts (Candle, Signal, OrderIntent, Timeframe incl. M5), bar grid, NY sessions, env loader (`env.py`)
+broker/                 Alpaca REST v2 Trading+Data client (paper-locked by default) & cTrader Open API JSON-over-TLS client
+costs/                  Broker-measured spreads, commissions, PIPS & PERCENTAGE (360-day) swaps, FX conversion
+data/                   SQLite OHLCV bar cache (`data/cache/`, gitignored) and broker symbol-record cache
+strategies/             D-075 5-Macro Risk-Parity Trend (`macro_risk_parity.py`) + FX/CFD trend, Donchian, Carry, MA, XSMOM
+backtest/               Replay engine (single-symbol & time-interleaved portfolio), pessimistic fills, cost accounting
+risk/                   Sizing, D-010 KillSwitch (10%/15%), correlated heat, RiskGate, persistent `alpaca_state.py` ledger
+validation/             5-gate acceptance harness (`scoring.py`), live two-pass DSR, PBO, Monte Carlo, `diagnostics.py`
+scripts/                Active operational runner (`alpaca_macro_runner.py`), data fetchers, & shared helpers
+  ├── research/         Standalone historical study & validation scripts (D-058..D-075)
+  └── legacy_probes/    Archived cTrader FIX / Open API bring-up probes
+deploy/                 24/7 Linux `systemd` service unit (`alpaca-macro-rp.service`) and VPS deployment guide
+docs/                   `DECISIONS.md` (authoritative D-001..D-076 log) and raw study outputs in `docs/analysis/`
+tests/                  1,051 unit tests covering contracts, Alpaca/cTrader clients, risk parity math, risk gates, and runner
 ```
 
 ---
@@ -79,7 +82,24 @@ copy .env.example .env
 
 > Never pipe `pytest` through `tail` — piping hides non-zero exit codes.
 
-### 3. Run the Alpaca Paper-Trading Runner (`D-075` / `D-076`)
+### 3. One-Click 24/7 Alpaca Paper Daemon (`D-075` / `D-076`)
+
+On Linux, macOS, or Windows Git Bash:
+
+```bash
+# One-click start in 24/7 unattended paper mode (M3, $1,860 cap, 15m verbose heartbeat, rotating 25 MB log cap):
+./start_paper_daemon.sh
+
+# Monitor live heartbeats / check portfolio & KillSwitch / stop cleanly:
+./start_paper_daemon.sh --logs
+./start_paper_daemon.sh --status
+./start_paper_daemon.sh --dry-run
+./start_paper_daemon.sh --stop
+```
+
+> **Zero-overhead heartbeat:** the daemon wakes once every 60s and emits one verbose heartbeat every 15 minutes (`~4 lines/hr`, 2 lightweight GETs / 15m vs Alpaca's 200 req/min limit, `< 1 ms` CPU, hard-capped at `25 MB` rotating log disk via `logs/alpaca_macro_rp.log`). Override defaults with `PRESET=m1`, `CAPITAL_CAP_USD=none`, `HEARTBEAT_MINUTES=0`, or `VERBOSE=0`.
+
+Direct Python CLI (Windows PowerShell or Linux):
 
 ```powershell
 # Preview Monday target weights and planned orders (read-only, ZERO orders):
@@ -91,8 +111,8 @@ copy .env.example .env
 # Check live paper portfolio, persisted D-010 KillSwitch drawdown, and realized fill slippage:
 .venv\Scripts\python.exe scripts\alpaca_macro_runner.py --status
 
-# Run 24/7 unattended (daily 16:05 NY MTM snapshot + weekly Monday 09:35 NY rebalance):
-.venv\Scripts\python.exe scripts\alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860
+# Run 24/7 unattended (daily 16:05 NY MTM snapshot + weekly Monday 09:35 NY rebalance + 15m verbose heartbeat):
+.venv\Scripts\python.exe scripts\alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860 --heartbeat-minutes 15 --verbose
 ```
 
 For unattended Linux VPS deployment (`systemd`), see [`deploy/README.md`](deploy/README.md) and [`deploy/alpaca-macro-rp.service`](deploy/alpaca-macro-rp.service).
@@ -101,23 +121,23 @@ For unattended Linux VPS deployment (`systemd`), see [`deploy/README.md`](deploy
 
 ```powershell
 # D-075: 18.9-year (2008-2026) crash-test of 5-Macro Risk-Parity Trend (first 5-gate PASS)
-.venv\Scripts\python.exe scripts\macro_rp_18y_crash_study.py
+.venv\Scripts\python.exe scripts\research\macro_rp_18y_crash_study.py
 
 # D-074: Head-to-head Alpaca Cash vs BlackBull CFDs swing/ETF study (requires Alpaca D1 cache)
 .venv\Scripts\python.exe scripts\fetch_alpaca_d1_total_return.py
 .venv\Scripts\python.exe scripts\swing_head_to_head_study.py
 
 # D-070: Cross-asset BlackBull CFD study (SPX500, WTI, XAUUSD, NAS100 + FX)
-.venv\Scripts\python.exe scripts\cross_asset_study.py
+.venv\Scripts\python.exe scripts\research\cross_asset_study.py
 
 # D-071 / D-073: 5-minute Stocks-in-Play ORB study (BlackBull or 5.9y Alpaca M5 cache)
-.venv\Scripts\python.exe scripts\us_equities_orb_study.py --universe core --risk-fraction 0.0035
+.venv\Scripts\python.exe scripts\research\us_equities_orb_study.py --universe core --risk-fraction 0.0035
 ```
 
 ---
 
 ## Documentation
 
-- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Complete chronological decision log (**D-001…D-075**).
+- [`docs/DECISIONS.md`](docs/DECISIONS.md) — Complete chronological decision log (**D-001…D-076**).
 - [`handoff.md`](handoff.md) — Concise engineering brief, locked invariants, and known traps.
 - [`docs/analysis/`](docs/analysis/) — Unedited raw stdout logs backing every recorded decision.
