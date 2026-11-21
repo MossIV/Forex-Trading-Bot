@@ -4909,6 +4909,39 @@ Read-only query of BlackBull's live symbol catalogue (`docs/analysis/d071-us-equ
    - **Gate A (Live 09:30–09:40 NY spread/slippage measurement on BlackBull):** Must verify real opening-bell spreads + slippage stay within the `+$0.06/sh` RT extra-slippage budget (Friday-close snapshots are not opening-bell quotes).
    - **Gate B (Multi-year out-of-sample 5m verification + wider BlackBull universe):** Need 3–5+ years of US equity M5 bars (including 2022 bear market) and expansion from 82 stocks toward BlackBull's full 1,074 regular US equity CFDs so `RVOL` selects genuine high-catalyst Stocks in Play (`RVOL >= 3–5×`).
 
+---
+
+## D-072 — Path A Gate A Sampler Built & Gate B1 Broad-Universe (178-Stock) Out-of-Sample Breadth Test
+
+**Date:** 2026-11-21
+**Status:** Recorded — **Gate A & Gate B2 tooling complete; Gate B1 exposed two structural filters required on wider CFD universes (`0/8` pass all 5 gates)**.
+
+### 1. Gate A — Live Weekday Opening-Bell Spread Sampler (`scripts/sample_us_equities_open.py`)
+
+Built and unit-tested (`tests/test_us_equities_open.py`, 8 tests) a strictly read-only BlackBull spot spread sampler targeting `09:29–09:45 America/New_York` (`03:29–03:45 NZDT`). It records append-only ticks to `reports/us_equities_open_spreads.jsonl` (gitignored), buckets quotes into `pre_open` / `or_bar` (`09:30–09:34`) / `entry_window` (`09:35–09:44`), and scores the entry-window median spread delta against D-071's **`+$0.06/sh` RT extra-slippage budget**. Live BlackBull read-only smoke test verified exact decoding against Friday-close baselines (`0.000` delta across 6 tickers).
+
+### 2. Gate B1 — 178-Stock Broad BlackBull Breadth Test (`docs/analysis/d072-us-equities-broad-orb-study.txt`)
+
+Expanded `scripts/fetch_us_equities_m5.py` with `--universe broad` (pre-declared 250 cross-sector S&P 500 / Nasdaq 100 / liquid US equities; 178 fetched before BlackBull's Saturday weekend maintenance restart, with 142 measured spreads — 2.17× D-071's 82-stock core) and ran the **exact same 8 pre-declared variants** (zero parameter changes) at `0.35%` risk on the common window `2026-01-08 .. 2026-11-20` (`205` days, `131–174` active stocks/day):
+
+| Variant (`3,400 NZD`, `0.35%` risk) | **82 Core** (`+$0.00` slip) | **178 Broad** (`+$0.00` slip) | **82 Core** (`+$0.04/sh` RT) | **178 Broad** (`+$0.04/sh` RT) |
+|---|---|---|---|---|
+| **V1: Control UNFILTERED** | −174 *(0.5%)* / PF 0.93 | −278 / PF 0.72 / E[R] −0.145 | −168 / PF 0.92 | −274 / PF 0.71 |
+| **V2: Top-5 RVOL≥1.5** | **+511 (+15.0%)** / PF 1.26 / DD 7.2% | +207 (+6.1%) / PF 1.08 / DD 5.6% | **+313 (+9.2%)** / PF 1.16 | **−134 (−3.9%)** / PF 0.94 *(254 sizing vetoes)* |
+| **V8: Top-5 GAP+RVOL LONG-ONLY** | +199 (+5.9%) / PF 1.09 / DD 7.9% | **+441 (+15.1%/yr)** / **PF 1.21** / **DD 4.5%** | +1 / PF 1.00 | **+182 (+6.2%/yr)** / **PF 1.09** / **DD 6.4%** |
+
+**Two structural lessons from the breadth test (NOT curve-fitting):**
+1. **Unfiltered breadth hurt `V2` for two measurable CFD microstructure reasons:**
+   - **Unaffordable high-price stocks stole Top-5 slots:** At `3,400 NZD × 0.35% = 11.90 NZD (~$6.50 USD)` risk/trade, stocks with `$7–$21` 5m opening ranges (`MPWR $1,318 / OR $20.77`, `STX $14.92`, `URI $10.69`, `BLK $8.81`, `PH $8.44`) triggered **`203–254 sizing_refused` vetoes** (`shares < 1`).
+   - **Broker tick-volume noise & wide spreads on quieter S&P industrials:** The 96 extended stocks had **2.3× lower 09:30 tick counts** (`median 126` vs `292` in core) and wide spreads (`URI $1.67`, `MPWR $1.39`, `PH $0.70`, `TT $0.35`, `ROK $0.34`, `NSC $0.28`). Noisy low-tick spikes crowded out liquid Stocks in Play.
+2. **Price-based `GAP >= 0.5 ATR` (`V8`) strengthened with breadth** (`+199 → +441` at `$0` slip, `+1 → +182` at `+$0.04/sh`, `+202 / +6.9%/yr` under 25% margin) because an overnight gap is immune to broker tick-count noise.
+3. **Rule for any future BlackBull equity ranker:** Filter out unaffordable (`OR$ > risk_usd`) and wide-spread/low-tick (`spread > $0.10` or low trailing tick count) symbols *before* taking Top-5, and keep the live universe focused on genuinely liquid, narrow-spread tickers.
+
+### 3. Gate B2 — Multi-Year (2021–2026) Out-of-Sample Pipeline (`scripts/fetch_alpaca_us_m5.py`)
+
+Built and unit-tested (`tests/test_alpaca_fetch.py`, 4 tests, zero third-party dependencies) an Alpaca Market Data v2 (`5Min` + `1Day`, `feed=iex`, `adjustment=split`) loader writing to `data/cache/us_equities_alpaca.sqlite` (gitignored), wired into `scripts/us_equities_orb_study.py --cache ...`. Once a free `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` is added to `.env`, one command evaluates all 8 variants across 5 full years (`60+` calendar months, including the 2022 bear market) under BlackBull's measured cost card to settle `monthly DSR >= 0.95`.
+
+
 
 
 

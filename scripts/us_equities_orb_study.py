@@ -39,7 +39,11 @@ from costs.model import CostModel, FxRates  # noqa: E402
 from costs.symbol_costs import SymbolCosts  # noqa: E402
 from data.cache import OHLCVCache  # noqa: E402
 from risk.killswitch import KillSwitch, KillSwitchConfig  # noqa: E402
-from scripts.fetch_us_equities_m5 import US_CACHE_PATH, US_RECORDS_PATH  # noqa: E402
+from scripts.fetch_us_equities_m5 import (  # noqa: E402
+    US_BASKET,
+    US_CACHE_PATH,
+    US_RECORDS_PATH,
+)
 from strategies.indicators import atr  # noqa: E402
 from validation.diagnostics import (  # noqa: E402
     compute_portfolio_diagnostics,
@@ -74,13 +78,24 @@ class StockDayPrecomp:
     rel_range: float
 
 
-def load_us_equity_data():
-    if not US_RECORDS_PATH.exists() or not US_CACHE_PATH.exists():
+def load_us_equity_data(
+    *,
+    cache_path: Path = US_CACHE_PATH,
+    records_path: Path = US_RECORDS_PATH,
+    universe: str = "broad",
+):
+    if not records_path.exists() or not cache_path.exists():
         raise RuntimeError(
-            "US equity cache missing. Run `.venv/Scripts/python.exe scripts/fetch_us_equities_m5.py` first."
+            f"US equity cache ({cache_path}) or records ({records_path}) missing. "
+            "Run `.venv/Scripts/python.exe scripts/fetch_us_equities_m5.py` first."
         )
-    raw = json.loads(US_RECORDS_PATH.read_text(encoding="utf-8"))
-    records: dict[str, dict] = raw["symbols"]
+    raw = json.loads(records_path.read_text(encoding="utf-8"))
+    all_records: dict[str, dict] = raw["symbols"]
+    if universe == "core":
+        allowed = set(US_BASKET)
+        records = {k: v for k, v in all_records.items() if k in allowed}
+    else:
+        records = dict(all_records)
     fx_rates: dict[str, float] = raw["fx_rates"]
     fx = FxRates("NZD", fx_rates)
 
@@ -108,7 +123,7 @@ def load_us_equity_data():
 
     m5_by_sym: dict[str, list[Candle]] = {}
     d1_by_sym: dict[str, list[Candle]] = {}
-    with OHLCVCache(US_CACHE_PATH) as cache:
+    with OHLCVCache(cache_path) as cache:
         for sym in sorted(records):
             m5 = cache.read(sym, Timeframe.M5)
             d1 = cache.read(sym, Timeframe.D1)
@@ -117,6 +132,7 @@ def load_us_equity_data():
                 d1_by_sym[sym] = d1
 
     spread_meta = {
+        "records_total": len(records),
         "measured": measured_spread_count,
         "defaulted": sorted(defaulted_spread_syms),
         "median_measured_usd": statistics.median(
@@ -591,25 +607,38 @@ def main() -> int:
     parser.add_argument("--balance", type=float, default=3400.0)
     parser.add_argument("--risk-fraction", type=float, default=0.005)
     parser.add_argument("--max-margin", type=float, default=0.50)
-    parser.add_argument("--min-active-stocks", type=int, default=40)
+    parser.add_argument("--min-active-stocks", type=int, default=None)
+    parser.add_argument("--universe", choices=("core", "broad"), default="broad")
+    parser.add_argument("--cache", type=Path, default=US_CACHE_PATH)
     args = parser.parse_args()
 
-    model, spreads_usd, leverages, m5_by_sym, d1_by_sym, spread_meta = load_us_equity_data()
+    model, spreads_usd, leverages, m5_by_sym, d1_by_sym, spread_meta = load_us_equity_data(
+        cache_path=args.cache,
+        universe=args.universe,
+    )
+    min_active = args.min_active_stocks
+    if min_active is None:
+        min_active = 120 if (args.universe == "broad" and len(m5_by_sym) >= 160) else 40
+
     raw_by_day = precompute_days(m5_by_sym, d1_by_sym)
-    by_day = {d: items for d, items in raw_by_day.items() if len(items) >= args.min_active_stocks}
+    by_day = {d: items for d, items in raw_by_day.items() if len(items) >= min_active}
     if not by_day:
-        raise RuntimeError(f"No days met min_active_stocks={args.min_active_stocks}")
+        raise RuntimeError(f"No days met min_active_stocks={min_active}")
 
     raw_days = sorted(raw_by_day)
     common_days = sorted(by_day)
     counts = [len(by_day[d]) for d in common_days]
+    defaulted_preview = ", ".join(spread_meta["defaulted"][:20])
+    if len(spread_meta["defaulted"]) > 20:
+        defaulted_preview += f", ... (+{len(spread_meta['defaulted']) - 20} more)"
     print("UNIVERSE & DATA DISCLOSURE")
-    print(f"  loaded symbols        : {len(m5_by_sym)} (filtered from 83 cached; requires >=1000 M5 & >=30 D1 bars)")
+    print(f"  cache / universe      : {args.cache} ({args.universe})")
+    print(f"  loaded symbols        : {len(m5_by_sym)} (from {spread_meta['records_total']} records; requires >=1000 M5 & >=30 D1 bars)")
     print(f"  spot spreads measured : {spread_meta['measured']} (median ${spread_meta['median_measured_usd']:.2f}); "
-          f"defaulted to $0.05: {len(spread_meta['defaulted'])} ({', '.join(spread_meta['defaulted'])})")
+          f"defaulted to $0.05: {len(spread_meta['defaulted'])} ({defaulted_preview})")
     print(f"  raw precomp days      : {len(raw_days)} ({raw_days[0]} .. {raw_days[-1]})")
     print(f"  common-window days    : {len(common_days)} ({common_days[0]} .. {common_days[-1]}), "
-          f"min_active_stocks>={args.min_active_stocks}")
+          f"min_active_stocks>={min_active}")
     print(f"  active stocks / day   : min={min(counts)}  median={int(statistics.median(counts))}  max={max(counts)}")
     print("  NOTE: Spot spreads are weekend/Friday-close snapshots; weekday 09:30 NY live spread")
     print("        sampling is still mandatory before any demo/live deployment.\n")

@@ -54,16 +54,57 @@ US_BASKET: list[str] = [
     "BABA", "JD", "PDD", "NIO", "LI", "FCX", "NEM", "AA", "CLF",
 ]
 
+#: Pre-declared 167 additional liquid S&P 500 / Nasdaq 100 / mid-cap US equities enabled on
+#: BlackBull (Gate B breadth test: 83 -> 250 stocks so Top-5 RVOL captures genuine high-catalyst
+#: Stocks in Play rather than mild mega-cap drift). Selected strictly by index/sector membership
+#: BEFORE fetching any M5 bars.
+US_BASKET_EXTENDED: list[str] = [
+    # Semis / Hardware / Networking
+    "KLAC", "LRCX", "ADI", "NXPI", "ON", "MCHP", "TER", "SWKS", "QRVO", "MPWR",
+    "WDC", "STX", "HPQ", "DELL", "HPE", "ANET", "CSCO",
+    # Software / Cloud / Cyber / Internet / Fintech
+    "INTU", "IBM", "ACN", "TTD", "ZS", "NET", "FTNT", "OKTA", "MDB", "TEAM",
+    "DOCU", "TWLO", "ZM", "PINS", "LYFT", "RBLX", "U", "AFRM", "UPST", "HUBS",
+    "CDNS", "SNPS", "ADSK", "TTWO", "EBAY", "ETSY", "BKNG", "EXPE",
+    # Financials / Exchanges / Insurance / Alternatives
+    "USB", "PNC", "TFC", "SCHW", "BLK", "SPGI", "MCO", "ICE", "CME", "NDAQ",
+    "CB", "PGR", "TRV", "MET", "AIG", "AXP", "SYF", "FIS", "GPN", "IBKR",
+    "BX", "KKR", "APO",
+    # Industrials / Aerospace / Defense / Transport
+    "RTX", "LMT", "NOC", "GD", "LHX", "MMM", "ETN", "EMR", "PH", "ROK",
+    "ITW", "CMI", "PCAR", "URI", "UNP", "CSX", "NSC", "FDX", "LUV", "ODFL",
+    "WM", "PWR", "OTIS", "TT",
+    # Consumer Staples / Retail / Restaurants / Hotels / Gaming / Auto
+    "PG", "KO", "PEP", "PM", "MO", "CL", "KMB", "GIS", "KHC", "MDLZ",
+    "HSY", "MNST", "STZ", "KR", "DG", "DLTR", "ROST", "TJX", "LULU", "DECK",
+    "ANF", "BBY", "ORLY", "AZO", "TSCO", "CMG", "YUM", "DRI", "WEN", "MAR",
+    "HLT", "H", "LVS", "CZR", "NCLH", "XPEV",
+    # Energy / Midstream / Utilities / Materials / REITs
+    "EOG", "DVN", "MPC", "VLO", "PSX", "FANG", "KMI", "WMB", "OKE", "TRGP",
+    "NEE", "DUK", "SO", "AEP", "EXC", "VST", "APD", "SHW", "ECL", "DD",
+    "NUE", "STLD", "ALB", "SCCO", "AEM", "AMT", "PLD", "EQIX", "PSA", "O",
+    "SPG", "DLR", "CCI",
+    # Telecom & Media
+    "T", "CHTR", "FOX", "FOXA", "LYV", "NYT",
+]
+
+US_BASKET_BROAD: list[str] = US_BASKET + US_BASKET_EXTENDED
+
 NY = ZoneInfo("America/New_York")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch BlackBull US equity M5 & D1 bars.")
+    parser.add_argument("--universe", choices=("core", "broad"), default="core",
+                        help="core=83 D-071 stocks, broad=250 cross-sector US equities")
     parser.add_argument("--m5-count", type=int, default=60_000)
     parser.add_argument("--d1-count", type=int, default=1_000)
     parser.add_argument("--refresh", action="store_true", help="re-fetch already cached symbols")
-    parser.add_argument("--spot-seconds", type=float, default=8.0)
+    parser.add_argument("--spot-seconds", type=float, default=3.5,
+                        help="seconds per 50-symbol spot snapshot batch")
     args = parser.parse_args()
+
+    basket = US_BASKET_BROAD if args.universe == "broad" else US_BASKET
 
     if not load_env():
         print("Could not load .env")
@@ -97,12 +138,20 @@ def main() -> int:
         symbols = client.get_symbols()
         by_name = {str(s.get("symbolName") or "").upper(): s for s in symbols if s.get("enabled")}
 
-        present = [t for t in US_BASKET if t in by_name]
-        missing = [t for t in US_BASKET if t not in by_name]
-        print(f"Fetching {len(present)}/{len(US_BASKET)} US equities (missing={missing})")
+        present = [t for t in basket if t in by_name]
+        missing = [t for t in basket if t not in by_name]
+        print(f"Fetching {len(present)}/{len(basket)} US equities ({args.universe}, missing={missing})")
+
+        # Load any existing records so previously measured spreads are preserved if silent now
+        prev_records: dict[str, dict] = {}
+        if US_RECORDS_PATH.exists():
+            prev_records = (json.loads(US_RECORDS_PATH.read_text(encoding="utf-8")).get("symbols") or {})
 
         ids = [int(by_name[t]["symbolId"]) for t in present]
-        details = {int(d["symbolId"]): d for d in client.get_symbols_by_id(ids)}
+        details: dict[int, dict] = {}
+        for i in range(0, len(ids), 100):
+            for d in client.get_symbols_by_id(ids[i:i + 100]):
+                details[int(d["symbolId"])] = d
 
         # Resolve leverage tiers
         lids = sorted({int(d["leverageId"]) for d in details.values() if d.get("leverageId")})
@@ -112,27 +161,29 @@ def main() -> int:
             if tiers:
                 lev_tiers[lid] = float(tiers[0].get("leverage", 0)) / 100.0
 
-        # Spot spreads snapshot
+        # Spot spreads snapshot in 50-symbol chunks (avoid overwhelming single subscription push)
         id_to_t = {int(by_name[t]["symbolId"]): t for t in present}
-        client.subscribe_spots(ids)
-        deadline = time.time() + args.spot_seconds
         raw_q: dict[str, tuple[int | None, int | None]] = {}
-        while time.time() < deadline:
+        for i in range(0, len(ids), 50):
+            chunk = ids[i:i + 50]
+            client.subscribe_spots(chunk)
+            deadline = time.time() + args.spot_seconds
+            while time.time() < deadline:
+                try:
+                    msg = client.await_message(MorePayload.SPOT_EVENT, timeout=max(0.3, deadline - time.time()))
+                except Exception:
+                    break
+                p = msg.get("payload") or {}
+                sym = id_to_t.get(p.get("symbolId"))
+                if not sym or p.get("trendbar"):
+                    continue
+                pb, pa = raw_q.get(sym, (None, None))
+                raw_q[sym] = (p.get("bid") if p.get("bid") is not None else pb,
+                              p.get("ask") if p.get("ask") is not None else pa)
             try:
-                msg = client.await_message(MorePayload.SPOT_EVENT, timeout=max(0.5, deadline - time.time()))
+                client.unsubscribe_spots(chunk)
             except Exception:
-                break
-            p = msg.get("payload") or {}
-            sym = id_to_t.get(p.get("symbolId"))
-            if not sym or p.get("trendbar"):
-                continue
-            pb, pa = raw_q.get(sym, (None, None))
-            raw_q[sym] = (p.get("bid") if p.get("bid") is not None else pb,
-                          p.get("ask") if p.get("ask") is not None else pa)
-        try:
-            client.unsubscribe_spots(ids)
-        except Exception:
-            pass
+                pass
 
         for t in present:
             sid = int(by_name[t]["symbolId"])
@@ -147,19 +198,25 @@ def main() -> int:
                 d["spotSpreadUsd"] = round((a - b) / 100_000.0, 5)
                 d["spotBidUsd"] = round(b / 100_000.0, 5)
                 spots_usd[t] = d["spotSpreadUsd"]
+            elif t in prev_records and prev_records[t].get("spotSpreadUsd"):
+                d["spotSpreadUsd"] = prev_records[t]["spotSpreadUsd"]
+                d["spotBidUsd"] = prev_records[t].get("spotBidUsd")
+                spots_usd[t] = float(d["spotSpreadUsd"])
             records[t] = d
 
-        # Save metadata store immediately
+        # Merge into existing store so core symbols are never dropped if fetching a subset
+        merged_records = dict(prev_records)
+        merged_records.update(records)
         US_RECORDS_PATH.parent.mkdir(parents=True, exist_ok=True)
         US_RECORDS_PATH.write_text(
             json.dumps({
                 "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "fx_rates": fx_rates,
-                "symbols": records,
+                "symbols": merged_records,
             }, indent=2, sort_keys=True),
             encoding="utf-8",
         )
-        print(f"Saved {len(records)} US equity records ({len(spots_usd)} with spot spreads) to {US_RECORDS_PATH}")
+        print(f"Saved {len(merged_records)} US equity records ({len(spots_usd)}/{len(records)} in run with spot spreads) to {US_RECORDS_PATH}")
 
         # Fetch & cache M5 + D1 bars
         US_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
