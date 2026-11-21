@@ -39,8 +39,10 @@ class AlpacaStateStore:
     def __init__(self, path: Path | str = DEFAULT_ALPACA_STATE_PATH) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.path))
+        self._conn = sqlite3.connect(str(self.path), timeout=15.0)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA busy_timeout=15000;")
         self._init_schema()
 
     def close(self) -> None:

@@ -1,20 +1,23 @@
 [Unit]
 Description=Alpaca 5-Macro Risk-Parity Trend Runner (D-075, Paper Trading)
-After=network-online.target
+After=network-online.target chronyd.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=trader
+# Default OCI Oracle Linux user is `opc` (change to `ubuntu` or your service user on Debian/Ubuntu).
+User=opc
 WorkingDirectory=/opt/forex-trading-bot
 Environment=PYTHONUNBUFFERED=1
-# Runs 24/7: daily 16:05 NY MTM equity snapshot + weekly Monday 09:35 NY rebalance + 15m verbose heartbeat.
+# Uses system /usr/bin/python3 (Python 3.12 on Oracle Linux 10.2 aarch64):
+# - Zero pip/venv/ARM64 wheel dependencies (runner is 100% Python 3.11+ stdlib).
+# - Labeled `bin_t` so SELinux Enforcing allows execution cleanly without custom policies.
 # Adjust --capital-cap-usd (e.g. 1860 ~= 3,400 NZD) or omit to trade 100% of paper account equity.
-ExecStart=/opt/forex-trading-bot/.venv/bin/python scripts/alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860 --heartbeat-minutes 15 --verbose --log-file /opt/forex-trading-bot/logs/alpaca_macro_rp.log
+ExecStart=/usr/bin/python3 /opt/forex-trading-bot/scripts/alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860 --heartbeat-minutes 15 --verbose --log-file /opt/forex-trading-bot/logs/alpaca_macro_rp.log
 Restart=always
 RestartSec=30
 
-# Hardening
+# Hardening (compatible with SELinux Enforcing on Oracle Linux 10)
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
