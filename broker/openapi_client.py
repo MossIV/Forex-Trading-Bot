@@ -62,6 +62,7 @@ TRENDBAR_PERIOD: dict[str, int] = {
 
 #: Which trendbar period to request for each of our timeframes.
 TIMEFRAME_PERIOD: dict[Timeframe, str] = {
+    Timeframe.M5: "M5",
     Timeframe.M15: "M15",
     Timeframe.H1: "H1",
     Timeframe.H4: "H4",

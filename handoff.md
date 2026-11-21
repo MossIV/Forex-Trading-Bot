@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `feat/strategy-improvements` branched off `main`, 1,013 tests passing, 70 decisions (D-001…D-070). The merged feature
+**Current state:** `feat/strategy-improvements` branched off `main`, 1,014 tests passing, 71 decisions (D-001…D-071). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
@@ -127,12 +127,7 @@ benchmark is proportional to `sqrt(variance)`, so the trial count corrected for 
 settled the FIX refusal and the cTrader Open API pivot. Read requirements there, but take the
 interface from `DECISIONS.md`.
 
-**The D1 bar close *is* the rollover.** Every D1 bar is stamped at NY 17:00, so a system trading
-the daily close trades at the widest spread of the day, and R-4.4 cannot be applied to D1 at all
-because every entry falls inside the window. Execute on a shorter bar
-(`signal_bars_by_symbol=`). The interaction is worse than useless in a gated run: because the
-window is fixed in UTC while the stamp moves with US DST, a gated D1 backtest admits entries
-**only while New York is on EDT** (D-067) — a seasonal sample, not a measurement.
+**The D1 bar close *is* the rollover — and its open date is `D-1`.** Every cTrader D1 bar is stamped at NY 17:00 (`21:00/22:00 UTC`) on calendar day `D-1` and closes 24 hours later at NY 17:00 on day `D` (carrying day `D`'s close). This creates two traps: (1) a system trading the daily close trades at the widest spread of the day and R-4.4 admits entries **only while New York is on EDT** (D-067); (2) aligning intraday M5 bars on day `D` to D1 bars by `d1.timestamp.astimezone(NY).date() < D` leaks **today's own closing price** into 09:30 NY (D-071, which turned a `PF 1.09` filter into a fake `PF 5.06`). Always require `d1.timestamp + timedelta(days=1) <= bar.timestamp` with a runtime `assert`.
 
 **Timing is the wrong instrument for a correctness property.** A performance guard based on
 wall-clock time failed intermittently under load, then failed alone but passed in the suite,
@@ -170,13 +165,16 @@ acting on the finding.
 
 ## The honest summary
 
-**Six strategy families tested across both the 6-pair FX universe and an expanded BlackBull
-cross-asset CFD universe (`SPX500`, `NAS100`, `XAUUSD`, `WTI`, `BRENT`, `AUDJPY`, `USDCHF`,
-`EURGBP`), under time-interleaved `RiskGate` enforcement, live-deflated DSR, and the D-070
-DD-matched economics hurdle (5.07%/yr at 10% DD): 0 strategies pass.** `SPX500` (2,187 NZD min)
-and `WTI` (1,153 NZD min) solve H4 lot granularity at 3,400 NZD, whereas `XAUUSD` (25.5k) and
-`NAS100` (14.6k) do not; on macro cash CFDs, retail overnight financing (`−6.45%/yr` on indices,
-`−6.31 pips/night` on Gold) consumes the bulk of multi-week trend gross profit, and naive index
-carry shorts the equity risk premium. The harness is the durable output: it has killed every
-candidate it has examined, including several of the author's own claims, for stated and checkable
-reasons.
+**Seven strategy families tested across FX, macro cash CFDs (D-070), and BlackBull US Equity CFDs
+(D-071) under time-interleaved risk gating, live-deflated DSR, and the D-070 DD-matched hurdle
+(5.07%/yr at 10% DD): 0 strategies currently pass all 5 gates.** On H4/D1 FX and macro CFDs,
+high minimum-lot capital (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr`
+on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **Path A (D-071, 5m "Stocks in Play"
+ORB on BlackBull's 1,152 US Equity CFDs — 1-share min, `$0.01/sh/side`, `$0` intraday swap)** is the
+first family showing genuine, two-sided, cost-surviving causal edge at 3,400 NZD (`V2: Top-5 RVOL>=1.5,
+stop=OR`: `+15.0%` / `PF 1.26` / `DD 7.2%` / `daily SR +1.74` at `0.35%` risk and `$0` extra slip;
+`+9.2%` / `PF 1.16` at `+$0.04/sh` RT slip vs `-174 NZD` / `PF 0.93` unfiltered control), but remains
+**not yet deployable** pending (1) live weekday 09:30–09:40 NY spread sampling on BlackBull (budget
+`<= +$0.06/sh` RT extra slip) and (2) multi-year 5m out-of-sample verification beyond BlackBull's
+11-month M5 cache window (`mo DSR 0.481 < 0.95`). The harness is the durable output: it has killed
+every weak candidate and caught a D1 rollover look-ahead bug before a single dollar was risked.

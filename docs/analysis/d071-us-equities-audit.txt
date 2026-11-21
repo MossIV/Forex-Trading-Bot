@@ -1,0 +1,56 @@
+Loaded 15 setting(s) from .env (values not shown).
+============================================================================================================
+BLACKBULL OPEN API — US EQUITY CFD AUDIT (PATH A FEASIBILITY GATE, READ-ONLY)
+  timestamp : 2026-11-21 06:43:54 UTC (Saturday)
+  broker    : BlackBull Markets (isLive=False, account leverage=1:20, NZD/USD=1.8292)
+============================================================================================================
+
+--- 1. UNIVERSE SIZE ---
+  Enabled USD equity/ETF CFDs : 1152  (regular=1074, '-24' extended=78)
+
+--- 2. FULL CATALOGUE ECONOMICS (ALL ENABLED US EQUITIES) ---
+  commissionType & rate   : {(2, 0.01): 1132, (1, 0.0): 11, (3, 0.0): 7, (2, 0.02): 2}
+    (type 2 = USD_PER_LOT, type 3 = %_OF_VALUE)
+  minCommission (type, $) : {(1, 0.01): 1132, (1, 0.0): 20}
+  units/lot & minLot      : {(1.0, 1.0): 1136, (1.0, 0.1): 7, (100.0, 0.0001): 1, (1.0, 1000.0): 2, (100.0, 0.001): 1, (1.0, 100.0): 1, (1.0, 10.0): 3, (1.0, 50.0): 1}
+  measurementUnits        : {'Shares': 1133, 'Index': 8, 'Pounds': 2, 'Coin': 7, 'Metric Ton': 1, 'USD': 1}
+  enableShortSelling      : {True: 1152}
+  tradingMode (0=ENABLED) : {0: 1150, 1: 1, 3: 1}
+  leverageId counts       : {1052: 77, 1039: 7, 1043: 1054, 1045: 3, 1061: 1, 1029: 5, 1034: 2, 1057: 1, 1056: 1, 1063: 1}
+  Dynamic leverage tiers  :
+    leverageId=1029 (5 symbols): [(1000000000000, 50.0)]
+    leverageId=1034 (2 symbols): [(10000000000, 25.0)]
+    leverageId=1039 (7 symbols): [(1000000000000, 100.0)]
+    leverageId=1043 (1054 symbols): [(10000000000000, 5.0)]
+    leverageId=1045 (3 symbols): [(100000000, 10.0)]
+    leverageId=1052 (77 symbols): [(10000000000000, 40.0)]
+    leverageId=1056 (1 symbols): [(10000000000000, 10.0)]
+    leverageId=1057 (1 symbols): [(10000000000000, 20.0)]
+    leverageId=1061 (1 symbols): [(100000000, 33.0)]
+    leverageId=1063 (1 symbols): [(10000000, 10.0), (50000000, 4.0), (100000000, 2.5)]
+
+  NVDA raw keys           : ['chargeSwapAtWeekends', 'commission', 'commissionType', 'digits', 'distanceSetIn', 'enableShortSelling', 'gslCharge', 'gslDistance', 'gslScheduleId', 'guaranteedStopLoss', 'leverageId', 'lotSize', 'maxExposure', 'maxExposureUnit', 'maxVolume', 'measurementUnits', 'minCommission', 'minCommissionAsset', 'minCommissionType', 'minVolume', 'pipPosition', 'pnlConversionFeeRate', 'preciseMinCommission', 'preciseTradingCommissionRate', 'rolloverCommission', 'rolloverCommission3Days', 'schedule', 'scheduleTimeZone', 'skipRolloverDays', 'skipSWAPPeriods', 'slDistance', 'stepVolume', 'swapCalculationType', 'swapFreeProfileId', 'swapLong', 'swapPeriod', 'swapRollover3Days', 'swapShort', 'swapTime', 'symbolId', 'tpDistance', 'tradingMode']
+  NVDA scheduleTimeZone   : America/New_York
+  NVDA schedule (first 2) : [{'startSecond': 120600, 'endSecond': 143995}, {'startSecond': 207000, 'endSecond': 230395}]
+  NVDA swapLong/Short     : -6.68 / 0.78 (type=1, roll3=5)
+
+--- 3. REPRESENTATIVE HIGH-BETA US STOCKS (18 found, missing=['META', 'SMCI']) ---
+ticker       last$    spr$  sprBps comm$/sh  minCom$   lev short? M5bars M5_span                M5ATR$ M5vol>0 D1bars
+NVDA        126.06   0.030    2.38   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   0.863    100%    542
+TSLA        345.90   0.150    4.34   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   1.551    100%    542
+AMD         423.86   0.130    3.07   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   3.918    100%    410
+AAPL        343.30   0.040    1.17   0.0100     0.01 1:20    True  14999 2026-03-19..2026-11-20   0.697    100%    504
+MSFT        485.02   0.100    2.06   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   1.509    100%    268
+AMZN        247.26   0.020    0.81   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   0.780    100%    268
+NFLX         56.75   0.010    1.76   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   0.150    100%    268
+PLTR        143.55   0.020    1.39   0.0200     0.00 1:5     True  14999 2026-02-13..2026-11-20   0.783    100%    249
+COIN        102.01   0.010    0.98   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   0.657    100%    268
+MSTR         77.79   0.040    5.14   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   0.663    100%    268
+UBER         63.47   0.030    4.73   0.0100     0.01 1:5     True  14999 2026-03-17..2026-11-20   0.209    100%    268
+SOFI         12.48   0.010    8.01   0.0100     0.01 1:5     True  14999 2026-03-18..2026-11-20   0.066    100%    268
+SPY         690.35   0.020    0.29   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   1.297    100%    381
+QQQ         609.94   0.040    0.66   0.0100     0.01 1:5     True  14999 2026-03-19..2026-11-20   1.860    100%    268
+NVDA-24     129.03   0.020    1.55   0.0100     0.01 1:20    True  14999 2026-09-08..2026-11-20   0.466    100%    128
+TSLA-24     349.40   0.250    7.16   0.0100     0.01 1:20    True  14999 2026-09-08..2026-11-20   0.787    100%    128
+SPY-24      693.95   0.060    0.86   0.0100     0.01 1:20    True  14999 2026-09-08..2026-11-20   0.863    100%    128
+QQQ-24      614.05   0.050    0.81   0.0100     0.01 1:20    True  14999 2026-09-08..2026-11-20   1.172    100%    128

@@ -4850,5 +4850,65 @@ measured: (1) high minimum-lot capital on Gold/NAS100 and all D1 stops, and (2) 
 overnight financing (~6.5%/yr on indices and gold) which consumes the majority of multi-week trend
 gross profit.
 
+---
+
+## D-071 — Path A: BlackBull US Equity CFDs 5-Minute "Stocks in Play" ORB — Broker Feasibility PASS, Causal Edge Found on `RVOL>=1.5` (`0/8` Pass All 5 Gates Due to 11-Month Sample & Sizing)
+
+**Date:** 2026-11-21
+**Status:** Recorded — **Promising, NOT yet deployable** (0 of 8 pass all 5 gates; two concrete verification gates remain).
+
+### Context & Why US Equity CFDs on BlackBull cTrader
+
+After D-070 showed that H4/D1 FX and macro cash CFDs are blocked at 3,400 NZD by minimum contract size (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr` indices, `−6.31 pips/night` Gold), and preliminary M5/M15 tests showed FX (`EURUSD` spread = 31% of M5 ATR) and broad-index M15 ORB/VWAP strategies fail net of costs, we evaluated **Path A: 5-Minute "Stocks in Play" Opening Range Breakout (Zarattini, Barbon & Aziz 2024, SSRN 4729284)** on **BlackBull cTrader US Equity CFDs**. Staying on cTrader preserves 24/7 unattended Linux VPS execution without IB Gateway's weekly manual 2FA.
+
+### 1. BlackBull US Equity CFD Broker Feasibility Audit (`scripts/us_equities_audit.py`)
+
+Read-only query of BlackBull's live symbol catalogue (`docs/analysis/d071-us-equities-audit.txt`): **ALL broker feasibility gates PASS**:
+
+- **Universe:** **1,152 enabled USD equity/ETF CFDs** (`1,074` regular `09:30–16:00 NY`, `78` `-24` extended-hours tickers); **`enableShortSelling = True` on 1,152/1,152**.
+- **Granularity & commissions:** **1-share minimum (`minVolume = 100`, `lotSize = 100`, 1 lot = 1 share)**, **`$0.01/share/side`**, **`preciseMinCommission = $0.01`** (no hidden ticket minimum!).
+- **Leverage:** `1:5` on regular US equities (`1,054` symbols), `1:20` on `-24` tickers (`77` symbols).
+- **Spreads (Friday-close snapshot):** `SPY` `$0.02` (0.29 bps), `AMZN` `$0.02` (0.81 bps), `COIN` `$0.01` (0.98 bps, 1.5% M5 ATR), `PLTR` `$0.02` (1.39 bps), `NVDA` `$0.03` (2.38 bps, 3.5% M5 ATR) — **8×–20× cheaper per M5 ATR than FX**.
+- **Overnight swap:** `−6.68%` to `−7.43%/yr` overnight, **`$0.00` intraday** (all positions flattened at `15:55 NY`).
+
+### 2. Infrastructure & Look-Ahead Trap Caught Mid-Study
+
+- Added `Timeframe.M5 = "M5"` (`300s`) in `core/contracts.py` and `broker/openapi_client.py` (unit-tested in `tests/test_contracts.py`).
+- `scripts/fetch_us_equities_m5.py` cached M5 + D1 bars for a pre-declared 83-stock cross-sector US equity basket into `data/cache/us_equities.sqlite` (gitignored) and broker symbol records into `reports/us_equities_records.json` (gitignored; 66 measured spot spreads, median `$0.04`, 17 defaulted to `$0.05`). `82` symbols met `>=1,000 M5` and `>=30 D1` bars; restricting to dates with `>=40` active stocks yields the common cross-sector window **`2026-01-05 .. 2026-11-20` (223 trading days, 10.5 months, 40–78 active stocks/day)**.
+- **Critical Trap Caught & Fixed — cTrader D1 17:00 NY Rollover Timestamp:** BlackBull's D1 bars open at `17:00 NY` (`21:00/22:00 UTC`) on calendar day `D-1` and represent day `D`'s session (`open` = day `D` `09:30 NY`, `close` = day `D` `16:00 NY`). Aligning by `d1_bar.timestamp.astimezone(NY).date() < day` silently leaked **today's own closing price** into `gap_atr`, manufacturing a fake `PF = 5.75 / +828%/yr` on `V4`/`V8`. Enforcing `d1_close_ts = d1_bar.timestamp + timedelta(days=1) <= or_bar.timestamp` with an explicit runtime `assert` removed 100% of look-ahead across all DST boundaries (true causal `V8` dropped from fake `PF 5.06` to `PF 1.09`).
+
+### 3. Strictly Causal 5-Minute ORB Study (`scripts/us_equities_orb_study.py`)
+
+8 pre-declared variants, time-interleaved M5 replay sharing one 3,400 NZD balance, D-010 `KillSwitch` (10%/15%), real `1:5` leverage, whole-share floor sizing, pessimistic intrabar stop resolution, live two-pass DSR (`n_trials=8`), and D-070 `5.07%/yr` hurdle (`docs/analysis/d071-us-equities-orb-study.txt`):
+
+| Variant (3,400 NZD, 0.50% risk, 50% margin) | Suite 1 (`+$0.00` slip): net / PF / E[R] / DD / DSR | Suite 2 (`+$0.04/sh` RT): net / PF / E[R] / DD / DSR | Suite 3 (`+$0.10/sh` RT): net / PF |
+|---|---|---|---|
+| **V1: Control UNFILTERED** (`stop=OR`) | −174 / 0.93 / −0.023R / 11.1% / 0.117 | −168 / 0.92 / −0.028R / 11.2% / 0.126 | −197 / 0.85 |
+| **V2: Top-5 RVOL≥1.5** (`stop=OR, →15:55`) | **+916** / **1.29** / **+0.099R** / 14.1% / 0.561 | **+581** / **1.19** / **+0.065R** / 13.3% / 0.427 | −219 / 0.72 *(KS halted)* |
+| **V3: Top-5 RVOL≥1.5** (`stop=10%ATR`) | −61 / 0.89 / −0.368R / 11.3% / nan | −80 / 0.86 / −0.399R / 11.1% / nan | −59 / 0.89 |
+| **V4: Top-5 GAP+RVOL** (`stop=OR`) | +345 / 1.10 / +0.042R / 11.9% / 0.377 | +24 / 1.01 / +0.008R / 11.8% / 0.163 | −206 / 0.91 |
+| **V5: Top-5 GAP+RVOL** (`stop=10%ATR`) | −218 / 0.47 / −0.812R / 10.6% / nan | −229 / 0.45 / −0.861R / 10.7% / nan | −262 / 0.41 |
+| **V6: Top-5 REL_RANGE≥1.5** (`price-only`) | +135 / 1.04 / +0.029R / 7.7% / 0.205 | −96 / 0.97 / −0.001R / 8.2% / 0.084 | −269 / 0.70 |
+| **V7: Top-5 RVOL≥1.5** (`TP=3R or EOD`) | +815 / 1.27 / +0.093R / 13.4% / 0.543 | +539 / 1.18 / +0.063R / 12.7% / 0.428 | −262 / 0.66 |
+| **V8: Top-5 GAP+RVOL LONG-ONLY** (`stop=OR`) | +199 / 1.09 / +0.065R / 7.9% / 0.294 | +1 / 1.00 / +0.030R / 8.4% / 0.134 | −309 / 0.84 |
+
+- **Strict D-014 25% margin cap (Suite 4, `+$0.04/sh` slip):** `V2` still earns **`+568.63 NZD (+16.7%)`**, `PF = 1.19`, `E[R] = +0.068R` (Long `+316.5`, Short `+252.1`), only 7 margin vetoes.
+- **V2 re-test at `0.35%` risk (`0.70×`, as `scoring.py`'s worst-case gate requested):** brings drawdown strictly inside the 10% halt (`DD = 7.2–7.8%` fixed-base, `6.7–7.6%` intraday MTM worst, `0` KillSwitch vetoes) across the full slippage curve:
+  - `+$0.00/sh`: **`+511.1 NZD (+15.0%)`**, `PF 1.26`, `mo+ 7/11`, `daily SR +1.74 (t=+1.64)`, `mo DSR 0.481`
+  - `+$0.02/sh`: **`+399.7 NZD (+11.8%)`**, `PF 1.21`, `mo+ 7/11`, `daily SR +1.43 (t=+1.34)`, `mo DSR 0.410`
+  - `+$0.04/sh`: **`+313.3 NZD (+9.2%)`**, `PF 1.16`, `mo+ 6/11`, `daily SR +1.13 (t=+1.07)`, `mo DSR 0.339` (measured-spread symbols alone: `307t / +178.6 NZD`; defaulted-`$0.05` symbols: `147t / +134.7 NZD`; profitable across `30/64` traded symbols, `+53.2 NZD` excluding top-3)
+  - `+$0.06/sh`: **`+216.1 NZD (+6.4%)`**, `PF 1.11`, `mo+ 6/11`, `daily SR +0.80` — **economics-hurdle (5.07%/yr) break-even ceiling**
+  - `+$0.08/sh` / `+$0.10/sh`: `+114.9 (+3.4%)` / `+84.2 (+2.5%)` — positive but below the 5.07%/yr hurdle.
+
+### Four Structural Findings & Why Verdict Is "Promising, Not Yet Deployable"
+
+1. **RVOL-filtered 5m ORB (`V2`) is the first strategy in the project with genuine, two-sided, cost-surviving edge at 3,400 NZD on BlackBull.** It beats the unfiltered control (`V1`) by `+0.13R` gross (`+0.149R` vs `+0.020R`), works on **both Longs (`+514`) and Shorts (`+403`)**, keeps total cost to **`0.050R`** (`swap = 0.0`), and beats `REL_RANGE` price-only (`V6`), confirming BlackBull's tick-volume RVOL carries real signal.
+2. **Tight `10% D1 ATR` stops (`V3`, `V5`) fail catastrophically** (`win = 3.7–9.1%`, `cost = 0.29–0.57R`); the natural 5m opening-bar range (`stop = OR`) is required.
+3. **Why `0 of 8` passed all 5 gates:** (a) at `0.50%` risk, `V2` hit `14.1%` fixed-base DD (solved at `0.35%` risk → `7.2–7.8%` DD); (b) over only **11 calendar months** (BlackBull's M5 retention cap), even a `+1.74` daily-Sharpe strategy cannot clear `monthly DSR >= 0.95` under 8-trial deflation (`mo DSR = 0.481`).
+4. **Two mandatory gates before any demo/live deployment:**
+   - **Gate A (Live 09:30–09:40 NY spread/slippage measurement on BlackBull):** Must verify real opening-bell spreads + slippage stay within the `+$0.06/sh` RT extra-slippage budget (Friday-close snapshots are not opening-bell quotes).
+   - **Gate B (Multi-year out-of-sample 5m verification + wider BlackBull universe):** Need 3–5+ years of US equity M5 bars (including 2022 bear market) and expansion from 82 stocks toward BlackBull's full 1,074 regular US equity CFDs so `RVOL` selects genuine high-catalyst Stocks in Play (`RVOL >= 3–5×`).
+
+
 
 
