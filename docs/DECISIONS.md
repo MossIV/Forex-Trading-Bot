@@ -4982,6 +4982,42 @@ Upgraded `scripts/fetch_alpaca_us_m5.py` to persistent HTTP Keep-Alive + gzip + 
 2. **D-071's 2026 `V2` win (`+511`) and D-072's 2026 `V8` win (`+441`) did not survive 6-year multi-regime testing:** `V8_GAP_LONG` was net-negative in **6 of 6 years** (`2021..2026`), and `V2_RVOL1.5` was net-negative in **4 of 6 years** (`2022, 2023, 2025, 2026`).
 3. **Structural synthesis across D-001…D-073:** On BlackBull retail CFDs at 3,400 NZD, intraday 5m/15m strategies are killed by **spread + commission per bar** (`0.09–0.31R`), while multi-week H4/D1 strategies are killed by **retail overnight financing** (`−6.45%/yr` indices, `−6.31 pips/night` gold) and **minimum lot floors**. Any viable strategy for this account must break BOTH constraints simultaneously (either low-turnover multi-day holds with negligible swap/no leverage drag on a `$0`-commission fractional-share API like Alpaca cash ETFs/equities, or short 2–5 day equity/ETF mean-reversion where the gross move is `3–5%` vs `~0.08%` swap).
 
+---
+
+## D-074 — Head-to-Head Venue Study (Alpaca Cash vs BlackBull CFDs, 2021–2026): `A4` Weekly 5-Macro Risk-Parity Trend on Alpaca Delivers `+7.58%/yr`, `5.39%` MTM DD, `6/6` Positive Years, `DSR 0.909`; Equity Mean-Reversion Fails on Both Venues
+
+**Date:** 2026-11-21
+**Status:** Recorded — **Strongest candidate in project history (`A4` on Alpaca Cash clears 4 of 5 gates, missing `DSR >= 0.95` only by 0.041 at inflated 10 bps RT spread); Option 2 (BlackBull 2–5d equity CFD mean-reversion) rejected.**
+
+### Data & Exact Head-to-Head Setup
+
+Fetched **6.3 years (`2020-07-27 .. 2026-11-20`)** of dividend+split total-return (`adjustment=all`) D1 bars from Alpaca for 12 cross-asset macro ETFs + 83 core US equities into `data/cache/us_d1_total_return.sqlite` (`scripts/fetch_alpaca_d1_total_return.py`). Common evaluation window after 252-day warmup: **`2021-08-02 .. 2026-11-20` (5.3 years, 64 calendar months, covering the 2022 stocks+bonds bear market)**. All signals use strictly prior-day closes (`<= t`), executed at next-day open (`t+1`), with turnover-only ETF rebalancing (never fake-churning unchanged holdings), true daily MTM equity tracking, D-010 `KillSwitch` (10%/15%) on daily MTM equity, live two-pass DSR (`n_trials = 8`), and D-070's `5.07%/yr` hurdle (`scripts/swing_head_to_head_study.py`, raw output: `docs/analysis/d074-swing-head-to-head.txt`).
+
+### Results (`3,400 NZD`, Suite 1 realistic costs vs Suite 2 2× cost stress)
+
+*Reference passive benchmarks (not in `n_trials`, no KillSwitch): `SPY` = `+10.31%/yr`, `MTM_DD 24.5%`, `MTM_SR +0.67` (`2022: −18.2%`); `SHY` (1–3y T-Bills) = `+1.82%/yr`, `MTM_DD 5.7%`, `MTM_SR +0.94` (`2022: −3.8%`).*
+
+| Strategy (`3,400 NZD`, 2021-08..2026-11) | Suite 1 (Base): CAGR / MTM_DD / MTM_SR / Calmar / DSR | Suite 2 (2× Cost): CAGR / MTM_DD / MTM_SR / DSR | Notes |
+|---|---|---|---|
+| **A1 [Alpaca]** Antonacci GEM (`SPY/EFA/IEF/SHY`) | −0.65% / 11.5% / −0.06 / −0.06 / 0.002 | −0.67% / 11.6% / −0.07 / 0.002 | Halted in 2022 (`kill_switch: 55`) |
+| **A2 [Alpaca]** 10-ETF Vol-Target Trend (`7%v+SHY`) | −0.78% / 10.8% / −0.12 / −0.07 / 0.004 | −0.84% / 10.8% / −0.13 / 0.005 | Touched 10.8% in 2022–23 (`kill_switch: 37`) |
+| **A3 [Alpaca]** 10-ETF Top-3 6m Mom (`8%v+SHY`) | −1.74% / 10.8% / −0.37 / −0.16 / 0.000 | −1.82% / 10.9% / −0.38 / 0.000 | Halted in 2022 (`kill_switch: 51`) |
+| **A4 [Alpaca] Weekly 5-Macro Risk-Parity Trend** (`SPY/TLT/GLD/DBC/UUP + SHY`) | **+7.58%** / **5.39%** / **+1.25** / **+1.41** / **0.909** | **+6.76%** / **5.58%** / **+1.13** / **0.860** | **6/6 years positive** (`2022: +3.5%`), `39/61` mo+, `0` KS vetoes, **4/5 gates PASS** |
+| **B1 [Alpaca]** Connors `RSI(2)<10` (83 eq) | +0.10% / 13.9% / +0.09 / +0.01 / 0.185 | −0.61% / 11.1% / −0.02 / 0.190 | Halted in 2022 (`kill_switch: 3133`) |
+| **B2 [BlackBull]** Connors `RSI(2)<10` (83 eq) | +0.59% / 12.4% / +0.15 / +0.05 / 0.187 | +0.34% / 12.4% / +0.12 / 0.268 | Halted in 2022 (`swap: −101`, `ks: 3021`) |
+| **B3 [Alpaca]** Connors `RSI(2)<5` (50% cap) | +1.57% / 11.3% / +0.25 / +0.14 / 0.020 | −0.05% / 10.8% / +0.04 / 0.048 | Negative in 2022, 2025, 2026 |
+| **B4 [BlackBull]** Connors `RSI(2)<5` (50% cap) | +0.87% / 10.3% / +0.18 / +0.09 / 0.013 | +0.41% / 10.6% / +0.10 / 0.057 | **`403 sizing_refused`**, **`swap: −157.6`**, `comm: 69.7` |
+
+### Key Findings
+
+1. **`A4` (Alpaca Cash 5-Macro Risk-Parity Trend) is by far the best risk-adjusted result across 74 decisions:**
+   - Year-by-year (Suite 1, conservative `10 bps RT` spread): `2021 +0.8%`, **`2022 +3.5%` (vs `SPY −18.2%` & `TLT −31%`)**, `2023 +8.4%`, `2024 +11.5%`, `2025 +12.9%`, `2026 +3.5%` — **6 of 6 calendar years positive**, `Calmar +1.41`, `MTM_SR +1.25` (nearly **2× SPY's Sharpe** at **4.5× lower drawdown**), `0` KillSwitch triggers, and still **`+6.76%/yr` (`MTM_DD 5.58%`)** under 2× cost stress (`20 bps RT`).
+   - Why it worked where every BlackBull CFD failed: (a) **genuinely orthogonal 5-pillar macro diversification** (`DBC` commodities and `UUP` US Dollar trended up in 2022 while equities/bonds fell), (b) **zero overnight swap** and **`$0` commission** on 1× cash ETFs, (c) **fractional shares** let 3,400 NZD allocate exact risk-parity weights across all 5 sleeves without minimum-lot refusals, and (d) **24/7 native Linux REST API** (no GUI/weekly 2FA).
+   - Missed `DSR >= 0.95` only marginally (`0.909` vs `0.95`) under an artificially wide `10 bps RT` spread assumption (`161 NZD` drag) and using duration-exposed `SHY` (`−3.8%` in 2022) instead of 0–3m T-bills (`BIL`/`SGOV`).
+2. **Option 2 (2–5 day Connors `RSI(2)` equity mean-reversion) fails on BOTH venues** (`CAGR <= 1.57%/yr`, `DSR <= 0.19`, breaching 10% DD), and BlackBull CFD execution degraded it further via **`403` 1-share refusals** and **`−157.6 NZD` overnight swap**.
+3. **Mandatory Next Verification Gate (D-075) before deploying `A4`:** Test `A4` over **18+ years (`2008–2026`, including the 2008 GFC −55% crash, 2011, 2015, 2018 Q4, and 2020 COVID −34% crash)** using `BIL` (0–3m T-bills) vs `SHY`, realistic ETF NBBO spreads (`2–3 bps/side`) + 2× stress, and monthly/bi-weekly/weekly cadence sensitivity to verify D-062 crash survival and `DSR >= 0.95`.
+
+
 
 
 

@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `feat/strategy-improvements` branched off `main`, 1,026 tests passing, 73 decisions (D-001…D-073). The merged feature
+**Current state:** `feat/strategy-improvements` branched off `main`, 1,026 tests passing, 74 decisions (D-001…D-074). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
@@ -169,13 +169,13 @@ acting on the finding.
 (D-071) under time-interleaved risk gating, live-deflated DSR, and the D-070 DD-matched hurdle
 (5.07%/yr at 10% DD): 0 strategies currently pass all 5 gates.** On H4/D1 FX and macro CFDs,
 high minimum-lot capital (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr`
-on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **Path A (D-071–D-073, 5m "Stocks in Play" ORB on BlackBull US Equity CFDs)** is now **closed /
-rejected**: Gate B2's 5.9-year (`2021-02..2026-11`, `~9.5M` M5 bars, 83 core US equities) replay
-confirmed the 5m ORB effect is genuinely gross-positive in **6/6 years** (`+0.075R` to `+0.10R`
-average gross E[R] on `V2_RVOL1.5` and `V6_RELRNG`), but BlackBull's minimum retail CFD friction
-(`0.06–0.09R` at `$0` extra slip, `0.10–0.14R` at `+$0.04/sh` RT) consumes 100% of it (`0/8` pass,
-`DSR <= 0.130`; `V2` net-negative in 4/6 years, `V8` net-negative in 6/6 years). Across 73
-decisions on BlackBull CFDs at 3,400 NZD, intraday 5m/15m is killed by spread+commission per bar,
-while H4/D1 is killed by retail overnight swap (`−6.45%/yr` indices, `−6.31 pips/night` Gold) and
-lot floors. The harness is the durable output: it has killed every weak candidate — and caught a
-D1 rollover look-ahead bug and a 1-year regime illusion — before a single dollar was risked.
+on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **Path A (D-071–D-073, 5m ORB on BlackBull CFDs) and Option 2 (D-074, 2–5d equity CFD
+mean-reversion)** are closed/rejected. **D-074's head-to-head study surfaced the strongest
+candidate in project history — `A4` Weekly 5-Macro Risk-Parity Trend (`SPY/TLT/GLD/DBC/UUP + SHY`)
+on Alpaca Cash (`$0` comm, `$0` overnight swap, fractional shares at 3,400 NZD, 24/7 native Linux
+REST API):** **`+7.58%/yr` CAGR**, **`5.39%` daily MTM max DD**, **`+1.25` MTM Sharpe**,
+**`+1.41` Calmar**, **6/6 calendar years positive** (`2022: +3.5%` vs `SPY −18.2%`), **`0`
+KillSwitch halts**, and **`+6.76%/yr` under 2× cost stress** (`20 bps RT`), clearing **4 of 5
+gates** (`DSR = 0.909` vs `0.95` at an artificially wide `10 bps RT` spread). Next mandatory step:
+**D-075 18-year (`2008–2026`, incl. 2008 GFC & 2020 COVID) crash-test and `BIL` T-bill safe-harbor
+verification** before any live/paper deployment.
