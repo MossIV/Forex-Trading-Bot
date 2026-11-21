@@ -3,9 +3,10 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 1,026 tests passing, 75 decisions (D-001…D-075). The merged feature
+**Current state:** `main`, 1,048 tests passing, 76 decisions (D-001…D-076). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
-`archive/feat-risk-gate`, `archive/feat-cross-sectional`, `archive/feat-strategy-improvements` — each annotated with what it did and
+`archive/feat-risk-gate`, `archive/feat-cross-sectional`, `archive/feat-strategy-improvements`,
+`archive/feat-alpaca-macro-runner` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
 already in `main`'s history, so there is nothing to recover.
 `docs/DEV_STATE.md` is **stale** (last updated at D-049) and describes a phase structure the
@@ -178,5 +179,8 @@ out-of-sample prior to D-074). Exact D-074 replica **`M1` (`Weekly, SHY, 7%v`)**
 **`+8.57%/yr` recent 5y (`4.78%` MTM DD, `MTM_SR +1.37`, `DSR 0.963` even under D-074 cross-family
 variance)**, **earned `+6.8%` in 2008 GFC, `+0.8%` in 2020 COVID, `+6.5%` in 2022 bear market**,
 and passed even at **5× cost stress (`20 bps RT`)**. **`M3` (`Weekly, BIL, 7%v, 2%db`)** delivered
-`+8.79%/yr` recent 5y (`MTM_SR +1.45`, `DSR 0.985`, `+9.4%` in 2022). Next step: build the
-production **Alpaca Paper Trading execution module + 24/7 Linux runner** for `M1`/`M3`.
+`+8.79%/yr` recent 5y (`MTM_SR +1.45`, `DSR 0.985`, `+9.4%` in 2022). **Production Alpaca Paper
+Trading runner is built & live dry-run verified (D-076):** `broker/alpaca_client.py`,
+`strategies/macro_risk_parity.py`, `risk/alpaca_state.py`, `scripts/alpaca_macro_runner.py`, and
+`deploy/alpaca-macro-rp.service` (hard paper-only lock, persistent D-010 KillSwitch high-water
+mark, sell-before-buy execution, weekly idempotency, live slippage telemetry).

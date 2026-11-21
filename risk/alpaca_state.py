@@ -1,0 +1,283 @@
+"""Persistent SQLite state, high-water mark, idempotency, and slippage ledger for Alpaca Macro RP.
+
+Stored under `state/alpaca_macro_rp.sqlite` (gitignored). Ensures that across 24/7 Linux VPS
+restarts or cron/systemd re-triggers:
+  1. The D-010 KillSwitch high-water mark (`peak_equity_usd`) never resets on reboot.
+  2. A weekly/biweekly rebalance period (`YYYY-Www`) is never executed twice unless forced.
+  3. Every live/paper fill logs realized slippage in bps against pre-trade quote mid so live
+     execution quality is continuously audited against D-075's 2 bps/side backtest assumption.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from risk.killswitch import KillDecision, KillSwitch, KillSwitchConfig
+
+DEFAULT_ALPACA_STATE_PATH = Path("state/alpaca_macro_rp.sqlite")
+
+__all__ = [
+    "DEFAULT_ALPACA_STATE_PATH",
+    "AlpacaStateStore",
+    "rebalance_period_key",
+]
+
+
+def rebalance_period_key(rebal_date: date, cadence: str) -> str:
+    """Deterministic idempotency key for a rebalance period."""
+    iso_year, iso_week, _ = rebal_date.isocalendar()
+    if cadence == "biweekly":
+        bucket = (iso_week - 1) // 2 + 1
+        return f"{iso_year}-BW{bucket:02d}"
+    return f"{iso_year}-W{iso_week:02d}"
+
+
+class AlpacaStateStore:
+    def __init__(self, path: Path | str = DEFAULT_ALPACA_STATE_PATH) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path))
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "AlpacaStateStore":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS equity_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT NOT NULL,
+                ny_date TEXT NOT NULL,
+                equity_usd REAL NOT NULL,
+                cash_usd REAL NOT NULL,
+                peak_equity_usd REAL NOT NULL,
+                drawdown_pct REAL NOT NULL,
+                kill_state TEXT NOT NULL,
+                positions_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rebalance_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT NOT NULL,
+                period_key TEXT NOT NULL,
+                rebal_date TEXT NOT NULL,
+                as_of_date TEXT NOT NULL,
+                preset TEXT NOT NULL,
+                dry_run INTEGER NOT NULL,
+                equity_usd REAL NOT NULL,
+                peak_equity_usd REAL NOT NULL,
+                drawdown_pct REAL NOT NULL,
+                kill_state TEXT NOT NULL,
+                target_weights_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS order_fills (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL,
+                ts_utc TEXT NOT NULL,
+                client_order_id TEXT NOT NULL,
+                broker_order_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                requested_usd REAL,
+                requested_qty REAL,
+                status TEXT NOT NULL,
+                filled_qty REAL NOT NULL,
+                filled_avg_price REAL,
+                quote_mid REAL,
+                slippage_bps REAL,
+                FOREIGN KEY(run_id) REFERENCES rebalance_runs(id)
+            );
+            """
+        )
+        self._conn.commit()
+
+    def peak_equity_usd(self) -> float | None:
+        row = self._conn.execute(
+            "SELECT MAX(peak_equity_usd) AS pk FROM equity_snapshots"
+        ).fetchone()
+        val = row["pk"] if row is not None else None
+        return float(val) if val is not None else None
+
+    def build_kill_switch(
+        self,
+        current_equity_usd: float,
+        config: KillSwitchConfig | None = None,
+    ) -> tuple[KillSwitch, KillDecision, float]:
+        """Reconstruct a D-010 KillSwitch anchored at the persisted all-time high-water mark."""
+        stored_peak = self.peak_equity_usd()
+        hwm = max(current_equity_usd, stored_peak) if stored_peak is not None else current_equity_usd
+        ks = KillSwitch(config or KillSwitchConfig(), initial_equity=hwm)
+        decision = ks.evaluate(current_equity_usd)
+        dd = ks.drawdown(current_equity_usd)
+        return ks, decision, dd
+
+    def record_snapshot(
+        self,
+        *,
+        ny_date: date,
+        equity_usd: float,
+        cash_usd: float,
+        drawdown_pct: float,
+        decision: KillDecision,
+        positions: Mapping[str, Any],
+    ) -> float:
+        """Persist a daily/run MTM equity snapshot and return the updated high-water mark."""
+        stored_peak = self.peak_equity_usd()
+        peak = max(equity_usd, stored_peak) if stored_peak is not None else equity_usd
+        self._conn.execute(
+            """
+            INSERT INTO equity_snapshots
+                (ts_utc, ny_date, equity_usd, cash_usd, peak_equity_usd, drawdown_pct, kill_state, positions_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ny_date.isoformat(),
+                float(equity_usd),
+                float(cash_usd),
+                float(peak),
+                float(drawdown_pct),
+                decision.state.value,
+                json.dumps(dict(positions), sort_keys=True),
+            ),
+        )
+        self._conn.commit()
+        return peak
+
+    def has_completed_period(self, period_key: str, preset: str) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM rebalance_runs
+            WHERE period_key = ? AND preset = ? AND dry_run = 0 AND status = 'completed'
+            LIMIT 1
+            """,
+            (period_key, preset),
+        ).fetchone()
+        return row is not None
+
+    def start_rebalance_run(
+        self,
+        *,
+        period_key: str,
+        rebal_date: date,
+        as_of_date: date,
+        preset: str,
+        dry_run: bool,
+        equity_usd: float,
+        peak_equity_usd: float,
+        drawdown_pct: float,
+        decision: KillDecision,
+        target_weights: Mapping[str, float],
+    ) -> int:
+        cur = self._conn.execute(
+            """
+            INSERT INTO rebalance_runs
+                (ts_utc, period_key, rebal_date, as_of_date, preset, dry_run,
+                 equity_usd, peak_equity_usd, drawdown_pct, kill_state, target_weights_json, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                period_key,
+                rebal_date.isoformat(),
+                as_of_date.isoformat(),
+                preset,
+                1 if dry_run else 0,
+                float(equity_usd),
+                float(peak_equity_usd),
+                float(drawdown_pct),
+                decision.state.value,
+                json.dumps(dict(target_weights), sort_keys=True),
+                "dry_run" if dry_run else "in_progress",
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def finish_rebalance_run(self, run_id: int, status: str, notes: str = "") -> None:
+        self._conn.execute(
+            "UPDATE rebalance_runs SET status = ?, notes = ? WHERE id = ?",
+            (status, notes, int(run_id)),
+        )
+        self._conn.commit()
+
+    def record_order_fill(
+        self,
+        *,
+        run_id: int,
+        client_order_id: str,
+        broker_order_id: str,
+        symbol: str,
+        side: str,
+        requested_usd: float | None,
+        requested_qty: float | None,
+        status: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+        quote_mid: float | None,
+    ) -> float | None:
+        """Record an order result and compute signed execution slippage in bps (+ = worse than mid)."""
+        slip_bps: float | None = None
+        if filled_avg_price is not None and quote_mid is not None and quote_mid > 0:
+            sign = 1.0 if side.lower() == "buy" else -1.0
+            slip_bps = sign * ((filled_avg_price - quote_mid) / quote_mid) * 10_000.0
+
+        self._conn.execute(
+            """
+            INSERT INTO order_fills
+                (run_id, ts_utc, client_order_id, broker_order_id, symbol, side,
+                 requested_usd, requested_qty, status, filled_qty, filled_avg_price, quote_mid, slippage_bps)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(run_id),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                client_order_id,
+                broker_order_id,
+                symbol.upper(),
+                side.lower(),
+                requested_usd,
+                requested_qty,
+                status.lower(),
+                float(filled_qty),
+                filled_avg_price,
+                quote_mid,
+                slip_bps,
+            ),
+        )
+        self._conn.commit()
+        return slip_bps
+
+    def recent_runs(self, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM rebalance_runs ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def slippage_summary(self) -> dict[str, Any]:
+        rows = self._conn.execute(
+            "SELECT slippage_bps FROM order_fills WHERE status = 'filled' AND slippage_bps IS NOT NULL"
+        ).fetchall()
+        vals = [float(r["slippage_bps"]) for r in rows]
+        if not vals:
+            return {"fills": 0, "mean_bps": None, "max_bps": None}
+        return {
+            "fills": len(vals),
+            "mean_bps": sum(vals) / len(vals),
+            "max_bps": max(vals),
+        }

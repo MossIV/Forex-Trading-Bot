@@ -5055,6 +5055,34 @@ Cached 19-year dividend+split total-return daily OHLC bars (`2007-01-03 .. 2026-
 - **Primary candidate for paper trading:** **`M1` (Weekly, `SHY`, `7%` target vol)** or **`M3` (Weekly, `BIL`, `7%` target vol, `2%` deadband)** — `M1` has the lowest 18.9-year drawdown (`7.55%`, worst episode `2015-03..2015-12`, zero KillSwitch triggers across 19 years, passes even at **5×** cost stress `20 bps RT`), while `M3` delivers stronger 2022–2026 performance (`+8.79%/yr`, `MTM_SR +1.45`, `DSR 0.985` under D-074 variance) by removing `SHY`'s 1–3y rate duration. `M4` (Bi-Weekly, `BIL`, `2%` deadband) also passes all 3 cost suites at 30% lower turnover (`5.05×/yr`).
 - **Disclosures:** (1) Returns are USD-denominated on Alpaca; an NZD-funded investor carries unhedged `USD/NZD` FX translation variance (historically counter-cyclical during global equity crashes). (2) Before funding live capital, verify Alpaca live brokerage eligibility/tax treatment (NZ FIF rules) and run **paper trading on Alpaca's paper REST API** (`paper-api.alpaca.markets`) to confirm live fractional-share fills, NBBO slippage `<= 2 bps/side`, and unattended 24/7 Linux execution.
 
+---
+
+## D-076 — Production Alpaca Paper-Trading Runner Built & Live-Verified (`M3` Default, Zero Dependencies, 24/7 Linux `systemd` Ready)
+
+**Date:** 2026-11-22
+**Status:** Accepted — **Built, unit-tested (22 new tests, 1,048 total), and live dry-run verified against `paper-api.alpaca.markets`.**
+
+### What Was Built
+
+1. **Zero-dependency Alpaca REST v2 Client (`broker/alpaca_client.py`):**
+   - Pure stdlib `http.client.HTTPSConnection` with Keep-Alive, gzip, transient 429/5xx retries, nanosecond RFC-3339 timestamp parsing, and zero credential leaks.
+   - **Hard paper-only safety lock:** defaults to `paper-api.alpaca.markets` and refuses `api.alpaca.markets` unless BOTH `allow_live=True` AND `ALPACA_ALLOW_LIVE=YES_I_UNDERSTAND` are explicitly set.
+   - Live probe verified all 7 ETFs (`SPY`, `TLT`, `GLD`, `DBC`, `UUP`, `SHY`, `BIL`) are `active`, `tradable = True`, and `fractionable = True` on Alpaca Paper API.
+2. **Pure Causal Signal Engine & Rebalance Planner (`strategies/macro_risk_parity.py`):**
+   - Implements exact D-075 presets (`m3` default: `Weekly, BIL, 7%v, 2% deadband`; `m1`: `Weekly, SHY, 7%v`; `m4`: `Bi-Weekly, BIL, 7%v, 2% deadband`), verified to `1e-12` parity against D-075's backtest indicator math.
+   - Refuses stale (`> 6d`) or short (`< 127` bar) series loudly; enforces `25 bps` live spread guard on buys/trims without ever blocking a KillSwitch defensive exit; uses exact `qty` on full exits (zero dust shares) and `notional_usd` with a `0.5%` buy cash buffer; generates deterministic idempotent `client_order_id` (`mrp-<preset>-YYYYMMDD-SYM-SIDE-v1`).
+3. **Persistent State & Slippage Telemetry (`risk/alpaca_state.py`):**
+   - SQLite ledger at `state/alpaca_macro_rp.sqlite` (gitignored) persisting all-time equity high-water mark across VPS reboots for D-010 `KillSwitch` (`10%` soft halt rotates 100% into `BIL`/`SHY`), weekly/biweekly period idempotency (`YYYY-Www` / `YYYY-BWnn`), daily MTM equity snapshots, and signed per-fill execution slippage (bps vs pre-trade quote mid) to audit live fills against D-075's `2 bps/side` assumption.
+4. **CLI & 24/7 Linux VPS Deployment (`scripts/alpaca_macro_runner.py`, `deploy/alpaca-macro-rp.service`, `deploy/README.md`):**
+   - Modes: `--dry-run` (default safe preview), `--execute` (sells first, waits for fills, refreshes post-sell cash, scales buys if needed, records fills), `--snapshot` (daily 16:05 NY MTM check), `--status`, and `--daemon` (24/7 loop: daily 16:05 NY snapshot + weekly Monday 09:35 NY rebalance after 5-minute opening-auction settle).
+   - Supports `--capital-cap-usd` (e.g., `1860` ≈ `3,400 NZD`) so exact target fractional sizing can be paper-tested inside a `$100k` paper account without resetting the account.
+
+### Live Paper API Verification (`--dry-run --preset m3 --capital-cap-usd 1860`)
+
+- Verified read-only against `paper-api.alpaca.markets` on `2026-11-21`: fetched live account (`ACTIVE`), clock (`next_open=2026-11-23 09:30 EST`), all 6 `M3` asset specs, and 180+ trading days of total-return D1 bars.
+- Computed exact defensive target allocation for Monday `2026-11-23` open (`SPY −9.3%`, `GLD −24.3%`, `DBC −5.2%`, `TLT −0.2%` all inactive; **`UUP +5.9%/+6.7%` → `35.0%` (`$647.75`)** and **`BIL` → `65.0%` (`$1,202.96`)**, total `$1,850.71` with exact 0.5% cash buffer).
+
+
 
 
 
