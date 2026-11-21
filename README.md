@@ -1,6 +1,6 @@
 # Quantitative Trading Research & Execution Harness
 
-A disciplined, test-driven systematic trading research and broker-integration repository built for a **3,400 NZD** retail account (Python 3.11, **1,026 unit tests**, **75 recorded decisions** in [`docs/DECISIONS.md`](docs/DECISIONS.md)).
+A disciplined, test-driven systematic trading research and execution repository built for a **3,400 NZD** retail account (Python 3.11, **1,048 unit tests**, **76 recorded decisions** in [`docs/DECISIONS.md`](docs/DECISIONS.md)).
 
 Every strategy claim is verified offline against real broker cost records, strict zero-lookahead replay, time-interleaved risk gating, true daily mark-to-market (MTM) drawdown tracking, live two-pass Deflated Sharpe Ratio (`DSR >= 0.95`), and crash-regime stress tests.
 
@@ -32,16 +32,17 @@ Across **75 decisions**, eight strategy families, four timeframes (`M5`, `M15`, 
 
 ```text
 core/         Data contracts (Candle, Signal, OrderIntent, Timeframe incl. M5), bar grid, NY session windows
-broker/       Hand-rolled cTrader Open API JSON-over-TLS client & adapter (no SDK), FIX 4.4 client (retired)
+broker/       Alpaca REST v2 Trading+Data client (paper-locked by default) & cTrader Open API JSON-over-TLS client
 costs/        Broker-measured spreads, commissions, PIPS & PERCENTAGE (360-day) swaps, FX conversion
 data/         SQLite OHLCV bar cache (`data/cache/`, gitignored) and broker symbol-record cache
-strategies/   Indicators, strategy registry, rebalance schedules, TSMOM, Donchian, Carry, MA, Cross-Sectional
+strategies/   D-075 5-Macro Risk-Parity Trend (`macro_risk_parity.py`) + FX/CFD trend, Donchian, Carry, MA, XSMOM
 backtest/     Replay engine (single-symbol & time-interleaved portfolio), pessimistic fills, cost accounting
-risk/         Whole-lot/fractional sizing, D-010 KillSwitch (10% soft / 15% hard), correlated heat, RiskGate
+risk/         Sizing, D-010 KillSwitch (10%/15%), correlated heat, RiskGate, persistent `alpaca_state.py` ledger
 validation/   5-gate acceptance harness (`scoring.py`), live two-pass DSR, PBO, Monte Carlo, `diagnostics.py`
-scripts/      Reproducible research, broker audit, data fetch, and spread-sampling scripts
-docs/         `DECISIONS.md` (authoritative D-001..D-075 log) and raw study outputs in `docs/analysis/`
-tests/        1,026 unit tests covering contracts, broker protocol, costs, risk gates, diagnostics, and data loaders
+scripts/      `alpaca_macro_runner.py` (paper runner/daemon) + reproducible research, audit, and fetch scripts
+deploy/       24/7 Linux `systemd` service unit (`alpaca-macro-rp.service`) and VPS deployment guide
+docs/         `DECISIONS.md` (authoritative D-001..D-076 log) and raw study outputs in `docs/analysis/`
+tests/        1,048 unit tests covering contracts, Alpaca/cTrader clients, risk parity math, risk gates, and runner
 ```
 
 ---
@@ -78,7 +79,25 @@ copy .env.example .env
 
 > Never pipe `pytest` through `tail` — piping hides non-zero exit codes.
 
-### 3. Reproduce Key Studies Offline
+### 3. Run the Alpaca Paper-Trading Runner (`D-075` / `D-076`)
+
+```powershell
+# Preview Monday target weights and planned orders (read-only, ZERO orders):
+.venv\Scripts\python.exe scripts\alpaca_macro_runner.py --dry-run --preset m3 --capital-cap-usd 1860
+
+# Execute a weekly paper rebalance during US market hours (paper-api.alpaca.markets):
+.venv\Scripts\python.exe scripts\alpaca_macro_runner.py --execute --preset m3 --capital-cap-usd 1860
+
+# Check live paper portfolio, persisted D-010 KillSwitch drawdown, and realized fill slippage:
+.venv\Scripts\python.exe scripts\alpaca_macro_runner.py --status
+
+# Run 24/7 unattended (daily 16:05 NY MTM snapshot + weekly Monday 09:35 NY rebalance):
+.venv\Scripts\python.exe scripts\alpaca_macro_runner.py --daemon --daemon-execute --preset m3 --capital-cap-usd 1860
+```
+
+For unattended Linux VPS deployment (`systemd`), see [`deploy/README.md`](deploy/README.md) and [`deploy/alpaca-macro-rp.service`](deploy/alpaca-macro-rp.service).
+
+### 4. Reproduce Key Studies Offline
 
 ```powershell
 # D-075: 18.9-year (2008-2026) crash-test of 5-Macro Risk-Parity Trend (first 5-gate PASS)
