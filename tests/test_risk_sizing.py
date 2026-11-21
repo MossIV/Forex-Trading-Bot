@@ -134,3 +134,42 @@ class TestTheCurrencyConversion:
             RiskBudget(risk_fraction=0.5)      # 50% of equity on one trade
         with pytest.raises(ValueError):
             RiskBudget(risk_fraction=0.0)
+
+
+class TestPerSymbolBrokerLotBounds:
+    def test_index_cfd_enforces_0_10_lot_minimum_and_step(self):
+        """BlackBull SPX500 has lotSize=100, minVolume=10, stepVolume=10 -> 0.10 min & step."""
+        spx = SymbolCosts.from_symbol_record({
+            "symbolName": "SPX500", "baseAsset": "SPX500", "quoteAsset": "USD",
+            "digits": 2, "pipPosition": 1, "lotSize": 100, "minVolume": 10,
+            "stepVolume": 10, "maxVolume": 10000, "measurementUnits": "Index",
+            "commissionType": 1, "preciseTradingCommissionRate": 0,
+            "swapCalculationType": 1, "swapLong": -6.45, "swapShort": 1.45,
+            "swapRollover3Days": 5, "swapTime": 1320, "swapPeriod": 24,
+            "chargeSwapAtWeekends": False,
+        })
+        # Equity 3,400 NZD, 0.5% risk = 17.00 NZD.
+        # Stop = 50 pts x 1 unit/lot x 1.80 NZD/USD = 90.0 NZD/lot -> raw = 0.1889 lots -> 0.10 lots.
+        ok = size_position(
+            equity=3400.0, entry_price=6950.0, stop_price=6900.0,
+            costs=spx, account_rate=1.80, budget=RiskBudget(risk_fraction=0.005),
+        )
+        assert ok.approved
+        assert ok.lots == pytest.approx(0.10)
+
+        # Wide stop = 200 pts -> 360 NZD/lot -> raw = 0.0472 lots < 0.10 min -> REFUSED
+        # (even though 0.0472 >= FX's 0.01 minimum!).
+        refused = size_position(
+            equity=3400.0, entry_price=6950.0, stop_price=6750.0,
+            costs=spx, account_rate=1.80, budget=RiskBudget(risk_fraction=0.005),
+        )
+        assert not refused.approved
+
+        # Exact decimal multiple 0.30 lots (IEEE-754: 0.3 / 0.1 == 2.9999999999999996) must
+        # not lose a whole step to binary float representation noise.
+        exact = size_position(
+            equity=6000.0, entry_price=6950.0, stop_price=6850.0,
+            costs=spx, account_rate=1.0, budget=RiskBudget(risk_fraction=0.005),
+        )
+        assert exact.approved
+        assert exact.lots == pytest.approx(0.30)

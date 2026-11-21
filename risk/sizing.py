@@ -20,6 +20,7 @@ Two failure modes this refuses rather than absorbs:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Callable
 
@@ -135,18 +136,31 @@ def size_position(
 
     raw_lots = risk_amount / loss_per_lot
 
+    # Respect the broker's per-symbol lot bounds when present on the SymbolCosts record
+    # (e.g. BlackBull SPX500/NAS100 have minVolume/lotSize = 0.10 lots; US500 = 0.001 lots),
+    # falling back to budget defaults for synthetic records that omit volume limits.
+    min_lots = costs.min_lots if costs.min_lots is not None else budget.min_lots
+    lot_step = costs.lot_step if costs.lot_step is not None else budget.lot_step
+    max_lots = (
+        min(budget.max_lots, costs.max_lots)
+        if costs.max_lots is not None
+        else budget.max_lots
+    )
+
     # Round DOWN to the broker's step — rounding up would oversize the risk.
-    stepped = (int(raw_lots / budget.lot_step)) * budget.lot_step
-    if stepped < budget.min_lots:
+    # Add 1e-12 before floor so exact decimal multiples like 0.3 / 0.1 (= 2.9999999999999996
+    # in IEEE-754) do not drop a whole step due to binary representation error.
+    stepped = round(math.floor((raw_lots / lot_step) + 1e-12) * lot_step, 10)
+    if stepped < min_lots:
         return SizingDecision(
             False, 0.0, 0.0,
-            f"{raw_lots:.4f} lots is below the {budget.min_lots} minimum — the stop is "
+            f"{raw_lots:.4f} lots is below the {min_lots:g} minimum — the stop is "
             f"too wide for this account at this risk fraction",
         )
-    if stepped > budget.max_lots:
+    if stepped > max_lots:
         return SizingDecision(
             False, 0.0, 0.0,
-            f"{raw_lots:.2f} lots exceeds the {budget.max_lots} maximum — the stop is too "
+            f"{raw_lots:.2f} lots exceeds the {max_lots:g} maximum — the stop is too "
             f"tight for this account at this risk fraction",
         )
 
@@ -156,18 +170,18 @@ def size_position(
     if margin > equity * budget.max_margin_fraction:
         affordable = (equity * budget.max_margin_fraction * budget.leverage
                       / (entry_price * costs.base_units_per_lot * account_rate))
-        capped = (int(affordable / budget.lot_step)) * budget.lot_step
-        if capped < budget.min_lots:
+        capped = round(math.floor((affordable / lot_step) + 1e-12) * lot_step, 10)
+        if capped < min_lots:
             return SizingDecision(
                 False, 0.0, 0.0,
                 f"margin would exceed {budget.max_margin_fraction:.0%} of equity and the "
                 f"capped size is below the minimum lot",
             )
         stepped = capped
-        reason = (f"capped at {stepped:.2f} lots by the {budget.max_margin_fraction:.0%} "
+        reason = (f"capped at {stepped:g} lots by the {budget.max_margin_fraction:.0%} "
                   f"margin ceiling")
     else:
-        reason = (f"{stepped:.2f} lots at {budget.risk_fraction:.2%} risk over a "
+        reason = (f"{stepped:g} lots at {budget.risk_fraction:.2%} risk over a "
                   f"{stop_distance / costs.pip_size:.1f}-pip stop")
 
     actual_risk = loss_per_lot * stepped

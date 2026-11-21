@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `feat/strategy-improvements` branched off `main`, 1,003 tests passing, 69 decisions (D-001…D-069). The merged feature
+**Current state:** `feat/strategy-improvements` branched off `main`, 1,013 tests passing, 70 decisions (D-001…D-070). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
@@ -170,12 +170,13 @@ acting on the finding.
 
 ## The honest summary
 
-**Five families tested, four closed, and the one that survives the statistics is not worth
-trading.** Carry passes every statistical gate and fails the economics gate, returning under 1% a
-year on the capital it requires; cross-sectional momentum fails all of them (0 of 7 variants, DSR
-0.000); compression-pullback and time-series momentum were withdrawn earlier, each for a stated
-reason. **No strategy found is worth trading.** The remaining levers are about the ratio between
-return and risk rather than the size of either — and the binding constraint on a small account is
-the **account size itself**, at ~10,900–18,500 NZD depending on the family (D-068), not a better
-signal. The harness is the durable output: it has killed every candidate it has examined,
-including several of the author's own claims, for stated and checkable reasons.
+**Six strategy families tested across both the 6-pair FX universe and an expanded BlackBull
+cross-asset CFD universe (`SPX500`, `NAS100`, `XAUUSD`, `WTI`, `BRENT`, `AUDJPY`, `USDCHF`,
+`EURGBP`), under time-interleaved `RiskGate` enforcement, live-deflated DSR, and the D-070
+DD-matched economics hurdle (5.07%/yr at 10% DD): 0 strategies pass.** `SPX500` (2,187 NZD min)
+and `WTI` (1,153 NZD min) solve H4 lot granularity at 3,400 NZD, whereas `XAUUSD` (25.5k) and
+`NAS100` (14.6k) do not; on macro cash CFDs, retail overnight financing (`−6.45%/yr` on indices,
+`−6.31 pips/night` on Gold) consumes the bulk of multi-week trend gross profit, and naive index
+carry shorts the equity risk premium. The harness is the durable output: it has killed every
+candidate it has examined, including several of the author's own claims, for stated and checkable
+reasons.

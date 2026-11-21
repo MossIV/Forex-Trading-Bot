@@ -31,6 +31,7 @@ reproducible; a run opts in by constructing a gate.
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
@@ -214,13 +215,15 @@ class RiskGate:
         # **The kill switch's size factor must be applied, not merely carried.** A `caution`
         # tier that returns 0.75 and is then ignored is the "accepted and ignored parameter"
         # failure: the veto log would show a reduction that never reached a position.
-        lots = self._stepped(decision.lots * parsed.size_factor)
-        if lots < self.budget.min_lots:
+        eff_min = request.costs.min_lots if request.costs.min_lots is not None else self.budget.min_lots
+        eff_step = request.costs.lot_step if request.costs.lot_step is not None else self.budget.lot_step
+        lots = self._stepped(decision.lots * parsed.size_factor, step=eff_step)
+        if lots < eff_min:
             self.counts[VetoCode.SIZING_REFUSED.value] += 1
             return EntryOutcome.refuse(
                 VetoCode.SIZING_REFUSED,
                 f"kill switch is {parsed.kill_state} (x{parsed.size_factor:.2f}), which puts "
-                f"{decision.lots:.2f} lots below the {self.budget.min_lots} minimum",
+                f"{decision.lots:g} lots below the {eff_min:g} minimum",
             )
 
         risk_amount = decision.risk_amount * (lots / decision.lots) if decision.lots else 0.0
@@ -232,9 +235,10 @@ class RiskGate:
     # Inputs
     # ------------------------------------------------------------------ #
 
-    def _stepped(self, lots: float) -> float:
+    def _stepped(self, lots: float, *, step: float | None = None) -> float:
         """Round DOWN to the broker's lot step. Rounding up oversizes the risk."""
-        return (int(lots / self.budget.lot_step)) * self.budget.lot_step
+        lot_step = self.budget.lot_step if step is None else step
+        return round(math.floor((lots / lot_step) + 1e-12) * lot_step, 10)
 
     def _rate(self, request: EntryRequest) -> float:
         """Units of account currency per unit of the symbol's QUOTE currency.

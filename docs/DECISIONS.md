@@ -4727,4 +4727,128 @@ harness.** The durable gain is infrastructure: book-cumulative risk (`heat_excee
 `max_positions`, portfolio `kill_switch`) is now actually enforced in backtests rather than
 described in unit tests.
 
+---
+
+## D-070 — Cross-asset CFD expansion on BlackBull + DD-matched economics hurdle (5.07%/yr at 10% DD): 0 of 8 pass
+
+**Date:** 2026-11-21
+**Status:** Accepted. **Updates `EconomicsPolicy` (superseding D-064's unadjusted 9.0%/yr raw equity
+hurdle)** while keeping the 10%/15% halts (D-010) and live-deflated DSR (D-067) intact. Expands
+cost/sizing infrastructure to handle non-FX CFDs (percentage swaps, Friday triple-swap, per-symbol
+broker minimum lots). **No strategy passes in any suite.**
+
+### 1. EconomicsPolicy updated to the DD-matched hurdle (~5.1%/yr at 10% DD)
+
+D-069 observed that requiring ≥ 9.0%/yr (NZX 50's 10y total return, which carries 30–50% drawdown)
+inside a 10% soft halt implicitly demanded a Calmar ratio ≥ 0.90 — 3–5× higher than the passive
+equity alternative. `EconomicsPolicy` (`validation/scoring.py`) now compares a strategy against the
+**drawdown-matched passive blend** of risk-free cash (`risk_free = 3.5%`, 0% DD) and passive
+equities (`equity_benchmark = 9.0%` at `equity_drawdown = 35%`, conservative lower-mid of D-064's
+30–50% band) capped to `target_drawdown = SOFT_HALT (10%)`:
+
+    w_eq   = min(1.0, 0.10 / 0.35) = 28.57%
+    hurdle = 3.5% + 0.2857 x (9.0% - 3.5%) = 5.07%/yr  (~5.1%/yr at 10% DD)
+
+The 10%/15% halts (D-010), majority-positive months, worst-case gate (D-062), and live-deflated
+DSR ≥ 0.95 (D-067) are unchanged. Passing `equity_drawdown=None` recovers the unadjusted 9.0% bar.
+**Crucially, this calibration changes zero strategy verdicts** (0 of 8 pass under both 5.07% and
+9.00% across every suite below, and 0 of 8 in D-069).
+
+### 2. BlackBull Open API cross-asset symbol audit (read-only, no orders)
+
+`scripts/cross_asset_audit.py` queried BlackBull's Asset List (2112), Symbol List (2114),
+Symbol-by-ID (2116), Dynamic Leverage (2177), and live spot feed (Saturday 2026-11-21 05:50 UTC —
+Friday market-close spreads, conservatively wide). Raw log: `docs/analysis/d070-cross-asset-audit.txt`.
+`scripts/fetch_broker_history.py` cached H4 and D1 broker bars for all 9 new symbols (**0 off-grid
+bars** across all 18 series; FX + XAUUSD run back to 2021-04 H4 / 2005-01 D1; `SPX500`/`NAS100`/
+`WTI`/`BRENT` run back to 2023-05; `US500` runs only to 2024-08, so `SPX500` is used).
+
+**Measured specs, Friday-close spreads, swaps, and D-068 per-pair account requirements at 3,400 NZD
+(1:20 account leverage, NZD/USD 1.8292):**
+
+| symbol | quote | units/lot | minLot | sprPip (bps) | swap (type, x3) | H4 2×ATR @0.5% | @1.0% | fits 3,400? | D1 3×ATR @0.5% |
+|---|---|---:|---:|---:|---|---:|---:|:---:|---:|
+| `SPX500` | USD | 1 | **0.10** | 5.0 (0.72) | −6.45 / +1.45 %pa (FRI) | **2,187** | 1,093 | **0.5%** | 9,830 |
+| `US500` | USD | 100 | **0.001** | 4.0 (0.58) | −6.45 / +1.45 %pa (FRI) | **2,336** | 1,168 | **0.5%** | 11,162 |
+| `NAS100` | USD | 1 | **0.10** | 12.0 (0.48) | −6.45 / +1.45 %pa (FRI) | 14,608 | 7,304 | **NO** | 54,327 |
+| `XAUUSD` | USD | 100 | 0.01 | 2.2 (0.62) | −6.31 / +2.43 pips (WED) | 25,513 | 12,756 | **NO** | 117,821 |
+| `WTI` | USD | 100 | 0.01 | 8.4 (9.90) | +4.90 / −6.63 pips (FRI) | **1,153** | 576 | **0.5%** | 4,511 (1.0%: 2,256) |
+| `BRENT` | USD | 100 | 0.01 | 8.4 (8.95) | +13.17 / −17.82 pips (FRI) | **1,196** | 598 | **0.5%** | 4,704 (1.0%: 2,352) |
+| `AUDJPY` | JPY | 100,000 | 0.01 | 3.6 (3.43) | +0.59 / −1.39 pips (WED) | **1,692** | 846 | **0.5%** | 7,295 |
+| `USDCHF` | CHF | 100,000 | 0.01 | 1.2 (1.43) | +0.51 / −1.18 pips (WED) | **1,859** | 930 | **0.5%** | 7,236 |
+| `EURGBP` | GBP | 100,000 | 0.01 | 1.8 (2.15) | −0.54 / +0.13 pips (WED) | **1,037** | 519 | **0.5%** | 4,068 (1.0%: 2,034) |
+
+**Three infrastructure upgrades required by the real broker records (all unit-tested):**
+
+1. **Percentage-of-notional swaps (`SwapCalculationType.PERCENTAGE = 1`)** in `costs/model.py` and
+   `backtest/engine.py`, with exact 360-day annualised financing and Friday triple-swap (`swapRollover3Days = 5`).
+2. **Per-symbol broker lot minimums and steps** in `costs/symbol_costs.py`, `risk/sizing.py`, and
+   `risk/gate.py` — because `SPX500`/`NAS100` have `min_lots = 0.10` (`lot_step = 0.10`), while
+   `US500` has `0.001`. Hardcoding `0.01` would have traded 10× below BlackBull's real index floor.
+   Also fixed the IEEE-754 step-flooring boundary (`0.3 / 0.1 = 2.9999999999999996`) and the eager
+   `.get(sym, preset.spread_for(sym))` evaluation bug in `CostModel.spread_pips`.
+3. **Non-FX CFD symbol records** (`baseAsset`/`quoteAsset` from the broker's Asset List cached in
+   `data/symbol_cache.py`, non-currency `measurementUnits` `"Oz"`, `"Index"`, `"Barrel"` accepted
+   without weakening the FX base-currency mismatch guard).
+
+**Empirical cross-asset diversification (D1 returns, 2023-05..2026-11):**
+`WTI` is genuinely orthogonal to `SPX500` (−0.05), `XAUUSD` (+0.02), `EURUSD` (−0.11), `EURGBP` (−0.06);
+`SPX500` is orthogonal to `EURUSD` (+0.10), `USDJPY` (+0.07), `USDCHF` (+0.04). Conversely,
+`WTI`/`BRENT` (+0.97) and `SPX500`/`NAS100` (+0.95) are near-duplicates. All measured pairs with
+`|r| ≥ 0.25` are fed into `RiskManager(correlations=...)` so cross-asset heat binds honestly.
+
+### 3. Interleaved cross-asset portfolio results (`scripts/cross_asset_study.py`)
+
+8 pre-declared variants across all four families (`tsmom`, `donchian`, `ma_crossover`, `carry`, plus
+multi-family portfolio) on the strict common cross-asset window (`2023-05-15 -> 2026-10-16`, ~3.4y,
+zero 2021 rate-regime look-ahead), `ecn_standard` (NY spread profile on core FX + conservative
+Friday-close spreads on new symbols), interleaved `RiskGate` ON, live two-pass DSR (`n_trials=8`).
+Raw output: `docs/analysis/d070-cross-asset-study.txt`.
+
+| variant | Suite 1 (3.4k, 7-sym) net / DD / DSR / econ | Suite 2 (15k, 7-sym) net / DD / DSR / econ | Suite 3 (30k, 9-sym +XAU/NAS) net / DD / DSR / econ |
+|---|---|---|---|
+| F1: `tsmom(126)` D1→H4 | −75 / 3.5% / 0.001 / −1.03% *(WTI only)* | −780 / 6.9% / 0.000 / −1.61% | −2,371 / 9.5% / 0.000 / −2.45% |
+| F2: `tsmom(63)` + trail | +2 / 0.4% / 0.016 / +0.03% *(WTI only)* | −39 / 2.0% / 0.053 / −0.08% | −148 / 2.1% / 0.001 / −0.15% |
+| F3: `donchian(55)` H4 | −304 / 11.0% / 0.000 / −3.70% | −1,206 / 11.4% / 0.040 / −6.96% | −2,447 / 11.0% / 0.001 / −3.48% |
+| F4: `donchian(55)` + trail | −218 / 10.4% / 0.014 / −7.69% | −1,060 / 10.7% / 0.035 / −8.58% | **+1,214** / 11.7% / 0.016 / +1.52% |
+| F5: `ma(12,26)` + trail | −90 / 11.4% / 0.055 / −2.89% | −810 / 10.8% / 0.115 / −5.91% | −1,243 / 10.9% / 0.043 / −4.72% |
+| F6: `carry(3ATR)` D1→H4 | **+347** / **1.7%** / 0.835 / +2.99% | +239 / 7.1% / 0.165 / +0.47% | **+3,145** / **2.9%** / 0.643 / +2.98% |
+| F7: `donchian+carry` H4 | −118 / 11.3% / 0.040 / −3.38% | −887 / 11.2% / 0.062 / −5.82% | −1,993 / 10.7% / 0.000 / −2.38% |
+| F8: PORTFOLIO donch+carry | −243 / 10.7% / 0.000 / −2.98% | −1,107 / 10.9% / 0.023 / −3.18% | +860 / 12.3% / 0.004 / +0.68% |
+
+**Summary: 0 of 8 pass all 5 gates in every suite (both under D-070's 5.07% hurdle and legacy 9.00%).**
+
+### Four structural findings from the cross-asset test
+
+1. **Contract granularity is solved on `SPX500` and `WTI`, NOT on `XAUUSD` or `NAS100`.** At 3,400
+   NZD (0.5% risk), `SPX500` (2,187 NZD min) and `WTI`/`BRENT` (1,153–1,196 NZD min) trade freely on
+   H4 alongside all 9 FX pairs. By contrast, Gold at $3,535/oz needs **25,513 NZD** on H4 (117,821
+   on D1) and `NAS100` needs **14,608 NZD** on H4 — worse than FX. On D1 stops at 3,400 NZD, 6 of 7
+   sleeves are refused (`1,368–1,568 sizing_refused` vetoes), leaving only `WTI`.
+2. **Overnight retail CFD financing eats trend-following alpha on macro CFDs.** On Suite 3's
+   `donchian(55) + trail` (pure price-only, zero swap look-ahead), gross trend P&L was genuinely
+   positive at **`+5,623 NZD`** (led by `USDCHF`, `XAUUSD`, `NAS100`), but **78% of it was consumed
+   by spread (`2,107`) and overnight swap (`2,302`)**, leaving `+1,214` (`+1.52%/yr`, DD 11.7%, DSR
+   0.016). Holding leveraged long trends on cash equity indices (`−6.45%/yr`) and spot gold
+   (`−6.31 pips/night`) pays retail broker financing markup every night — a drag institutional
+   futures CTAs do not pay.
+3. **Naive `CarryStrategy` on cash equity indices systematically shorts the bull market.** Because
+   index cash CFDs charge `−6.45%/yr` long and pay `+1.45%/yr` short, `CarryStrategy` shorted
+   `SPX500` (−580 / −797) and `NAS100` (−467) throughout 2023–2026 while `WTI` (+2,065), `USDJPY`
+   (+1,330), and `AUDJPY` (+953) earned. Even on the 30k book, carry returned `+2.98%/yr` (DSR
+   0.643) — still below the 3.50% NZ term deposit.
+4. **Updating to the DD-matched 5.07%/yr hurdle did not rescue any family.** Every directional H4
+   variant still breached the 10% soft halt (triggering 844–2,663 `kill_switch` vetoes) and posted
+   live-deflated DSR `0.000–0.115`; every D1 carry/momentum variant stayed below 3.0%/yr and DSR
+   `< 0.85`.
+
+### Verdict
+
+**Cross-asset expansion on BlackBull cTrader cash CFDs + DD-matched hurdle (5.07%/yr): 0 of 8 pass
+across 3,400, 15,000, and 30,000 NZD.** The binding obstacles at retail CFD scale are now fully
+measured: (1) high minimum-lot capital on Gold/NAS100 and all D1 stops, and (2) retail cash-CFD
+overnight financing (~6.5%/yr on indices and gold) which consumes the majority of multi-week trend
+gross profit.
+
+
 

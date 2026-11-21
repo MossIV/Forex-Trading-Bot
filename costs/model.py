@@ -27,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from costs.symbol_costs import SymbolCosts
+from costs.symbol_costs import SwapCalculationType, SymbolCosts
 from costs.measured_spread import MeasuredSpreadLookup
 
 __all__ = [
@@ -218,7 +218,10 @@ class CostModel:
         ``when`` is optional and keyword-friendly because most callers genuinely do not care:
         a break-even calculation wants one number, not a time series.
         """
-        flat = float(self._spread_override.get(symbol, self.preset.spread_for(symbol)))
+        if symbol in self._spread_override:
+            flat = float(self._spread_override[symbol])
+        else:
+            flat = float(self.preset.spread_for(symbol))
         if when is None or self._spread_lookup is None:
             return flat
         return self._spread_lookup.spread_pips(symbol, when, default=flat)
@@ -266,8 +269,41 @@ class CostModel:
     # Swap
     # ------------------------------------------------------------------ #
 
+    def _swap_per_night_native(
+        self,
+        symbol: str,
+        lots: float,
+        *,
+        is_long: bool,
+        notional_quote: float | None = None,
+    ) -> float:
+        """One night's swap cashflow in the symbol's **quote** currency (signed)."""
+        costs = self.symbols[symbol]
+        if costs.swap_calculation_type == SwapCalculationType.PIPS:
+            return costs.swap_pips(is_long=is_long) * costs.pip_value_per_lot * lots
+        if costs.swap_calculation_type == SwapCalculationType.PERCENTAGE:
+            if notional_quote is None:
+                raise ValueError(
+                    f"{symbol}: swapCalculationType=PERCENTAGE(1) requires notional_quote "
+                    f"to compute annualised percentage financing"
+                )
+            rate_pct = costs.swap_long if is_long else costs.swap_short
+            # cTrader annual percentage swap convention: 360-day year.
+            return (rate_pct / 100.0 / 360.0) * notional_quote
+        raise NotImplementedError(
+            f"{symbol}: only PIPS(0) and PERCENTAGE(1) swap are implemented, got "
+            f"{costs.swap_calculation_type}"
+        )
+
     def swap_native(
-        self, symbol: str, lots: float, *, is_long: bool, weekday: int, nights: int = 1
+        self,
+        symbol: str,
+        lots: float,
+        *,
+        is_long: bool,
+        weekday: int,
+        nights: int = 1,
+        notional_quote: float | None = None,
     ) -> float:
         """Swap cash for ``nights`` held over, in the **quote** currency.
 
@@ -275,41 +311,49 @@ class CostModel:
         The broker's triple-swap day is applied per night, so a Wednesday in the middle
         of a hold is tripled while the others are not.
         """
-        costs = self.symbols[symbol]
-        if costs.swap_calculation_type != 0:
-            raise NotImplementedError(
-                f"{symbol}: swapCalculationType={costs.swap_calculation_type} is not PIPS(0); "
-                f"this model only implements pips and will not silently approximate"
-            )
-        per_night = costs.swap_pips(is_long=is_long) * costs.pip_value_per_lot * lots
+        per_night = self._swap_per_night_native(
+            symbol, lots, is_long=is_long, notional_quote=notional_quote
+        )
         return nights * per_night  # callers pass one weekday at a time; see swap_for_hold
 
     def swap_for_hold(
-        self, symbol: str, lots: float, *, is_long: bool, weekdays: list[int]
+        self,
+        symbol: str,
+        lots: float,
+        *,
+        is_long: bool,
+        weekdays: list[int],
+        notional_quote: float | None = None,
     ) -> float:
         """Swap over a hold, applying the triple multiplier to the right night(s).
 
         ``weekdays`` is one entry per night held (0=Monday .. 6=Sunday).
         """
         costs = self.symbols[symbol]
-        if costs.swap_calculation_type != 0:
-            raise NotImplementedError(
-                f"{symbol}: only PIPS(0) swap is implemented, got "
-                f"{costs.swap_calculation_type}"
-            )
-        per_night = costs.swap_pips(is_long=is_long) * costs.pip_value_per_lot * lots
+        per_night = self._swap_per_night_native(
+            symbol, lots, is_long=is_long, notional_quote=notional_quote
+        )
         total = 0.0
         for weekday in weekdays:
             total += per_night * costs.swap_multiplier(weekday)
         return total
 
     def swap_cost(
-        self, symbol: str, lots: float, *, is_long: bool, weekdays: list[int]
+        self,
+        symbol: str,
+        lots: float,
+        *,
+        is_long: bool,
+        weekdays: list[int],
+        notional_quote: float | None = None,
     ) -> float:
         """Swap over a hold, in the **account** currency."""
         costs = self.symbols[symbol]
         return self.fx.convert(
-            self.swap_for_hold(symbol, lots, is_long=is_long, weekdays=weekdays),
+            self.swap_for_hold(
+                symbol, lots, is_long=is_long, weekdays=weekdays,
+                notional_quote=notional_quote,
+            ),
             costs.quote_currency,
         )
 
@@ -332,7 +376,10 @@ class CostModel:
             "commission": self.commission_round_trip(symbol, lots, notional_quote),
         }
         if weekdays:
-            components["swap"] = self.swap_cost(symbol, lots, is_long=is_long, weekdays=weekdays)
+            components["swap"] = self.swap_cost(
+                symbol, lots, is_long=is_long, weekdays=weekdays,
+                notional_quote=notional_quote,
+            )
         components["total"] = sum(components.values())
         return components
 

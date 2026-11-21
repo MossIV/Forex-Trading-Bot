@@ -93,7 +93,7 @@ class CarryStrategy(Strategy):
         return self.atr_period + 2
 
     # ------------------------------------------------------------------ #
-    def carry_pips(self, symbol: str) -> tuple[float, float]:
+    def carry_pips(self, symbol: str, *, price: float | None = None) -> tuple[float, float]:
         """``(paid_to_be_long, paid_to_be_short)`` in pips per night.
 
         Positive means the account **receives**. That is the convention the broker's fields
@@ -101,16 +101,16 @@ class CarryStrategy(Strategy):
         documents ``swap_cost`` as negative-is-money-out, so a **positive** ``swapLong`` is a
         credit to a long (USDJPY at +0.71 pays; EURUSD at −0.72 charges).
 
-        The first version of this method negated both values, which inverted the strategy: it
-        held the **charged** side of every pair. The test that was supposed to catch exactly
-        that asserted the same inverted reading, so it passed. A test written from the same
-        wrong premise as the code cannot catch the error — only checking the convention against
-        the engine could, and that check did not exist.
+        For percentage-swap CFDs (e.g. cash indices), converts annual % to daily pip
+        equivalents at ``price`` so ``min_carry_pips`` compares on the same scale.
         """
         costs = self.costs.symbols.get(symbol)
         if costs is None:
             return 0.0, 0.0
-        return costs.swap_pips(is_long=True), costs.swap_pips(is_long=False)
+        return (
+            costs.swap_equivalent_pips(is_long=True, price=price),
+            costs.swap_equivalent_pips(is_long=False, price=price),
+        )
 
     def on_bar(self, candle: Candle, history: list[Candle]) -> list[Signal]:
         required = self.get_required_history_length()
@@ -121,7 +121,7 @@ class CarryStrategy(Strategy):
             return []
 
         symbol = candle.symbol
-        paid_long, paid_short = self.carry_pips(symbol)
+        paid_long, paid_short = self.carry_pips(symbol, price=candle.close)
 
         if paid_long >= paid_short and paid_long >= self.min_carry_pips:
             direction = Direction.LONG

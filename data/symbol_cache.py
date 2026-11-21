@@ -36,11 +36,11 @@ DEFAULT_SYMBOL_CACHE_PATH = Path("reports/symbol_records.json")
 #: record also carries ids and trading-session blobs that are noise here, and copying whatever
 #: arrives is how a cache silently grows a dependency on an undocumented schema.
 KEPT_FIELDS = (
-    "symbolName", "symbolId", "digits", "pipPosition", "lotSize", "measurementUnits",
-    "minVolume", "maxVolume", "stepVolume", "commissionType",
+    "symbolName", "symbolId", "baseAsset", "quoteAsset", "digits", "pipPosition", "lotSize",
+    "measurementUnits", "minVolume", "maxVolume", "stepVolume", "commissionType",
     "preciseTradingCommissionRate", "preciseMinCommission", "minCommissionType",
     "swapCalculationType", "swapLong", "swapShort", "swapRollover3Days", "swapTime",
-    "swapPeriod", "chargeSwapAtWeekends", "tradingMode", "scheduleTimeZone",
+    "swapPeriod", "chargeSwapAtWeekends", "leverageId", "tradingMode", "scheduleTimeZone",
 )
 
 

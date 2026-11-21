@@ -135,6 +135,9 @@ class Trade:
     #: every existing construction still works.
     entry_spread_pips: float = 0.0
     exit_spread_pips: float = 0.0
+    #: Original protective stop at entry, preserved even when a trailing stop moves
+    #: ``stop_mid``, so R-multiple diagnostics measure against true initial risk (1R).
+    initial_stop_mid: float | None = None
 
     @property
     def round_trip_spread_pips(self) -> float:
@@ -685,7 +688,13 @@ def _close_trade(
     # money out, negative is money in — which makes `net = gross - spread - commission -
     # swap` uniform and keeps a swap CREDIT (e.g. a USDJPY long) from arriving with the
     # opposite sign to the other two and inflating the result.
-    swap = -costs.swap_cost(symbol, lots, is_long=is_long, weekdays=nights) if nights else 0.0
+    swap = (
+        -costs.swap_cost(
+            symbol, lots, is_long=is_long, weekdays=nights, notional_quote=notional_quote
+        )
+        if nights
+        else 0.0
+    )
     net = gross_account - spread_account - commission - swap
 
     trade = Trade(
@@ -710,6 +719,7 @@ def _close_trade(
         net=net,
         entry_spread_pips=entry_pips,
         exit_spread_pips=exit_pips,
+        initial_stop_mid=state.get("initial_stop_mid", state["stop_mid"]),
     )
     result.trades.append(trade)
 

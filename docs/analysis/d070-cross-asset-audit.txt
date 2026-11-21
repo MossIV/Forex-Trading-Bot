@@ -1,0 +1,108 @@
+Loaded 15 setting(s) from .env (values not shown).
+========================================================================================================
+BLACKBULL OPEN API — CROSS-ASSET SYMBOL AUDIT (READ-ONLY, NO ORDERS)
+  timestamp : 2026-11-21 05:50:00 UTC (weekday=Saturday)
+  broker    : BlackBull Markets (isLive=False, account leverage=1:20)
+========================================================================================================
+  Saved 16 symbol records + 8 FX rates to reports\symbol_records.json
+
+--- FX CONVERSION TABLE (NZD per 1 unit of quote currency) ---
+  AUD=1.21016  CAD=1.27480  CHF=2.17724  EUR=2.00571  GBP=2.39271  JPY=0.01154  NZD=1.00000  USD=1.82919
+
+--- 1. MEASURED SYMBOL SPECIFICATIONS, SPREADS & SWAPS ---
+symbol   quote units/lot  minLot  minUnit     pip    spotBid  sprPip  sprBps swapType   swapL   swapS x3  symLev
+EURUSD   USD    100000.0    0.01  1000.00  0.0001      1.097    1.20    1.09 pips    -0.72   +0.17 WED 1:1000
+GBPUSD   USD    100000.0    0.01  1000.00  0.0001      1.308    1.30    0.99 pips    -0.31   -0.34 WED 1:1000
+USDJPY   JPY    100000.0    0.01  1000.00    0.01    158.559    1.20    0.76 pips    +0.71   -1.61 WED 1:1000
+AUDUSD   USD    100000.0    0.01  1000.00  0.0001      0.662    1.30    1.96 pips    -0.01   -0.34 WED 1:1000
+USDCAD   CAD    100000.0    0.01  1000.00  0.0001      1.435    1.30    0.91 pips    +0.21   -0.93 WED 1:1000
+EURJPY   JPY    100000.0    0.01  1000.00    0.01    173.874    4.00    2.30 pips    +0.26   -1.11 WED 1:1000
+AUDJPY   JPY    100000.0    0.01  1000.00    0.01    104.896    3.60    3.43 pips    +0.59   -1.39 WED 1:1000
+USDCHF   CHF    100000.0    0.01  1000.00  0.0001      0.840    1.20    1.43 pips    +0.51   -1.18 WED 1:1000
+EURGBP   GBP    100000.0    0.01  1000.00  0.0001      0.838    1.80    2.15 pips    -0.54   +0.13 WED 1:1000
+XAUUSD   USD       100.0    0.01     1.00     0.1   3534.690    2.20    0.62 pips    -6.31   +2.43 WED 1:1000
+SPX500   USD         1.0     0.1     0.10     0.1   6952.500    5.00    0.72 %pa     -6.45   +1.45 FRI  1:100
+US500    USD       100.0   0.001     0.10     0.1   6956.500    4.00    0.58 %pa     -6.45   +1.45 FRI  1:300
+NAS100   USD         1.0     0.1     0.10     0.1  25219.850   12.00    0.48 %pa     -6.45   +1.45 FRI  1:100
+WTI      USD       100.0    0.01     1.00    0.01     84.831    8.40    9.90 pips    +4.90   -6.63 FRI  1:100
+BRENT    USD       100.0    0.01     1.00    0.01     93.812    8.40    8.95 pips   +13.17  -17.82 FRI  1:100
+  NOTE: Spot spread snapshot taken at UTC time above; Saturday snapshots reflect Friday
+  market-close spreads (conservatively wider than mid-week London/NY liquid spreads).
+  Effective leverage is min(account leverage 1:20, symbol dynamic leverage tier).
+
+--- 2. PER-PAIR ACCOUNT REQUIREMENTS AT 3,400 NZD (D-068 FORMULA) ---
+  min_equity = min_lots * (stop_dist * base_units_per_lot * nzd_per_quote) / risk_fraction
+  Using recent median ATR(20) on cached broker bars; account leverage 1:20, margin ceiling 25% (850 NZD).
+
+symbol   H4bars H4_span                  H4ATR  minNotNZD  mrg20x  H4_2ATR@0.5%    @1.0%  3400?  D1_3ATR@0.5%    @1.0%  3400?
+EURUSD     8508 2021-04..2026-10      0.002064      2,054     103         1,510      755   0.5%         6,500    3,250   1.0%
+GBPUSD     8449 2021-04..2026-10      0.002686      2,433     122         1,965      983   0.5%         9,081    4,541     NO
+USDJPY     8503 2021-04..2026-10        0.3363      1,821      91         1,552      776   0.5%         7,395    3,698     NO
+AUDUSD     8504 2021-04..2026-10      0.001801      1,271      64         1,318      659   0.5%         5,805    2,903   1.0%
+USDCAD     8492 2021-04..2026-10      0.002246      1,807      90         1,145      573   0.5%         4,559    2,280   1.0%
+EURJPY     8499 2021-04..2026-10        0.4383      2,044     102         2,022    1,011   0.5%         8,540    4,270     NO
+AUDJPY     8649 2021-04..2026-11        0.3666      1,210      61         1,692      846   0.5%         7,295    3,647     NO
+USDCHF     8651 2021-04..2026-11      0.002135      1,829      91         1,859      930   0.5%         7,236    3,618     NO
+EURGBP     8649 2021-04..2026-11      0.001084      2,005     100         1,037      519   0.5%         4,068    2,034   1.0%
+XAUUSD     8569 2021-04..2026-11         34.87      6,466     323        25,513   12,756     NO       117,821   58,910     NO
+SPX500     5489 2023-05..2026-11         29.89      1,272      64         2,187    1,093   0.5%         9,830    4,915     NO
+US500      3499 2024-08..2026-11         31.93      1,272      64         2,336    1,168   0.5%        11,162    5,581     NO
+NAS100     5493 2023-05..2026-11         199.7      4,613     231        14,608    7,304     NO        54,327   27,164     NO
+WTI        5389 2023-05..2026-11         1.576        155       8         1,153      576   0.5%         4,511    2,256   1.0%
+BRENT      5400 2023-05..2026-11         1.635        172       9         1,196      598   0.5%         4,704    2,352   1.0%
+
+--- 3. EMPIRICAL D1 RETURN CORRELATION MATRIX (COMMON WINDOW 2023-05..2026-11) ---
+         EURUSD GBPUSD USDJPY AUDUSD USDCAD EURJPY AUDJPY USDCHF EURGBP XAUUSD SPX500 NAS100    WTI  BRENT
+EURUSD     1.00   0.81  -0.56   0.64  -0.60   0.18   0.05  -0.79   0.29   0.38   0.10   0.10  -0.11  -0.13
+GBPUSD     0.81   1.00  -0.49   0.68  -0.58   0.11   0.15  -0.64  -0.33   0.38   0.26   0.24  -0.07  -0.11
+USDJPY    -0.56  -0.49   1.00  -0.40   0.37   0.71   0.57   0.62  -0.10  -0.28   0.07   0.08   0.15   0.16
+AUDUSD     0.64   0.68  -0.40   1.00  -0.70   0.06   0.52  -0.49  -0.07   0.44   0.49   0.46   0.01  -0.01
+USDCAD    -0.60  -0.58   0.37  -0.70   1.00  -0.07  -0.28   0.53  -0.00  -0.37  -0.29  -0.23  -0.14  -0.13
+EURJPY     0.18   0.11   0.71   0.06  -0.07   1.00   0.72   0.07   0.12  -0.00   0.17   0.18   0.09   0.08
+AUDJPY     0.05   0.15   0.57   0.52  -0.28   0.72   1.00   0.14  -0.16   0.15   0.52   0.49   0.14   0.13
+USDCHF    -0.79  -0.64   0.62  -0.49   0.53   0.07   0.14   1.00  -0.22  -0.39   0.04   0.05   0.14   0.15
+EURGBP     0.29  -0.33  -0.10  -0.07  -0.00   0.12  -0.16  -0.22   1.00  -0.01  -0.26  -0.22  -0.06  -0.04
+XAUUSD     0.38   0.38  -0.28   0.44  -0.37  -0.00   0.15  -0.39  -0.01   1.00   0.20   0.19   0.02  -0.02
+SPX500     0.10   0.26   0.07   0.49  -0.29   0.17   0.52   0.04  -0.26   0.20   1.00   0.95  -0.05  -0.08
+NAS100     0.10   0.24   0.08   0.46  -0.23   0.18   0.49   0.05  -0.22   0.19   0.95   1.00  -0.06  -0.09
+WTI       -0.11  -0.07   0.15   0.01  -0.14   0.09   0.14   0.14  -0.06   0.02  -0.05  -0.06   1.00   0.97
+BRENT     -0.13  -0.11   0.16  -0.01  -0.13   0.08   0.13   0.15  -0.04  -0.02  -0.08  -0.09   0.97   1.00
+
+  Pairs with |corr| >= 0.25 (for RiskManager correlation-adjusted heat):
+    ('WTI', 'BRENT'): +0.97
+    ('SPX500', 'NAS100'): +0.95
+    ('EURUSD', 'GBPUSD'): +0.81
+    ('EURUSD', 'USDCHF'): -0.79
+    ('EURJPY', 'AUDJPY'): +0.72
+    ('USDJPY', 'EURJPY'): +0.71
+    ('AUDUSD', 'USDCAD'): -0.70
+    ('GBPUSD', 'AUDUSD'): +0.68
+    ('GBPUSD', 'USDCHF'): -0.64
+    ('EURUSD', 'AUDUSD'): +0.64
+    ('USDJPY', 'USDCHF'): +0.62
+    ('EURUSD', 'USDCAD'): -0.60
+    ('GBPUSD', 'USDCAD'): -0.58
+    ('USDJPY', 'AUDJPY'): +0.57
+    ('EURUSD', 'USDJPY'): -0.56
+    ('USDCAD', 'USDCHF'): +0.53
+    ('AUDJPY', 'SPX500'): +0.52
+    ('AUDUSD', 'AUDJPY'): +0.52
+    ('AUDJPY', 'NAS100'): +0.49
+    ('AUDUSD', 'SPX500'): +0.49
+    ('AUDUSD', 'USDCHF'): -0.49
+    ('GBPUSD', 'USDJPY'): -0.49
+    ('AUDUSD', 'NAS100'): +0.46
+    ('AUDUSD', 'XAUUSD'): +0.44
+    ('USDJPY', 'AUDUSD'): -0.40
+    ('USDCHF', 'XAUUSD'): -0.39
+    ('GBPUSD', 'XAUUSD'): +0.38
+    ('EURUSD', 'XAUUSD'): +0.38
+    ('USDJPY', 'USDCAD'): +0.37
+    ('USDCAD', 'XAUUSD'): -0.37
+    ('GBPUSD', 'EURGBP'): -0.33
+    ('EURUSD', 'EURGBP'): +0.29
+    ('USDCAD', 'SPX500'): -0.29
+    ('USDCAD', 'AUDJPY'): -0.28
+    ('USDJPY', 'XAUUSD'): -0.28
+    ('GBPUSD', 'SPX500'): +0.26
+    ('EURGBP', 'SPX500'): -0.26

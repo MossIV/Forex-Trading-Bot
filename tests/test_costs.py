@@ -227,6 +227,21 @@ class TestSpread:
         assert m.spread_pips("EURUSD") == pytest.approx(2.5)
         assert m.spread_cost("EURUSD", 1.0) == pytest.approx(42.50)   # 25 USD x 1.70
 
+    def test_override_works_for_symbol_absent_from_preset(self):
+        # `.get(sym, preset.spread_for(sym))` eagerly evaluated spread_for() and raised
+        # KeyError even when the override explicitly supplied the symbol's spread.
+        wti = SymbolCosts.from_symbol_record({
+            "symbolName": "WTI", "baseAsset": "WTI", "quoteAsset": "USD",
+            "digits": 3, "pipPosition": 2, "lotSize": 10000, "minVolume": 100,
+            "stepVolume": 100, "maxVolume": 10000000, "measurementUnits": "Barrel",
+            "commissionType": 1, "preciseTradingCommissionRate": 0,
+            "swapCalculationType": 0, "swapLong": 4.9, "swapShort": -6.63,
+            "swapRollover3Days": 5, "swapTime": 1320, "swapPeriod": 24,
+            "chargeSwapAtWeekends": False,
+        })
+        m = CostModel({"WTI": wti}, "ecn_standard", RATES, spread_override={"WTI": 8.4})
+        assert m.spread_pips("WTI") == pytest.approx(8.4)
+
     def test_unknown_symbol_in_a_preset_raises(self):
         thin = AccountPreset("thin", "no spreads declared", 0.0, {"EURUSD": 1.0})
         with pytest.raises(KeyError, match="no modelled spread"):
@@ -315,13 +330,88 @@ class TestSwap:
         assert m.swap_for_hold("USDJPY", 1.0, is_long=True, weekdays=[0]) > 0
         assert m.swap_for_hold("USDJPY", 1.0, is_long=False, weekdays=[0]) < 0
 
-    def test_non_pips_swap_type_is_refused(self):
+    def test_unsupported_swap_type_is_refused(self):
         m = CostModel(
-            {"EURUSD": SymbolCosts.from_symbol_record(record("EURUSD", swapCalculationType=1))},
+            {"EURUSD": SymbolCosts.from_symbol_record(record("EURUSD", swapCalculationType=2))},
             "ecn_standard", RATES,
         )
         with pytest.raises(NotImplementedError, match="only PIPS"):
             m.swap_for_hold("EURUSD", 1.0, is_long=True, weekdays=[0])
+
+    def test_percentage_swap_requires_notional_and_matches_hand_math(self):
+        # BlackBull SPX500 cash record: lotSize=100 (1 index unit/lot), minVolume=10 (0.10 lots),
+        # swapCalculationType=1 (PERCENTAGE), swapLong=-6.45%, swapShort=+1.45%, x3 Friday (5).
+        spx_rec = {
+            "symbolName": "SPX500", "baseAsset": "SPX500", "quoteAsset": "USD",
+            "digits": 2, "pipPosition": 1, "lotSize": 100, "minVolume": 10,
+            "stepVolume": 10, "maxVolume": 10000, "measurementUnits": "Index",
+            "commissionType": 1, "preciseTradingCommissionRate": 0,
+            "swapCalculationType": 1, "swapLong": -6.45, "swapShort": 1.45,
+            "swapRollover3Days": 5, "swapTime": 1320, "swapPeriod": 24,
+            "chargeSwapAtWeekends": False,
+        }
+        spx = SymbolCosts.from_symbol_record(spx_rec)
+        assert spx.base_units_per_lot == pytest.approx(1.0)
+        assert spx.min_lots == pytest.approx(0.10)
+        assert spx.lot_step == pytest.approx(0.10)
+        m = CostModel({"SPX500": spx}, "ecn_standard", RATES, spread_override={"SPX500": 5.0})
+
+        with pytest.raises(ValueError, match="notional_quote"):
+            m.swap_for_hold("SPX500", 0.10, is_long=True, weekdays=[0])
+
+        # 0.10 lots at 6,950 = 695.0 USD notional.
+        # 1 night long: (-6.45 / 100 / 360) * 695.0 = -0.124520833... USD.
+        one_night = m.swap_for_hold(
+            "SPX500", 0.10, is_long=True, weekdays=[0], notional_quote=695.0
+        )
+        assert one_night == pytest.approx((-6.45 / 100.0 / 360.0) * 695.0)
+        # Friday (weekday=4 -> ProtoOADayOfWeek=5) is tripled; Wednesday (weekday=2) is NOT.
+        fri = m.swap_for_hold(
+            "SPX500", 0.10, is_long=True, weekdays=[4], notional_quote=695.0
+        )
+        wed = m.swap_for_hold(
+            "SPX500", 0.10, is_long=True, weekdays=[2], notional_quote=695.0
+        )
+        assert fri == pytest.approx(3.0 * one_night)
+        assert wed == pytest.approx(one_night)
+        # Short earns +1.45%/yr -> positive credit.
+        short_one = m.swap_for_hold(
+            "SPX500", 0.10, is_long=False, weekdays=[0], notional_quote=695.0
+        )
+        assert short_one == pytest.approx((1.45 / 100.0 / 360.0) * 695.0)
+        # Equivalent pips at 6950 (pip_size=0.1): (-6.45/100/360) * 6950 / 0.1 = -12.452... pips
+        assert spx.swap_equivalent_pips(is_long=True, price=6950.0) == pytest.approx(
+            (-6.45 / 100.0 / 360.0) * 6950.0 / 0.1
+        )
+
+    def test_commodity_cfd_measurement_units_are_accepted(self):
+        xau = SymbolCosts.from_symbol_record({
+            "symbolName": "XAUUSD", "baseAsset": "XAU", "quoteAsset": "USD",
+            "digits": 2, "pipPosition": 1, "lotSize": 10000, "minVolume": 100,
+            "stepVolume": 100, "maxVolume": 1000000, "measurementUnits": "Oz",
+            "commissionType": 1, "preciseTradingCommissionRate": 0,
+            "swapCalculationType": 0, "swapLong": -6.31, "swapShort": 2.43,
+            "swapRollover3Days": 3, "swapTime": 1320, "swapPeriod": 24,
+            "chargeSwapAtWeekends": False,
+        })
+        assert xau.base_units_per_lot == pytest.approx(100.0)
+        assert xau.pip_size == pytest.approx(0.1)
+        assert xau.pip_value_per_lot == pytest.approx(10.0)
+        assert xau.min_lots == pytest.approx(0.01)
+
+        wti = SymbolCosts.from_symbol_record({
+            "symbolName": "WTI", "baseAsset": "WTI", "quoteAsset": "USD",
+            "digits": 3, "pipPosition": 2, "lotSize": 10000, "minVolume": 100,
+            "stepVolume": 100, "maxVolume": 10000000, "measurementUnits": "Barrel",
+            "commissionType": 1, "preciseTradingCommissionRate": 0,
+            "swapCalculationType": 0, "swapLong": 4.9, "swapShort": -6.63,
+            "swapRollover3Days": 5, "swapTime": 1320, "swapPeriod": 24,
+            "chargeSwapAtWeekends": False,
+        })
+        assert wti.base_units_per_lot == pytest.approx(100.0)
+        assert wti.pip_size == pytest.approx(0.01)
+        assert wti.pip_value_per_lot == pytest.approx(1.0)
+        assert wti.min_lots == pytest.approx(0.01)
 
     def test_swap_dominates_the_other_costs_on_a_multi_day_hold(self):
         """R-4.2's point, quantified with OUR measured rates.
