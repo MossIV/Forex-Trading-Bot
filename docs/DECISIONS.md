@@ -4642,3 +4642,423 @@ used **0.16** (an NZD/USD of ~1.6), so every requirement computed then is **~14%
   moves, and it moves to **~10,900–18,500 NZD** depending on the family and the risk fraction
   chosen, rather than a flat "9,000–12,000".
 
+---
+
+## D-069 — Interleaved portfolio replay, ATR trailing stops, and Donchian breakout: 0 of 8 pass
+
+**Date:** 2026-11-21
+**Status:** Accepted (prepared on branch `feat/strategy-improvements`). **Closes D-066's
+book-cumulative replay gap.** No strategy or portfolio clears all five gates.
+
+### What was built
+
+Three structural upgrades aimed at the two remaining levers (drawdown control and multi-leg
+diversification) plus closing D-066's single-symbol replay limitation:
+
+1. **Time-interleaved portfolio replay (`backtest/portfolio.py`).** Walks the unified chronological
+   timeline across all symbols and legs under one shared `balance` and one `RiskGate`, so
+   `max_positions`, correlation-adjusted `max_heat_fraction` (D-016), cross-symbol margin, and the
+   portfolio-level `KillSwitch` actually bind. Also fixed `RiskManager.evaluate` to accept a
+   per-symbol `account_rate` (wired from `RiskGate._rate`) so JPY margin is not evaluated at a
+   single USD rate.
+2. **Opt-in ATR Chandelier trailing stop (`BacktestConfig.trailing_stop_atr`, default `None`).**
+   Ratchets stops only in the favourable direction strictly *after* intrabar touch checks (zero
+   intrabar look-ahead), closing the choice between a capped fixed TP and full-reversal giveback.
+3. **Donchian channel breakout (`strategies/donchian.py`).** Low-turnover 55-bar breakout with
+   bounded history reads and `max_distance_fraction` clamping.
+
+### The measurement (interleaved, RiskGate ON, live DSR deflation, 15,000 NZD, 0.5% risk)
+
+`scripts/portfolio_improvement_study.py` ran 8 pre-declared configurations (2 baselines + 6
+structural variants) across **both** `ecn_standard` (measured NY spread profile) and `ecn_prime`
+(raw preset spreads + $3/lot/side — without double-charging the spread-only demo profile), and
+across **both** the full H4 window (2021-04..2026-10) and a **strict post-2022-04 window** (4.5y)
+that removes 2021 static-swap look-ahead. Raw output:
+`docs/analysis/d069-portfolio-improvement-study.txt`.
+
+**Strict post-2022-04 window (`n_trials=8`, live `trial_variance=0.233` std / `0.230` prime):**
+
+| variant | ECN Standard net | DD | DSR | econ/yr | ECN Prime net | DD | DSR | econ/yr |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| B1: `ma(12,26)` H4 | −941 | 10.5% | 0.000 | −4.29% | −1,031 | 11.2% | 0.000 | −4.07% |
+| B2: `carry(3ATR)` D1→H4 | +1,500 | **1.6%** | **0.996** | +2.16% | +1,502 | **1.6%** | **0.996** | +2.17% |
+| V1: `donchian(55)` H4 (price-only) | −775 | 11.7% | 0.000 | −2.35% | −895 | 11.6% | 0.000 | −2.76% |
+| V2: `donchian(55)` + trail(3ATR) | −549 | 11.7% | 0.004 | −3.44% | −365 | 11.1% | 0.005 | −2.40% |
+| V3: `donchian(55)+carry` H4 | +1,292 | 12.8% | 0.000 | +1.53% | +1,214 | 13.0% | 0.000 | +1.42% |
+| V4: `donchian(55)+carry` + trail | +494 | 11.7% | 0.001 | +1.49% | +572 | 11.9% | 0.001 | +1.69% |
+| V5: `ma(12,26)+carry` + trail | +118 | 11.6% | 0.000 | +0.27% | **+4,638** | 12.0% | 0.000 | **+5.20%** |
+| V6: PORTFOLIO carry + donchian+carry | +2,098 | 11.8% | 0.000 | +2.52% | +1,353 | 12.3% | 0.000 | +1.58% |
+
+**Summary: 0 of 8 pass all five gates in any of the four suites.**
+
+### Four findings from the run
+
+1. **Interleaved portfolio risk kills naive multi-leg optimism.** Before interleaving, summing
+   independent per-symbol runs of `carry(3ATR)` + `donchian(55)+carry` looked like `+8.65%/yr` at
+   `9.4%` DD. Under real time-interleaved replay, `heat_exceeded` (10–274 vetoes), `max_positions`
+   (5–208 vetoes), and the shared `kill_switch` (103–2,364 vetoes) genuinely bound, pulling V6
+   down to `+1.58–2.52%/yr` post-2022-04 at `11.8–12.3%` DD and DSR `0.000`.
+2. **Trailing stops help pure-price trend and hurt carry-aligned trend.** On pure price-only
+   `Donchian(55)`, a 3×ATR Chandelier stop cut swap drag by 70% (`+660 → +195` full std) and
+   improved net (`−895 → −350` std, `−1,441 → −65` prime), still negative. On carry-aligned
+   `Donchian(55)+carry`, trailing exited winning holds early and cut swap credit (`−1,533 → −390`).
+3. **Static 2026 swap look-ahead was material in 2021.** Stripping 2021 (before the 2022 Fed hike
+   cycle) cut `donchian(55)+carry` net from `+4,303` to `+1,292` (std) and `ma+carry+trail` on
+   Prime from `+9,204` (`+6.96%/yr`) to `+4,638` (`+5.20%/yr`). Any carry-filtered result over
+   multi-year history must either restrict to the matching rate regime or use historical policy
+   rates.
+4. **The economics + halt gate demands Calmar ≥ 0.90.** Requiring ≥ 9.0%/yr (NZX 50's return,
+   which carries 30–50% DD) inside a 10% soft halt asks for 3–5× the equity index's risk-adjusted
+   efficiency. Even the strongest post-2022-04 H4 variant (`ma+carry+trail` on Prime at
+   `+5.20%/yr`) clears the 3.5% NZ term deposit yet still fails DD (`12.0%`), live-deflated DSR
+   (`0.000`), and the 9% hurdle.
+
+### Also tested and closed in the same pass
+
+- **FX Value (5-year D1 mean reversion, quarterly rebalance — D-009 deferred item):** fails
+  cleanly standalone (`−606` over 21y D1, `−2,673` on D1→H4, DSR `0.000`), matching the contested
+  SSRN finding in `docs/research/01-edge-and-strategy.md` §1.3.
+
+### Verdict
+
+Six families tested (including Donchian breakout, Chandelier trailing exits, FX Value, and
+interleaved Carry+Breakout portfolio). **Still 0 strategies worth trading under the five-gate
+harness.** The durable gain is infrastructure: book-cumulative risk (`heat_exceeded`,
+`max_positions`, portfolio `kill_switch`) is now actually enforced in backtests rather than
+described in unit tests.
+
+---
+
+## D-070 — Cross-asset CFD expansion on BlackBull + DD-matched economics hurdle (5.07%/yr at 10% DD): 0 of 8 pass
+
+**Date:** 2026-11-21
+**Status:** Accepted. **Updates `EconomicsPolicy` (superseding D-064's unadjusted 9.0%/yr raw equity
+hurdle)** while keeping the 10%/15% halts (D-010) and live-deflated DSR (D-067) intact. Expands
+cost/sizing infrastructure to handle non-FX CFDs (percentage swaps, Friday triple-swap, per-symbol
+broker minimum lots). **No strategy passes in any suite.**
+
+### 1. EconomicsPolicy updated to the DD-matched hurdle (~5.1%/yr at 10% DD)
+
+D-069 observed that requiring ≥ 9.0%/yr (NZX 50's 10y total return, which carries 30–50% drawdown)
+inside a 10% soft halt implicitly demanded a Calmar ratio ≥ 0.90 — 3–5× higher than the passive
+equity alternative. `EconomicsPolicy` (`validation/scoring.py`) now compares a strategy against the
+**drawdown-matched passive blend** of risk-free cash (`risk_free = 3.5%`, 0% DD) and passive
+equities (`equity_benchmark = 9.0%` at `equity_drawdown = 35%`, conservative lower-mid of D-064's
+30–50% band) capped to `target_drawdown = SOFT_HALT (10%)`:
+
+    w_eq   = min(1.0, 0.10 / 0.35) = 28.57%
+    hurdle = 3.5% + 0.2857 x (9.0% - 3.5%) = 5.07%/yr  (~5.1%/yr at 10% DD)
+
+The 10%/15% halts (D-010), majority-positive months, worst-case gate (D-062), and live-deflated
+DSR ≥ 0.95 (D-067) are unchanged. Passing `equity_drawdown=None` recovers the unadjusted 9.0% bar.
+**Crucially, this calibration changes zero strategy verdicts** (0 of 8 pass under both 5.07% and
+9.00% across every suite below, and 0 of 8 in D-069).
+
+### 2. BlackBull Open API cross-asset symbol audit (read-only, no orders)
+
+`scripts/cross_asset_audit.py` queried BlackBull's Asset List (2112), Symbol List (2114),
+Symbol-by-ID (2116), Dynamic Leverage (2177), and live spot feed (Saturday 2026-11-21 05:50 UTC —
+Friday market-close spreads, conservatively wide). Raw log: `docs/analysis/d070-cross-asset-audit.txt`.
+`scripts/fetch_broker_history.py` cached H4 and D1 broker bars for all 9 new symbols (**0 off-grid
+bars** across all 18 series; FX + XAUUSD run back to 2021-04 H4 / 2005-01 D1; `SPX500`/`NAS100`/
+`WTI`/`BRENT` run back to 2023-05; `US500` runs only to 2024-08, so `SPX500` is used).
+
+**Measured specs, Friday-close spreads, swaps, and D-068 per-pair account requirements at 3,400 NZD
+(1:20 account leverage, NZD/USD 1.8292):**
+
+| symbol | quote | units/lot | minLot | sprPip (bps) | swap (type, x3) | H4 2×ATR @0.5% | @1.0% | fits 3,400? | D1 3×ATR @0.5% |
+|---|---|---:|---:|---:|---|---:|---:|:---:|---:|
+| `SPX500` | USD | 1 | **0.10** | 5.0 (0.72) | −6.45 / +1.45 %pa (FRI) | **2,187** | 1,093 | **0.5%** | 9,830 |
+| `US500` | USD | 100 | **0.001** | 4.0 (0.58) | −6.45 / +1.45 %pa (FRI) | **2,336** | 1,168 | **0.5%** | 11,162 |
+| `NAS100` | USD | 1 | **0.10** | 12.0 (0.48) | −6.45 / +1.45 %pa (FRI) | 14,608 | 7,304 | **NO** | 54,327 |
+| `XAUUSD` | USD | 100 | 0.01 | 2.2 (0.62) | −6.31 / +2.43 pips (WED) | 25,513 | 12,756 | **NO** | 117,821 |
+| `WTI` | USD | 100 | 0.01 | 8.4 (9.90) | +4.90 / −6.63 pips (FRI) | **1,153** | 576 | **0.5%** | 4,511 (1.0%: 2,256) |
+| `BRENT` | USD | 100 | 0.01 | 8.4 (8.95) | +13.17 / −17.82 pips (FRI) | **1,196** | 598 | **0.5%** | 4,704 (1.0%: 2,352) |
+| `AUDJPY` | JPY | 100,000 | 0.01 | 3.6 (3.43) | +0.59 / −1.39 pips (WED) | **1,692** | 846 | **0.5%** | 7,295 |
+| `USDCHF` | CHF | 100,000 | 0.01 | 1.2 (1.43) | +0.51 / −1.18 pips (WED) | **1,859** | 930 | **0.5%** | 7,236 |
+| `EURGBP` | GBP | 100,000 | 0.01 | 1.8 (2.15) | −0.54 / +0.13 pips (WED) | **1,037** | 519 | **0.5%** | 4,068 (1.0%: 2,034) |
+
+**Three infrastructure upgrades required by the real broker records (all unit-tested):**
+
+1. **Percentage-of-notional swaps (`SwapCalculationType.PERCENTAGE = 1`)** in `costs/model.py` and
+   `backtest/engine.py`, with exact 360-day annualised financing and Friday triple-swap (`swapRollover3Days = 5`).
+2. **Per-symbol broker lot minimums and steps** in `costs/symbol_costs.py`, `risk/sizing.py`, and
+   `risk/gate.py` — because `SPX500`/`NAS100` have `min_lots = 0.10` (`lot_step = 0.10`), while
+   `US500` has `0.001`. Hardcoding `0.01` would have traded 10× below BlackBull's real index floor.
+   Also fixed the IEEE-754 step-flooring boundary (`0.3 / 0.1 = 2.9999999999999996`) and the eager
+   `.get(sym, preset.spread_for(sym))` evaluation bug in `CostModel.spread_pips`.
+3. **Non-FX CFD symbol records** (`baseAsset`/`quoteAsset` from the broker's Asset List cached in
+   `data/symbol_cache.py`, non-currency `measurementUnits` `"Oz"`, `"Index"`, `"Barrel"` accepted
+   without weakening the FX base-currency mismatch guard).
+
+**Empirical cross-asset diversification (D1 returns, 2023-05..2026-11):**
+`WTI` is genuinely orthogonal to `SPX500` (−0.05), `XAUUSD` (+0.02), `EURUSD` (−0.11), `EURGBP` (−0.06);
+`SPX500` is orthogonal to `EURUSD` (+0.10), `USDJPY` (+0.07), `USDCHF` (+0.04). Conversely,
+`WTI`/`BRENT` (+0.97) and `SPX500`/`NAS100` (+0.95) are near-duplicates. All measured pairs with
+`|r| ≥ 0.25` are fed into `RiskManager(correlations=...)` so cross-asset heat binds honestly.
+
+### 3. Interleaved cross-asset portfolio results (`scripts/cross_asset_study.py`)
+
+8 pre-declared variants across all four families (`tsmom`, `donchian`, `ma_crossover`, `carry`, plus
+multi-family portfolio) on the strict common cross-asset window (`2023-05-15 -> 2026-10-16`, ~3.4y,
+zero 2021 rate-regime look-ahead), `ecn_standard` (NY spread profile on core FX + conservative
+Friday-close spreads on new symbols), interleaved `RiskGate` ON, live two-pass DSR (`n_trials=8`).
+Raw output: `docs/analysis/d070-cross-asset-study.txt`.
+
+| variant | Suite 1 (3.4k, 7-sym) net / DD / DSR / econ | Suite 2 (15k, 7-sym) net / DD / DSR / econ | Suite 3 (30k, 9-sym +XAU/NAS) net / DD / DSR / econ |
+|---|---|---|---|
+| F1: `tsmom(126)` D1→H4 | −75 / 3.5% / 0.001 / −1.03% *(WTI only)* | −780 / 6.9% / 0.000 / −1.61% | −2,371 / 9.5% / 0.000 / −2.45% |
+| F2: `tsmom(63)` + trail | +2 / 0.4% / 0.016 / +0.03% *(WTI only)* | −39 / 2.0% / 0.053 / −0.08% | −148 / 2.1% / 0.001 / −0.15% |
+| F3: `donchian(55)` H4 | −304 / 11.0% / 0.000 / −3.70% | −1,206 / 11.4% / 0.040 / −6.96% | −2,447 / 11.0% / 0.001 / −3.48% |
+| F4: `donchian(55)` + trail | −218 / 10.4% / 0.014 / −7.69% | −1,060 / 10.7% / 0.035 / −8.58% | **+1,214** / 11.7% / 0.016 / +1.52% |
+| F5: `ma(12,26)` + trail | −90 / 11.4% / 0.055 / −2.89% | −810 / 10.8% / 0.115 / −5.91% | −1,243 / 10.9% / 0.043 / −4.72% |
+| F6: `carry(3ATR)` D1→H4 | **+347** / **1.7%** / 0.835 / +2.99% | +239 / 7.1% / 0.165 / +0.47% | **+3,145** / **2.9%** / 0.643 / +2.98% |
+| F7: `donchian+carry` H4 | −118 / 11.3% / 0.040 / −3.38% | −887 / 11.2% / 0.062 / −5.82% | −1,993 / 10.7% / 0.000 / −2.38% |
+| F8: PORTFOLIO donch+carry | −243 / 10.7% / 0.000 / −2.98% | −1,107 / 10.9% / 0.023 / −3.18% | +860 / 12.3% / 0.004 / +0.68% |
+
+**Summary: 0 of 8 pass all 5 gates in every suite (both under D-070's 5.07% hurdle and legacy 9.00%).**
+
+### Four structural findings from the cross-asset test
+
+1. **Contract granularity is solved on `SPX500` and `WTI`, NOT on `XAUUSD` or `NAS100`.** At 3,400
+   NZD (0.5% risk), `SPX500` (2,187 NZD min) and `WTI`/`BRENT` (1,153–1,196 NZD min) trade freely on
+   H4 alongside all 9 FX pairs. By contrast, Gold at $3,535/oz needs **25,513 NZD** on H4 (117,821
+   on D1) and `NAS100` needs **14,608 NZD** on H4 — worse than FX. On D1 stops at 3,400 NZD, 6 of 7
+   sleeves are refused (`1,368–1,568 sizing_refused` vetoes), leaving only `WTI`.
+2. **Overnight retail CFD financing eats trend-following alpha on macro CFDs.** On Suite 3's
+   `donchian(55) + trail` (pure price-only, zero swap look-ahead), gross trend P&L was genuinely
+   positive at **`+5,623 NZD`** (led by `USDCHF`, `XAUUSD`, `NAS100`), but **78% of it was consumed
+   by spread (`2,107`) and overnight swap (`2,302`)**, leaving `+1,214` (`+1.52%/yr`, DD 11.7%, DSR
+   0.016). Holding leveraged long trends on cash equity indices (`−6.45%/yr`) and spot gold
+   (`−6.31 pips/night`) pays retail broker financing markup every night — a drag institutional
+   futures CTAs do not pay.
+3. **Naive `CarryStrategy` on cash equity indices systematically shorts the bull market.** Because
+   index cash CFDs charge `−6.45%/yr` long and pay `+1.45%/yr` short, `CarryStrategy` shorted
+   `SPX500` (−580 / −797) and `NAS100` (−467) throughout 2023–2026 while `WTI` (+2,065), `USDJPY`
+   (+1,330), and `AUDJPY` (+953) earned. Even on the 30k book, carry returned `+2.98%/yr` (DSR
+   0.643) — still below the 3.50% NZ term deposit.
+4. **Updating to the DD-matched 5.07%/yr hurdle did not rescue any family.** Every directional H4
+   variant still breached the 10% soft halt (triggering 844–2,663 `kill_switch` vetoes) and posted
+   live-deflated DSR `0.000–0.115`; every D1 carry/momentum variant stayed below 3.0%/yr and DSR
+   `< 0.85`.
+
+### Verdict
+
+**Cross-asset expansion on BlackBull cTrader cash CFDs + DD-matched hurdle (5.07%/yr): 0 of 8 pass
+across 3,400, 15,000, and 30,000 NZD.** The binding obstacles at retail CFD scale are now fully
+measured: (1) high minimum-lot capital on Gold/NAS100 and all D1 stops, and (2) retail cash-CFD
+overnight financing (~6.5%/yr on indices and gold) which consumes the majority of multi-week trend
+gross profit.
+
+---
+
+## D-071 — Path A: BlackBull US Equity CFDs 5-Minute "Stocks in Play" ORB — Broker Feasibility PASS, Causal Edge Found on `RVOL>=1.5` (`0/8` Pass All 5 Gates Due to 11-Month Sample & Sizing)
+
+**Date:** 2026-11-21
+**Status:** Recorded — **Promising, NOT yet deployable** (0 of 8 pass all 5 gates; two concrete verification gates remain).
+
+### Context & Why US Equity CFDs on BlackBull cTrader
+
+After D-070 showed that H4/D1 FX and macro cash CFDs are blocked at 3,400 NZD by minimum contract size (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr` indices, `−6.31 pips/night` Gold), and preliminary M5/M15 tests showed FX (`EURUSD` spread = 31% of M5 ATR) and broad-index M15 ORB/VWAP strategies fail net of costs, we evaluated **Path A: 5-Minute "Stocks in Play" Opening Range Breakout (Zarattini, Barbon & Aziz 2024, SSRN 4729284)** on **BlackBull cTrader US Equity CFDs**. Staying on cTrader preserves 24/7 unattended Linux VPS execution without IB Gateway's weekly manual 2FA.
+
+### 1. BlackBull US Equity CFD Broker Feasibility Audit (`scripts/us_equities_audit.py`)
+
+Read-only query of BlackBull's live symbol catalogue (`docs/analysis/d071-us-equities-audit.txt`): **ALL broker feasibility gates PASS**:
+
+- **Universe:** **1,152 enabled USD equity/ETF CFDs** (`1,074` regular `09:30–16:00 NY`, `78` `-24` extended-hours tickers); **`enableShortSelling = True` on 1,152/1,152**.
+- **Granularity & commissions:** **1-share minimum (`minVolume = 100`, `lotSize = 100`, 1 lot = 1 share)**, **`$0.01/share/side`**, **`preciseMinCommission = $0.01`** (no hidden ticket minimum!).
+- **Leverage:** `1:5` on regular US equities (`1,054` symbols), `1:20` on `-24` tickers (`77` symbols).
+- **Spreads (Friday-close snapshot):** `SPY` `$0.02` (0.29 bps), `AMZN` `$0.02` (0.81 bps), `COIN` `$0.01` (0.98 bps, 1.5% M5 ATR), `PLTR` `$0.02` (1.39 bps), `NVDA` `$0.03` (2.38 bps, 3.5% M5 ATR) — **8×–20× cheaper per M5 ATR than FX**.
+- **Overnight swap:** `−6.68%` to `−7.43%/yr` overnight, **`$0.00` intraday** (all positions flattened at `15:55 NY`).
+
+### 2. Infrastructure & Look-Ahead Trap Caught Mid-Study
+
+- Added `Timeframe.M5 = "M5"` (`300s`) in `core/contracts.py` and `broker/openapi_client.py` (unit-tested in `tests/test_contracts.py`).
+- `scripts/fetch_us_equities_m5.py` cached M5 + D1 bars for a pre-declared 83-stock cross-sector US equity basket into `data/cache/us_equities.sqlite` (gitignored) and broker symbol records into `reports/us_equities_records.json` (gitignored; 66 measured spot spreads, median `$0.04`, 17 defaulted to `$0.05`). `82` symbols met `>=1,000 M5` and `>=30 D1` bars; restricting to dates with `>=40` active stocks yields the common cross-sector window **`2026-01-05 .. 2026-11-20` (223 trading days, 10.5 months, 40–78 active stocks/day)**.
+- **Critical Trap Caught & Fixed — cTrader D1 17:00 NY Rollover Timestamp:** BlackBull's D1 bars open at `17:00 NY` (`21:00/22:00 UTC`) on calendar day `D-1` and represent day `D`'s session (`open` = day `D` `09:30 NY`, `close` = day `D` `16:00 NY`). Aligning by `d1_bar.timestamp.astimezone(NY).date() < day` silently leaked **today's own closing price** into `gap_atr`, manufacturing a fake `PF = 5.75 / +828%/yr` on `V4`/`V8`. Enforcing `d1_close_ts = d1_bar.timestamp + timedelta(days=1) <= or_bar.timestamp` with an explicit runtime `assert` removed 100% of look-ahead across all DST boundaries (true causal `V8` dropped from fake `PF 5.06` to `PF 1.09`).
+
+### 3. Strictly Causal 5-Minute ORB Study (`scripts/us_equities_orb_study.py`)
+
+8 pre-declared variants, time-interleaved M5 replay sharing one 3,400 NZD balance, D-010 `KillSwitch` (10%/15%), real `1:5` leverage, whole-share floor sizing, pessimistic intrabar stop resolution, live two-pass DSR (`n_trials=8`), and D-070 `5.07%/yr` hurdle (`docs/analysis/d071-us-equities-orb-study.txt`):
+
+| Variant (3,400 NZD, 0.50% risk, 50% margin) | Suite 1 (`+$0.00` slip): net / PF / E[R] / DD / DSR | Suite 2 (`+$0.04/sh` RT): net / PF / E[R] / DD / DSR | Suite 3 (`+$0.10/sh` RT): net / PF |
+|---|---|---|---|
+| **V1: Control UNFILTERED** (`stop=OR`) | −174 / 0.93 / −0.023R / 11.1% / 0.117 | −168 / 0.92 / −0.028R / 11.2% / 0.126 | −197 / 0.85 |
+| **V2: Top-5 RVOL≥1.5** (`stop=OR, →15:55`) | **+916** / **1.29** / **+0.099R** / 14.1% / 0.561 | **+581** / **1.19** / **+0.065R** / 13.3% / 0.427 | −219 / 0.72 *(KS halted)* |
+| **V3: Top-5 RVOL≥1.5** (`stop=10%ATR`) | −61 / 0.89 / −0.368R / 11.3% / nan | −80 / 0.86 / −0.399R / 11.1% / nan | −59 / 0.89 |
+| **V4: Top-5 GAP+RVOL** (`stop=OR`) | +345 / 1.10 / +0.042R / 11.9% / 0.377 | +24 / 1.01 / +0.008R / 11.8% / 0.163 | −206 / 0.91 |
+| **V5: Top-5 GAP+RVOL** (`stop=10%ATR`) | −218 / 0.47 / −0.812R / 10.6% / nan | −229 / 0.45 / −0.861R / 10.7% / nan | −262 / 0.41 |
+| **V6: Top-5 REL_RANGE≥1.5** (`price-only`) | +135 / 1.04 / +0.029R / 7.7% / 0.205 | −96 / 0.97 / −0.001R / 8.2% / 0.084 | −269 / 0.70 |
+| **V7: Top-5 RVOL≥1.5** (`TP=3R or EOD`) | +815 / 1.27 / +0.093R / 13.4% / 0.543 | +539 / 1.18 / +0.063R / 12.7% / 0.428 | −262 / 0.66 |
+| **V8: Top-5 GAP+RVOL LONG-ONLY** (`stop=OR`) | +199 / 1.09 / +0.065R / 7.9% / 0.294 | +1 / 1.00 / +0.030R / 8.4% / 0.134 | −309 / 0.84 |
+
+- **Strict D-014 25% margin cap (Suite 4, `+$0.04/sh` slip):** `V2` still earns **`+568.63 NZD (+16.7%)`**, `PF = 1.19`, `E[R] = +0.068R` (Long `+316.5`, Short `+252.1`), only 7 margin vetoes.
+- **V2 re-test at `0.35%` risk (`0.70×`, as `scoring.py`'s worst-case gate requested):** brings drawdown strictly inside the 10% halt (`DD = 7.2–7.8%` fixed-base, `6.7–7.6%` intraday MTM worst, `0` KillSwitch vetoes) across the full slippage curve:
+  - `+$0.00/sh`: **`+511.1 NZD (+15.0%)`**, `PF 1.26`, `mo+ 7/11`, `daily SR +1.74 (t=+1.64)`, `mo DSR 0.481`
+  - `+$0.02/sh`: **`+399.7 NZD (+11.8%)`**, `PF 1.21`, `mo+ 7/11`, `daily SR +1.43 (t=+1.34)`, `mo DSR 0.410`
+  - `+$0.04/sh`: **`+313.3 NZD (+9.2%)`**, `PF 1.16`, `mo+ 6/11`, `daily SR +1.13 (t=+1.07)`, `mo DSR 0.339` (measured-spread symbols alone: `307t / +178.6 NZD`; defaulted-`$0.05` symbols: `147t / +134.7 NZD`; profitable across `30/64` traded symbols, `+53.2 NZD` excluding top-3)
+  - `+$0.06/sh`: **`+216.1 NZD (+6.4%)`**, `PF 1.11`, `mo+ 6/11`, `daily SR +0.80` — **economics-hurdle (5.07%/yr) break-even ceiling**
+  - `+$0.08/sh` / `+$0.10/sh`: `+114.9 (+3.4%)` / `+84.2 (+2.5%)` — positive but below the 5.07%/yr hurdle.
+
+### Four Structural Findings & Why Verdict Is "Promising, Not Yet Deployable"
+
+1. **RVOL-filtered 5m ORB (`V2`) is the first strategy in the project with genuine, two-sided, cost-surviving edge at 3,400 NZD on BlackBull.** It beats the unfiltered control (`V1`) by `+0.13R` gross (`+0.149R` vs `+0.020R`), works on **both Longs (`+514`) and Shorts (`+403`)**, keeps total cost to **`0.050R`** (`swap = 0.0`), and beats `REL_RANGE` price-only (`V6`), confirming BlackBull's tick-volume RVOL carries real signal.
+2. **Tight `10% D1 ATR` stops (`V3`, `V5`) fail catastrophically** (`win = 3.7–9.1%`, `cost = 0.29–0.57R`); the natural 5m opening-bar range (`stop = OR`) is required.
+3. **Why `0 of 8` passed all 5 gates:** (a) at `0.50%` risk, `V2` hit `14.1%` fixed-base DD (solved at `0.35%` risk → `7.2–7.8%` DD); (b) over only **11 calendar months** (BlackBull's M5 retention cap), even a `+1.74` daily-Sharpe strategy cannot clear `monthly DSR >= 0.95` under 8-trial deflation (`mo DSR = 0.481`).
+4. **Two mandatory gates before any demo/live deployment:**
+   - **Gate A (Live 09:30–09:40 NY spread/slippage measurement on BlackBull):** Must verify real opening-bell spreads + slippage stay within the `+$0.06/sh` RT extra-slippage budget (Friday-close snapshots are not opening-bell quotes).
+   - **Gate B (Multi-year out-of-sample 5m verification + wider BlackBull universe):** Need 3–5+ years of US equity M5 bars (including 2022 bear market) and expansion from 82 stocks toward BlackBull's full 1,074 regular US equity CFDs so `RVOL` selects genuine high-catalyst Stocks in Play (`RVOL >= 3–5×`).
+
+---
+
+## D-072 — Path A Gate A Sampler Built & Gate B1 Broad-Universe (178-Stock) Out-of-Sample Breadth Test
+
+**Date:** 2026-11-21
+**Status:** Recorded — **Gate A & Gate B2 tooling complete; Gate B1 exposed two structural filters required on wider CFD universes (`0/8` pass all 5 gates)**.
+
+### 1. Gate A — Live Weekday Opening-Bell Spread Sampler (`scripts/sample_us_equities_open.py`)
+
+Built and unit-tested (`tests/test_us_equities_open.py`, 8 tests) a strictly read-only BlackBull spot spread sampler targeting `09:29–09:45 America/New_York` (`03:29–03:45 NZDT`). It records append-only ticks to `reports/us_equities_open_spreads.jsonl` (gitignored), buckets quotes into `pre_open` / `or_bar` (`09:30–09:34`) / `entry_window` (`09:35–09:44`), and scores the entry-window median spread delta against D-071's **`+$0.06/sh` RT extra-slippage budget**. Live BlackBull read-only smoke test verified exact decoding against Friday-close baselines (`0.000` delta across 6 tickers).
+
+### 2. Gate B1 — 178-Stock Broad BlackBull Breadth Test (`docs/analysis/d072-us-equities-broad-orb-study.txt`)
+
+Expanded `scripts/fetch_us_equities_m5.py` with `--universe broad` (pre-declared 250 cross-sector S&P 500 / Nasdaq 100 / liquid US equities; 178 fetched before BlackBull's Saturday weekend maintenance restart, with 142 measured spreads — 2.17× D-071's 82-stock core) and ran the **exact same 8 pre-declared variants** (zero parameter changes) at `0.35%` risk on the common window `2026-01-08 .. 2026-11-20` (`205` days, `131–174` active stocks/day):
+
+| Variant (`3,400 NZD`, `0.35%` risk) | **82 Core** (`+$0.00` slip) | **178 Broad** (`+$0.00` slip) | **82 Core** (`+$0.04/sh` RT) | **178 Broad** (`+$0.04/sh` RT) |
+|---|---|---|---|---|
+| **V1: Control UNFILTERED** | −174 *(0.5%)* / PF 0.93 | −278 / PF 0.72 / E[R] −0.145 | −168 / PF 0.92 | −274 / PF 0.71 |
+| **V2: Top-5 RVOL≥1.5** | **+511 (+15.0%)** / PF 1.26 / DD 7.2% | +207 (+6.1%) / PF 1.08 / DD 5.6% | **+313 (+9.2%)** / PF 1.16 | **−134 (−3.9%)** / PF 0.94 *(254 sizing vetoes)* |
+| **V8: Top-5 GAP+RVOL LONG-ONLY** | +199 (+5.9%) / PF 1.09 / DD 7.9% | **+441 (+15.1%/yr)** / **PF 1.21** / **DD 4.5%** | +1 / PF 1.00 | **+182 (+6.2%/yr)** / **PF 1.09** / **DD 6.4%** |
+
+**Two structural lessons from the breadth test (NOT curve-fitting):**
+1. **Unfiltered breadth hurt `V2` for two measurable CFD microstructure reasons:**
+   - **Unaffordable high-price stocks stole Top-5 slots:** At `3,400 NZD × 0.35% = 11.90 NZD (~$6.50 USD)` risk/trade, stocks with `$7–$21` 5m opening ranges (`MPWR $1,318 / OR $20.77`, `STX $14.92`, `URI $10.69`, `BLK $8.81`, `PH $8.44`) triggered **`203–254 sizing_refused` vetoes** (`shares < 1`).
+   - **Broker tick-volume noise & wide spreads on quieter S&P industrials:** The 96 extended stocks had **2.3× lower 09:30 tick counts** (`median 126` vs `292` in core) and wide spreads (`URI $1.67`, `MPWR $1.39`, `PH $0.70`, `TT $0.35`, `ROK $0.34`, `NSC $0.28`). Noisy low-tick spikes crowded out liquid Stocks in Play.
+2. **Price-based `GAP >= 0.5 ATR` (`V8`) strengthened with breadth** (`+199 → +441` at `$0` slip, `+1 → +182` at `+$0.04/sh`, `+202 / +6.9%/yr` under 25% margin) because an overnight gap is immune to broker tick-count noise.
+3. **Rule for any future BlackBull equity ranker:** Filter out unaffordable (`OR$ > risk_usd`) and wide-spread/low-tick (`spread > $0.10` or low trailing tick count) symbols *before* taking Top-5, and keep the live universe focused on genuinely liquid, narrow-spread tickers.
+
+### 3. Gate B2 — Multi-Year (2021–2026) Out-of-Sample Pipeline (`scripts/fetch_alpaca_us_m5.py`)
+
+Built and unit-tested (`tests/test_alpaca_fetch.py`, 4 tests, zero third-party dependencies) an Alpaca Market Data v2 (`5Min` + `1Day`, `feed=iex`, `adjustment=split`) loader writing to `data/cache/us_equities_alpaca.sqlite` (gitignored), wired into `scripts/us_equities_orb_study.py --cache ...`. Once a free `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` is added to `.env`, one command evaluates all 8 variants across 5 full years (`60+` calendar months, including the 2022 bear market) under BlackBull's measured cost card to settle `monthly DSR >= 0.95`.
+
+---
+
+## D-073 — Gate B2 Decisive Verdict: 5.9-Year (2021–2026) Multi-Regime US Equity 5m ORB Kills Path A on BlackBull CFDs (`0/8` Pass; True Gross Edge `+0.08R` Consumed by `0.09–0.14R` CFD Friction)
+
+**Date:** 2026-11-21
+**Status:** Rejected / Closed — **Path A (5-minute ORB on BlackBull US Equity CFDs) is NOT deployable.** Do not deploy; Gate B2 worked exactly as designed and prevented live deployment of a 1-year regime artifact.
+
+### Data & Execution
+
+Upgraded `scripts/fetch_alpaca_us_m5.py` to persistent HTTP Keep-Alive + gzip + 4-worker concurrency and downloaded **83/83 core US equities** (`~9.5M` split-adjusted M5 bars + `1,476–1,479` D1 bars per stock, common window **`2021-02-16 .. 2026-11-20`**, `1,446` trading days, `73–83` active stocks/day — spanning the 2021 bull, 2022 bear market, 2023 recovery, 2024 AI trend, and 2025–2026 regimes) into `data/cache/us_equities_alpaca.sqlite` (gitignored). Replayed all 8 pre-declared ORB variants under BlackBull's measured cost card (`$0.04` median spread + `$0.01/sh/side` commission, `$0` swap, `1:5` leverage). Raw outputs: `docs/analysis/d073-us-equities-5y-orb-study.txt` and `docs/analysis/d073-us-equities-5y-yearly-breakdown.txt`.
+
+### 1. Full 5.9-Year Replay (`0.35%` risk & `0.15%` low-risk continuous)
+
+- **At `0.35%` risk across all 4 suites (`$0.00`, `+$0.04/sh`, `+$0.10/sh`, 25% margin cap):** **`0 of 8` pass.** Every variant breached the 10% halt within Years 1–2 (`3,131–5,910 kill_switch` vetoes), freezing for the rest of the 5.9-year window (`DSR = 0.000`).
+- **At `0.15%` low risk (61 months continuous, `+$0.00` extra slip / `+$0.04/sh` RT slip):**
+
+| Variant (83 stocks, 2021–2026, `0.15%` risk) | `+$0.00` slip: trades / gross / net / PF / E[R]g / E[R]n / DSR | `+$0.04/sh` RT: trades / net / PF / E[R]n / DSR |
+|---|---|---|
+| `V1_Control` (unfiltered) | 1,214 / +302 / −142 / 0.96 / +0.052 / −0.035 / 0.126 | 665 / −175 / 0.90 / −0.065 / 0.101 |
+| `V2_RVOL1.5` (`stop=OR`) | 1,788 / +593 / −181 / 0.96 / +0.075 / −0.029 / 0.065 | 1,284 / −270 / 0.91 / −0.047 / 0.010 |
+| `V4_GAP_RVOL` (`stop=OR`) | 3,148 / +983 / −193 / 0.97 / +0.079 / −0.012 / 0.035 | 1,016 / −258 / 0.88 / −0.054 / 0.008 |
+| `V6_RELRNG` (price-only) | 3,585 / **+1,066** / +184 / 1.03 / **+0.078** / +0.013 / 0.130 *(0 KS)* | 1,466 / −211 / 0.92 / −0.044 / 0.027 |
+| `V8_GAP_LONG` (long-only) | 871 / +11 / −305 / 0.83 / +0.021 / −0.082 / 0.008 | 590 / −311 / 0.76 / −0.138 / 0.000 |
+
+### 2. Year-by-Year Causal Signal Decomposition (`0.25%` risk, reset each year, `$0` extra slip)
+
+| Year | `V2_RVOL1.5` Gross E[R] / Net E[R] / Net NZD | `V6_RELRNG` Gross E[R] / Net E[R] / Net NZD | `V8_GAP_LONG` Gross E[R] / Net NZD |
+|---|---|---|---|
+| **2021** | +0.133 / +0.038 / +147 | +0.104 / +0.041 / +277 | +0.037 / −163 |
+| **2022** *(bear)* | +0.055 / −0.037 / −210 | +0.042 / −0.017 / −15 | +0.004 / −266 |
+| **2023** | +0.071 / −0.042 / −265 | +0.108 / +0.039 / +263 | −0.076 / −212 |
+| **2024** *(AI bull)* | **+0.253** / **+0.163** / **+1,014** | +0.087 / +0.033 / +109 | +0.072 / −70 |
+| **2025** | +0.075 / −0.001 / −55 | +0.067 / +0.021 / +77 | −0.042 / −248 |
+| **2026** | +0.051 / −0.016 / −106 | +0.088 / +0.044 / +210 | +0.065 / −24 |
+
+### Why Path A Failed Multi-Year Verification
+
+1. **The 5m ORB effect is real *gross* — and too thin for retail CFD friction.** Both `V2_RVOL1.5` and `V6_RELRNG` were **gross-positive in 6 of 6 calendar years (`+0.075R` to `+0.10R` average gross expectancy)**, confirming Zarattini et al.'s directional phenomenon exists. However, BlackBull's minimum retail CFD friction (`$0.04` spread + `$0.02/sh` RT commission = `0.06–0.09R`, rising to `0.10–0.14R` with `+$0.04/sh` opening-bell slippage) eats 100% of that gross edge in normal years (only 2024's trend regime cleared it on `V2`).
+2. **D-071's 2026 `V2` win (`+511`) and D-072's 2026 `V8` win (`+441`) did not survive 6-year multi-regime testing:** `V8_GAP_LONG` was net-negative in **6 of 6 years** (`2021..2026`), and `V2_RVOL1.5` was net-negative in **4 of 6 years** (`2022, 2023, 2025, 2026`).
+3. **Structural synthesis across D-001…D-073:** On BlackBull retail CFDs at 3,400 NZD, intraday 5m/15m strategies are killed by **spread + commission per bar** (`0.09–0.31R`), while multi-week H4/D1 strategies are killed by **retail overnight financing** (`−6.45%/yr` indices, `−6.31 pips/night` gold) and **minimum lot floors**. Any viable strategy for this account must break BOTH constraints simultaneously (either low-turnover multi-day holds with negligible swap/no leverage drag on a `$0`-commission fractional-share API like Alpaca cash ETFs/equities, or short 2–5 day equity/ETF mean-reversion where the gross move is `3–5%` vs `~0.08%` swap).
+
+---
+
+## D-074 — Head-to-Head Venue Study (Alpaca Cash vs BlackBull CFDs, 2021–2026): `A4` Weekly 5-Macro Risk-Parity Trend on Alpaca Delivers `+7.58%/yr`, `5.39%` MTM DD, `6/6` Positive Years, `DSR 0.909`; Equity Mean-Reversion Fails on Both Venues
+
+**Date:** 2026-11-21
+**Status:** Recorded — **Strongest candidate in project history (`A4` on Alpaca Cash clears 4 of 5 gates, missing `DSR >= 0.95` only by 0.041 at inflated 10 bps RT spread); Option 2 (BlackBull 2–5d equity CFD mean-reversion) rejected.**
+
+### Data & Exact Head-to-Head Setup
+
+Fetched **6.3 years (`2020-07-27 .. 2026-11-20`)** of dividend+split total-return (`adjustment=all`) D1 bars from Alpaca for 12 cross-asset macro ETFs + 83 core US equities into `data/cache/us_d1_total_return.sqlite` (`scripts/fetch_alpaca_d1_total_return.py`). Common evaluation window after 252-day warmup: **`2021-08-02 .. 2026-11-20` (5.3 years, 64 calendar months, covering the 2022 stocks+bonds bear market)**. All signals use strictly prior-day closes (`<= t`), executed at next-day open (`t+1`), with turnover-only ETF rebalancing (never fake-churning unchanged holdings), true daily MTM equity tracking, D-010 `KillSwitch` (10%/15%) on daily MTM equity, live two-pass DSR (`n_trials = 8`), and D-070's `5.07%/yr` hurdle (`scripts/swing_head_to_head_study.py`, raw output: `docs/analysis/d074-swing-head-to-head.txt`).
+
+### Results (`3,400 NZD`, Suite 1 realistic costs vs Suite 2 2× cost stress)
+
+*Reference passive benchmarks (not in `n_trials`, no KillSwitch): `SPY` = `+10.31%/yr`, `MTM_DD 24.5%`, `MTM_SR +0.67` (`2022: −18.2%`); `SHY` (1–3y T-Bills) = `+1.82%/yr`, `MTM_DD 5.7%`, `MTM_SR +0.94` (`2022: −3.8%`).*
+
+| Strategy (`3,400 NZD`, 2021-08..2026-11) | Suite 1 (Base): CAGR / MTM_DD / MTM_SR / Calmar / DSR | Suite 2 (2× Cost): CAGR / MTM_DD / MTM_SR / DSR | Notes |
+|---|---|---|---|
+| **A1 [Alpaca]** Antonacci GEM (`SPY/EFA/IEF/SHY`) | −0.65% / 11.5% / −0.06 / −0.06 / 0.002 | −0.67% / 11.6% / −0.07 / 0.002 | Halted in 2022 (`kill_switch: 55`) |
+| **A2 [Alpaca]** 10-ETF Vol-Target Trend (`7%v+SHY`) | −0.78% / 10.8% / −0.12 / −0.07 / 0.004 | −0.84% / 10.8% / −0.13 / 0.005 | Touched 10.8% in 2022–23 (`kill_switch: 37`) |
+| **A3 [Alpaca]** 10-ETF Top-3 6m Mom (`8%v+SHY`) | −1.74% / 10.8% / −0.37 / −0.16 / 0.000 | −1.82% / 10.9% / −0.38 / 0.000 | Halted in 2022 (`kill_switch: 51`) |
+| **A4 [Alpaca] Weekly 5-Macro Risk-Parity Trend** (`SPY/TLT/GLD/DBC/UUP + SHY`) | **+7.58%** / **5.39%** / **+1.25** / **+1.41** / **0.909** | **+6.76%** / **5.58%** / **+1.13** / **0.860** | **6/6 years positive** (`2022: +3.5%`), `39/61` mo+, `0` KS vetoes, **4/5 gates PASS** |
+| **B1 [Alpaca]** Connors `RSI(2)<10` (83 eq) | +0.10% / 13.9% / +0.09 / +0.01 / 0.185 | −0.61% / 11.1% / −0.02 / 0.190 | Halted in 2022 (`kill_switch: 3133`) |
+| **B2 [BlackBull]** Connors `RSI(2)<10` (83 eq) | +0.59% / 12.4% / +0.15 / +0.05 / 0.187 | +0.34% / 12.4% / +0.12 / 0.268 | Halted in 2022 (`swap: −101`, `ks: 3021`) |
+| **B3 [Alpaca]** Connors `RSI(2)<5` (50% cap) | +1.57% / 11.3% / +0.25 / +0.14 / 0.020 | −0.05% / 10.8% / +0.04 / 0.048 | Negative in 2022, 2025, 2026 |
+| **B4 [BlackBull]** Connors `RSI(2)<5` (50% cap) | +0.87% / 10.3% / +0.18 / +0.09 / 0.013 | +0.41% / 10.6% / +0.10 / 0.057 | **`403 sizing_refused`**, **`swap: −157.6`**, `comm: 69.7` |
+
+### Key Findings
+
+1. **`A4` (Alpaca Cash 5-Macro Risk-Parity Trend) is by far the best risk-adjusted result across 74 decisions:**
+   - Year-by-year (Suite 1, conservative `10 bps RT` spread): `2021 +0.8%`, **`2022 +3.5%` (vs `SPY −18.2%` & `TLT −31%`)**, `2023 +8.4%`, `2024 +11.5%`, `2025 +12.9%`, `2026 +3.5%` — **6 of 6 calendar years positive**, `Calmar +1.41`, `MTM_SR +1.25` (nearly **2× SPY's Sharpe** at **4.5× lower drawdown**), `0` KillSwitch triggers, and still **`+6.76%/yr` (`MTM_DD 5.58%`)** under 2× cost stress (`20 bps RT`).
+   - Why it worked where every BlackBull CFD failed: (a) **genuinely orthogonal 5-pillar macro diversification** (`DBC` commodities and `UUP` US Dollar trended up in 2022 while equities/bonds fell), (b) **zero overnight swap** and **`$0` commission** on 1× cash ETFs, (c) **fractional shares** let 3,400 NZD allocate exact risk-parity weights across all 5 sleeves without minimum-lot refusals, and (d) **24/7 native Linux REST API** (no GUI/weekly 2FA).
+   - Missed `DSR >= 0.95` only marginally (`0.909` vs `0.95`) under an artificially wide `10 bps RT` spread assumption (`161 NZD` drag) and using duration-exposed `SHY` (`−3.8%` in 2022) instead of 0–3m T-bills (`BIL`/`SGOV`).
+2. **Option 2 (2–5 day Connors `RSI(2)` equity mean-reversion) fails on BOTH venues** (`CAGR <= 1.57%/yr`, `DSR <= 0.19`, breaching 10% DD), and BlackBull CFD execution degraded it further via **`403` 1-share refusals** and **`−157.6 NZD` overnight swap**.
+3. **Mandatory Next Verification Gate (D-075) before deploying `A4`:** Test `A4` over **18+ years (`2008–2026`, including the 2008 GFC −55% crash, 2011, 2015, 2018 Q4, and 2020 COVID −34% crash)** using `BIL` (0–3m T-bills) vs `SHY`, realistic ETF NBBO spreads (`2–3 bps/side`) + 2× stress, and monthly/bi-weekly/weekly cadence sensitivity to verify D-062 crash survival and `DSR >= 0.95`.
+
+---
+
+## D-075 — FIRST 5-GATE PASS IN PROJECT HISTORY: 18.9-Year (`2008–2026`) Crash-Test Confirms 5-Macro Risk-Parity Trend (`M1`/`M3`/`M4`) on Alpaca Cash Survives GFC, COVID, 2022 Bear Market, and 5× Cost Stress
+
+**Date:** 2026-11-22
+**Status:** **ACCEPTED FOR PAPER-TRADING BUILD** — First strategy family across 75 decisions to clear **all 5 acceptance gates (`validation/scoring.py`) + 18.9-year daily MTM max DD `< 10%`** across both realistic ETF costs (`2 bps/side`) and conservative stress (`5–10 bps/side`), with zero parameter re-tuning on `M1` (exact D-074 `A4` replica).
+
+### Data Integrity & Out-of-Sample Scope
+
+Cached 19-year dividend+split total-return daily OHLC bars (`2007-01-03 .. 2026-11-20`, `4,903–5,004` trading days/ETF) for `SPY`, `TLT`, `GLD`, `DBC`, `UUP`, `SHY`, and `BIL` in `data/cache/macro_etfs_19y.sqlite` (gitignored, `scripts/macro_rp_18y_crash_study.py`). Cross-checking `2022-01-03 .. 2026-11-20` total returns against our local Alpaca `adjustment=all` cache confirmed **`0.02%–0.19%` agreement across all 6 overlapping ETFs** (`SHY −0.02%`, `TLT +0.03%`, `GLD −0.07%`, `UUP −0.07%`, `DBC −0.09%`, `SPY −0.19%`). Evaluation spans **`2008-01-02 .. 2026-11-20` (18.9 years, 227 months)** — `13.5` years completely out-of-sample prior to D-074's `2021-08..2026-11` sample. Raw output: `docs/analysis/d075-macro-rp-19y-crash-study.txt`.
+
+### Results Across All 3 Cost Suites (`3,400 NZD`, 1× Alpaca Cash, `$0` comm, `$0` swap)
+
+*Passive benchmarks (`18.9y`, not in `n_trials`): `SPY` = `+10.53%/yr`, `MTM_DD 52.4%`, `MTM_SR +0.61`; `BIL` = `+1.32%/yr`, `MTM_DD 0.8%`.*
+
+| Variant (`SPY/TLT/GLD/DBC/UUP` + Cash) | Suite 1 (`2 bps/s`): 18.9y CAGR / MTM_DD / SR · 5y CAGR / MTM_DD / SR · Pass? | Suite 2 (`5 bps/s`, 2.5×): Pass? | Suite 3 (`10 bps/s`, 5×): Pass? | D-074 Cross-Family DSR (`N=8, v=0.030`) |
+|---|---|---|---|---|
+| **M1: A4 Exact Replica** (`Weekly, SHY, 7%v, 0%db`) | **+5.76%** / **7.55%** / +0.96 · **+8.57%** / **4.78%** / +1.37 · **PASS** | **PASS** (`+8.10%` / `7.92%`) | **PASS** (`+7.33%` / `8.54%`) | **`0.963` (PASS)** |
+| **M2: A4 + BIL Cash** (`Weekly, BIL, 7%v, 0%db`) | **+5.29%** / **8.66%** / +0.92 · **+8.73%** / **4.78%** / +1.44 · **PASS** | **PASS** (`+8.28%` / `9.13%`) | fail (`10.34%` DD) | — |
+| **M3: A4 + BIL + 2%db** (`Weekly, BIL, 7%v, 2%db`) | **+5.20%** / **8.64%** / +0.91 · **+8.79%** / **4.77%** / +1.45 · **PASS** | **PASS** (`+8.35%` / `9.26%`) | fail (`10.44%` DD) | **`0.985` (PASS)** |
+| **M4: A4 Bi-Weekly + BIL + 2%db** (`7%v`) | **+4.86%** / **8.31%** / +0.84 · **+8.11%** / **5.41%** / +1.34 · **PASS** | **PASS** (`+7.82%` / `8.64%`) | **PASS** (`+7.33%` / `9.56%`) | **`0.956` (PASS)** |
+| **M5: A4 Monthly + BIL + 2%db** (`7%v`) | +4.37% / 13.61% / +0.80 · +6.80% / 5.41% · fail (`DD > 10%`) | fail (`11.69%` DD) | fail (`11.40%` DD) | — |
+| **M6: A4 Weekly + BIL + 2%db** (`9%v`) | +5.60% / 9.2% · +9.1% / 5.5% · **PASS** (Suite 1 & 2) | **PASS** (`+8.70%` / `9.43%`) | fail (`10.48%` DD) | — |
+
+### Crisis Episode Stress Table (Suite 1 — `2 bps/side`: Period Return / Intrawindow MTM DD)
+
+| Strategy | 2008–09 GFC | 2011 Euro/US | 2015–16 Oil/CN | 2018 Q4 Taper | 2020 COVID | 2022 Bear Mkt | Positive Years |
+|---|---|---|---|---|---|---|---|
+| **SPY** *(ref)* | −51.9% / 51.9% | −18.5% / 18.5% | −11.8% / 13.0% | −19.3% / 19.3% | −33.7% / 33.7% | −24.5% / 24.5% | 16/19 |
+| **M1 (`Weekly, SHY`)** | **+6.8% / 5.4%** | **+4.8% / 4.6%** | −3.1% / 7.0% | **−0.4% / 3.7%** | **+0.8% / 4.5%** | **+6.5% / 4.4%** | **16/19** |
+| **M3 (`Weekly, BIL, 2%db`)** | **+6.0% / 5.6%** | **+4.2% / 5.3%** | −4.4% / 7.9% | **−1.6% / 3.7%** | **−2.0% / 3.8%** | **+9.4% / 3.9%** | **16/19** |
+| **M4 (`Bi-Weekly, BIL, 2%db`)** | **+5.9% / 6.0%** | **+2.4% / 5.7%** | −2.6% / 4.5% | **−2.7% / 3.3%** | **−3.2% / 5.8%** | **+8.8% / 4.2%** | **15/19** |
+
+### Selection & Disclosures
+
+- **Primary candidate for paper trading:** **`M1` (Weekly, `SHY`, `7%` target vol)** or **`M3` (Weekly, `BIL`, `7%` target vol, `2%` deadband)** — `M1` has the lowest 18.9-year drawdown (`7.55%`, worst episode `2015-03..2015-12`, zero KillSwitch triggers across 19 years, passes even at **5×** cost stress `20 bps RT`), while `M3` delivers stronger 2022–2026 performance (`+8.79%/yr`, `MTM_SR +1.45`, `DSR 0.985` under D-074 variance) by removing `SHY`'s 1–3y rate duration. `M4` (Bi-Weekly, `BIL`, `2%` deadband) also passes all 3 cost suites at 30% lower turnover (`5.05×/yr`).
+- **Disclosures:** (1) Returns are USD-denominated on Alpaca; an NZD-funded investor carries unhedged `USD/NZD` FX translation variance (historically counter-cyclical during global equity crashes). (2) Before funding live capital, verify Alpaca live brokerage eligibility/tax treatment (NZ FIF rules) and run **paper trading on Alpaca's paper REST API** (`paper-api.alpaca.markets`) to confirm live fractional-share fills, NBBO slippage `<= 2 bps/side`, and unattended 24/7 Linux execution.
+
+
+
+
+
+
+
+

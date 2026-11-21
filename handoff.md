@@ -3,9 +3,9 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main` only, 992 tests passing, 68 decisions (D-001…D-068). The merged feature
+**Current state:** `main`, 1,026 tests passing, 75 decisions (D-001…D-075). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
-`archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
+`archive/feat-risk-gate`, `archive/feat-cross-sectional`, `archive/feat-strategy-improvements` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
 already in `main`'s history, so there is nothing to recover.
 `docs/DEV_STATE.md` is **stale** (last updated at D-049) and describes a phase structure the
@@ -127,12 +127,7 @@ benchmark is proportional to `sqrt(variance)`, so the trial count corrected for 
 settled the FIX refusal and the cTrader Open API pivot. Read requirements there, but take the
 interface from `DECISIONS.md`.
 
-**The D1 bar close *is* the rollover.** Every D1 bar is stamped at NY 17:00, so a system trading
-the daily close trades at the widest spread of the day, and R-4.4 cannot be applied to D1 at all
-because every entry falls inside the window. Execute on a shorter bar
-(`signal_bars_by_symbol=`). The interaction is worse than useless in a gated run: because the
-window is fixed in UTC while the stamp moves with US DST, a gated D1 backtest admits entries
-**only while New York is on EDT** (D-067) — a seasonal sample, not a measurement.
+**The D1 bar close *is* the rollover — and its open date is `D-1`.** Every cTrader D1 bar is stamped at NY 17:00 (`21:00/22:00 UTC`) on calendar day `D-1` and closes 24 hours later at NY 17:00 on day `D` (carrying day `D`'s close). This creates two traps: (1) a system trading the daily close trades at the widest spread of the day and R-4.4 admits entries **only while New York is on EDT** (D-067); (2) aligning intraday M5 bars on day `D` to D1 bars by `d1.timestamp.astimezone(NY).date() < D` leaks **today's own closing price** into 09:30 NY (D-071, which turned a `PF 1.09` filter into a fake `PF 5.06`). Always require `d1.timestamp + timedelta(days=1) <= bar.timestamp` with a runtime `assert`.
 
 **Timing is the wrong instrument for a correctness property.** A performance guard based on
 wall-clock time failed intermittently under load, then failed alone but passed in the suite,
@@ -170,12 +165,18 @@ acting on the finding.
 
 ## The honest summary
 
-**Five families tested, four closed, and the one that survives the statistics is not worth
-trading.** Carry passes every statistical gate and fails the economics gate, returning under 1% a
-year on the capital it requires; cross-sectional momentum fails all of them (0 of 7 variants, DSR
-0.000); compression-pullback and time-series momentum were withdrawn earlier, each for a stated
-reason. **No strategy found is worth trading.** The remaining levers are about the ratio between
-return and risk rather than the size of either — and the binding constraint on a small account is
-the **account size itself**, at ~10,900–18,500 NZD depending on the family (D-068), not a better
-signal. The harness is the durable output: it has killed every candidate it has examined,
-including several of the author's own claims, for stated and checkable reasons.
+**Seven strategy families tested across FX, macro cash CFDs (D-070), and BlackBull US Equity CFDs
+(D-071) under time-interleaved risk gating, live-deflated DSR, and the D-070 DD-matched hurdle
+(5.07%/yr at 10% DD): 0 strategies currently pass all 5 gates.** On H4/D1 FX and macro CFDs,
+high minimum-lot capital (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr`
+on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **FIRST 5-GATE PASS IN PROJECT HISTORY (D-075):** After 74 zero-pass studies on BlackBull CFDs,
+**5-Macro Risk-Parity Trend (`SPY/TLT/GLD/DBC/UUP` + `SHY`/`BIL`) on Alpaca 1× Cash (`$0` comm,
+`$0` overnight swap, fractional shares at 3,400 NZD, 24/7 native Linux REST API)** passed **all 5
+acceptance gates + 18.9-year daily MTM max DD `< 10%`** (`2008-01..2026-11`, `227` months, `13.5y`
+out-of-sample prior to D-074). Exact D-074 replica **`M1` (`Weekly, SHY, 7%v`)** delivered
+**`+5.76%/yr` over 18.9y (`7.55%` MTM DD, `MTM_SR +0.96`, `16/19` years+, `0` halts)**,
+**`+8.57%/yr` recent 5y (`4.78%` MTM DD, `MTM_SR +1.37`, `DSR 0.963` even under D-074 cross-family
+variance)**, **earned `+6.8%` in 2008 GFC, `+0.8%` in 2020 COVID, `+6.5%` in 2022 bear market**,
+and passed even at **5× cost stress (`20 bps RT`)**. **`M3` (`Weekly, BIL, 7%v, 2%db`)** delivered
+`+8.79%/yr` recent 5y (`MTM_SR +1.45`, `DSR 0.985`, `+9.4%` in 2022). Next step: build the
+production **Alpaca Paper Trading execution module + 24/7 Linux runner** for `M1`/`M3`.

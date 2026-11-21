@@ -75,9 +75,10 @@ class OrderType(str, Enum):
 
 
 class Timeframe(str, Enum):
-    """Timeframes in scope. H4 and D1 are the trading timeframes (D-005);
-    M15 is the documented cost floor and is retained for analysis only."""
+    """Timeframes in scope. H4 and D1 are the FX trading timeframes (D-005);
+    M15 and M5 support intraday analysis and US-equity ORB research."""
 
+    M5 = "M5"
     M15 = "M15"
     H1 = "H1"
     H4 = "H4"
@@ -85,7 +86,7 @@ class Timeframe(str, Enum):
 
     @property
     def seconds(self) -> int:
-        return {"M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}[self.value]
+        return {"M5": 300, "M15": 900, "H1": 3600, "H4": 14400, "D1": 86400}[self.value]
 
 
 class BrokerStatus(str, Enum):

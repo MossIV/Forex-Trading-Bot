@@ -31,6 +31,7 @@ reproducible; a run opts in by constructing a gate.
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections import Counter
 from dataclasses import dataclass, field
@@ -181,12 +182,13 @@ class RiskGate:
         # Sizing is derived from the stop, never chosen. `size_position` refuses a stop the
         # account cannot express, and a refusal here must stay a refusal: rounding up to the
         # 0.01-lot minimum to "make the trade happen" multiplies the risk by 3-9x.
+        rate = self._rate(request)
         decision = size_position(
             equity=request.equity,
             entry_price=request.entry_price,
             stop_price=request.stop_price,
             costs=request.costs,
-            account_rate=self._rate(request),
+            account_rate=rate,
             budget=self.budget,
         )
         if not decision.approved:
@@ -204,6 +206,7 @@ class RiskGate:
             previous_bar=request.previous_bar,
             live_spread_pips=self._live_spread(request),
             trailing_spread_pips=self._trailing_spread(request),
+            account_rate=rate,
         )
         if not parsed.approved:
             self.counts[parsed.code.value if parsed.code else "vetoed"] += 1
@@ -212,13 +215,15 @@ class RiskGate:
         # **The kill switch's size factor must be applied, not merely carried.** A `caution`
         # tier that returns 0.75 and is then ignored is the "accepted and ignored parameter"
         # failure: the veto log would show a reduction that never reached a position.
-        lots = self._stepped(decision.lots * parsed.size_factor)
-        if lots < self.budget.min_lots:
+        eff_min = request.costs.min_lots if request.costs.min_lots is not None else self.budget.min_lots
+        eff_step = request.costs.lot_step if request.costs.lot_step is not None else self.budget.lot_step
+        lots = self._stepped(decision.lots * parsed.size_factor, step=eff_step)
+        if lots < eff_min:
             self.counts[VetoCode.SIZING_REFUSED.value] += 1
             return EntryOutcome.refuse(
                 VetoCode.SIZING_REFUSED,
                 f"kill switch is {parsed.kill_state} (x{parsed.size_factor:.2f}), which puts "
-                f"{decision.lots:.2f} lots below the {self.budget.min_lots} minimum",
+                f"{decision.lots:g} lots below the {eff_min:g} minimum",
             )
 
         risk_amount = decision.risk_amount * (lots / decision.lots) if decision.lots else 0.0
@@ -230,9 +235,10 @@ class RiskGate:
     # Inputs
     # ------------------------------------------------------------------ #
 
-    def _stepped(self, lots: float) -> float:
+    def _stepped(self, lots: float, *, step: float | None = None) -> float:
         """Round DOWN to the broker's lot step. Rounding up oversizes the risk."""
-        return (int(lots / self.budget.lot_step)) * self.budget.lot_step
+        lot_step = self.budget.lot_step if step is None else step
+        return round(math.floor((lots / lot_step) + 1e-12) * lot_step, 10)
 
     def _rate(self, request: EntryRequest) -> float:
         """Units of account currency per unit of the symbol's QUOTE currency.

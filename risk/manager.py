@@ -206,6 +206,7 @@ class RiskManager:
         previous_bar: datetime | None = None,
         live_spread_pips: float | None = None,
         trailing_spread_pips: float | None = None,
+        account_rate: float | None = None,
     ) -> Approval:
         """Approve or veto one proposed entry. Order of checks is deliberate."""
         symbol = symbol.upper()
@@ -269,8 +270,9 @@ class RiskManager:
             )
 
         # 7. Margin (D-014).
+        rate = self.account_rate if account_rate is None else float(account_rate)
         notional = entry_price * costs.base_units_per_lot * lots
-        margin = notional * self.account_rate / self.limits.leverage
+        margin = notional * rate / self.limits.leverage
         if equity > 0 and margin > equity * self.limits.max_margin_fraction:
             return Approval(
                 False,

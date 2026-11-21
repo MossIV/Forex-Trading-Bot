@@ -312,18 +312,37 @@ class TestTheEconomicsGate:
     """
 
     def test_the_hurdle_is_the_higher_of_the_two_alternatives(self):
-        """Taking drawdown risk has TWO alternatives: hold cash, or hold equities."""
+        """Taking drawdown risk has TWO alternatives: hold cash, or hold DD-matched equities."""
         from validation.scoring import EconomicsPolicy
 
-        both = EconomicsPolicy(risk_free=0.035, hurdle_multiple=2.0, equity_benchmark=0.09)
-        assert both.hurdle == pytest.approx(0.09), "equities are the higher bar here"
-        # With a high multiple the risk-free bar wins instead.
-        high = EconomicsPolicy(risk_free=0.06, hurdle_multiple=2.0, equity_benchmark=0.09)
+        # Default (D-070): DD-matched passive blend of 3.5% cash + 9.0% NZX 50 (at 35% DD)
+        # capped to the 10% soft halt = 3.5% + (10/35)*(9.0 - 3.5)% = 5.0714%/yr (~5.1%/yr).
+        default = EconomicsPolicy()
+        assert default.hurdle == pytest.approx(0.035 + (0.10 / 0.35) * (0.09 - 0.035))
+        assert default.hurdle == pytest.approx(0.050714, abs=1e-4)
+
+        # Unadjusted raw equity bar (equity_drawdown=None) recovers the pre-D-070 9.0% bar.
+        raw_eq = EconomicsPolicy(risk_free=0.035, hurdle_multiple=2.0,
+                                 equity_benchmark=0.09, equity_drawdown=None)
+        assert raw_eq.hurdle == pytest.approx(0.09), "unadjusted equities are the higher bar here"
+
+        # With a high risk-free multiple the risk-free floor wins over the equity bar.
+        high = EconomicsPolicy(risk_free=0.06, hurdle_multiple=2.0,
+                               equity_benchmark=0.09, equity_drawdown=None)
         assert high.hurdle == pytest.approx(0.12)
+
         # And the equity bar can be switched off.
         cash_only = EconomicsPolicy(risk_free=0.035, hurdle_multiple=2.0,
                                     equity_benchmark=None)
         assert cash_only.hurdle == pytest.approx(0.07)
+
+    def test_invalid_drawdown_parameters_are_refused(self):
+        from validation.scoring import EconomicsPolicy
+
+        with pytest.raises(ValueError):
+            EconomicsPolicy(equity_drawdown=0.0)
+        with pytest.raises(ValueError):
+            EconomicsPolicy(target_drawdown=-0.05)
 
     def test_a_return_below_the_hurdle_is_not_worth_it(self):
         from validation.scoring import compute_economics
@@ -371,8 +390,8 @@ class TestTheEconomicsGateInTheVerdict:
         too little on the capital it needs. This is the test the old two-gate harness would
         have passed.
         """
-        # 60 months of +8 on 1,700: +480 over 5 years = ~5.1%/yr, below a 9% hurdle.
-        trades = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+        # 60 months of +3 on 1,700: +180 over 5 years = ~2.1%/yr, below the 5.07% DD-matched hurdle.
+        trades = [FakeTrade(net=3.0 + (1.5 if i % 2 else -1.5),
                             exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
                   for i in range(60)]
         score = score_candidate("real-but-pointless", trades, BALANCE, recent_years=5.0)
@@ -383,7 +402,7 @@ class TestTheEconomicsGateInTheVerdict:
         assert not score.passes, "a statistically real but uneconomic result must be refused"
 
     def test_the_rejection_names_the_alternative(self):
-        trades = [FakeTrade(net=8.0 + (4.0 if i % 2 else -4.0),
+        trades = [FakeTrade(net=3.0 + (1.5 if i % 2 else -1.5),
                             exit_time=datetime(2021, 1, 1, tzinfo=UTC) + timedelta(days=31 * i))
                   for i in range(60)]
         report = score_candidate("x", trades, BALANCE, recent_years=5.0).report()

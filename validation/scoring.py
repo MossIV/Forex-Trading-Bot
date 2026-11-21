@@ -143,29 +143,50 @@ class EconomicsPolicy:
     returned under 1% a year against a term deposit's 3.5–4% with no drawdown and no work
     (D-064). A harness that cannot say "this is real and pointless" is incomplete.
 
-    **The hurdle is a judgement, and it is stated rather than hidden.** ``risk_free`` is the
-    alternative that requires nothing: no broker, no VPS, no code, no drawdown. ``hurdle_multiple``
-    is what the strategy must earn *as a multiple of that* to compensate for the drawdown it
-    inflicts, the operational risk of running it, and the attention it needs. Two is a common
-    bar for "worth the risk"; it is not a derived constant and should be argued with, not obeyed.
+    **DD-matched hurdle (D-070).** Prior to D-070 this compared a strategy capped at the 10%
+    soft halt (D-010) against the raw 9%/yr NZX 50 total return, which carries a 30–50% peak-
+    to-trough drawdown (D-064) — implicitly demanding a Calmar ratio ≥ 0.90, 3–5× higher than
+    the passive equity alternative (D-069). The honest apples-to-apples passive alternative at
+    a 10% drawdown ceiling is a **drawdown-matched blend** of risk-free cash (3.5%, 0% DD) and
+    the equity index (9.0% at ``equity_drawdown = 35%``, conservative lower-mid of the 30–50%
+    band):
+
+        w_eq   = min(1.0, target_drawdown / equity_drawdown)   = 10% / 35% = 28.6%
+        hurdle = risk_free + w_eq * (equity_benchmark - risk_free)
+               = 3.5% + (10% / 35%) * (9.0% - 3.5%) = 5.07%/yr (~5.1%/yr at 10% DD)
+
+    Set ``equity_drawdown=None`` to recover the unadjusted raw equity benchmark (9.0%/yr), or
+    ``equity_benchmark=None`` to compare against ``risk_free * hurdle_multiple`` alone.
     """
 
-    risk_free: float = 0.035           # NZ 6-month term deposit, ~Sept 2026
-    hurdle_multiple: float = 2.0
-    #: The risky alternative that also requires no work. **Taking drawdown risk has two
-    #: alternatives, not one**: hold cash (risk-free, no drawdown) or hold equities (risky, no
-    #: work, historically ~9%/yr in NZD). A strategy that takes drawdown risk must beat *both*
-    #: to be worth its capital and attention — otherwise the same risk is available for free.
-    #: Set to ``None`` to compare against the risk-free rate alone.
+    risk_free: float = 0.035           # NZ 6-month term deposit, ~Sept 2026 (0% DD)
+    hurdle_multiple: float = 1.0       # floor multiplier on risk_free (>= 1.0)
+    #: Passive equity total return alternative (NZX 50 10y, ~9%/yr in NZD, D-064).
     equity_benchmark: float | None = 0.09
+    #: Typical peak-to-trough drawdown of ``equity_benchmark`` (35% = conservative lower-mid of
+    #: NZX 50's 30–50% range). ``None`` disables DD-matching and uses ``equity_benchmark`` raw.
+    equity_drawdown: float | None = 0.35
+    #: Drawdown ceiling the strategy is held to (D-010 10% soft halt).
+    target_drawdown: float = SOFT_HALT
+
+    @property
+    def dd_matched_equity(self) -> float | None:
+        """Return of the passive cash + equity blend matched to ``target_drawdown``."""
+        if self.equity_benchmark is None:
+            return None
+        if self.equity_drawdown is None:
+            return self.equity_benchmark
+        weight = min(1.0, self.target_drawdown / self.equity_drawdown)
+        return self.risk_free + weight * (self.equity_benchmark - self.risk_free)
 
     @property
     def hurdle(self) -> float:
-        """The **higher** of the two bars, because both alternatives are real."""
+        """The **higher** of the risk-free floor and the (DD-matched) equity alternative."""
         base = self.risk_free * self.hurdle_multiple
-        if self.equity_benchmark is None:
+        eq = self.dd_matched_equity
+        if eq is None:
             return base
-        return max(base, self.equity_benchmark)
+        return max(base, eq)
 
     def __post_init__(self) -> None:
         if self.risk_free < 0:
@@ -177,6 +198,10 @@ class EconomicsPolicy:
             )
         if self.equity_benchmark is not None and self.equity_benchmark < 0:
             raise ValueError("equity_benchmark cannot be negative")
+        if self.equity_drawdown is not None and self.equity_drawdown <= 0:
+            raise ValueError("equity_drawdown must be positive")
+        if self.target_drawdown <= 0:
+            raise ValueError("target_drawdown must be positive")
 
 
 @dataclass

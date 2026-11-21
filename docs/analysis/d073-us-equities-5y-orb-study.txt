@@ -1,0 +1,582 @@
+UNIVERSE & DATA DISCLOSURE
+  cache / universe      : data\cache\us_equities_alpaca.sqlite (core)
+  loaded symbols        : 83 (from 83 records; requires >=1000 M5 & >=30 D1 bars)
+  spot spreads measured : 66 (median $0.04); defaulted to $0.05: 17 (BA, DAL, DIS, FCX, GE, GM, GS, HD, JD, MA, MGM, MRK, PDD, ROKU, SBUX, TGT, V)
+  raw precomp days      : 1449 (2021-02-16 .. 2026-11-20)
+  common-window days    : 1446 (2021-02-16 .. 2026-11-20), min_active_stocks>=60
+  active stocks / day   : min=73  median=79  max=83
+  NOTE: Spot spreads are weekend/Friday-close snapshots; weekday 09:30 NY live spread
+        sampling is still mandatory before any demo/live deployment.
+
+============================================================================================================
+SUITE 1 — 3,400 NZD BASELINE (BlackBull measured spreads + $0.01/sh/side, $0.00 extra slip)
+  stocks=83  days=1446 (2021-02-16..2026-11-20)  balance=3,400 NZD  risk=0.35%  maxMargin=50%  extraSlipRT=$0.00/sh
+============================================================================================================
+  n_trials=8  trial_variance=0.96271  (non-zero => DSR deflation LIVE)
+
+  V1: Control UNFILTERED (cap 5, stop=OR)
+    full       fail  trades   819  net     59.63  months+   4/10   DD  11.7%  DSR  0.000
+    recent 5y  fail  trades   819  net     59.63  months+   4/10   DD  11.7%  DSR  0.000   <- decides
+    worst case 11.7% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~3,981) — extrapolated net there +50.93
+    economics: +1.97%/yr on 3,981 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/10 periods
+    rejected: drawdown 11.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +1.97%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+751.6  spread+slip=388.3  comm=303.7  swap=0.0  exits={'stop': 431, 'eod_close': 388}
+    intraday  : MTM closeDD=10.96%  worstDD=10.96%  peakMargin=49.4%  activeDays=194/1446  L=423(+55.4) S=396(+4.2)
+    trade KPIs: n=819  win=37.2%  payoff=1.71  PF=1.01  E[R] gross=+0.108 net=+0.025 (cost=+0.083R: spr=0.047, swp=+0.000, com=0.035)
+            E-Ratio=1.54 (MFE=1.34R / MAE=0.87R)  capture=-0.71  medHold=0.2d  L:423t/+55 S:396t/+4
+    vetoes    : {'sizing_refused': 18, 'stop_too_tight': 1, 'kill_switch': 5391}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V2: Top-5 RVOL>=1.5 (stop=OR, hold->15:55)
+    full       fail  trades  1147  net     84.88  months+   8/15   DD  12.1%  DSR  0.000
+    recent 5y  fail  trades  1147  net     84.88  months+   8/15   DD  12.1%  DSR  0.000   <- decides
+    worst case 12.1% at the tested size, which BREACHES the 10% halt; re-test at 0.82x (account ~4,122) — extrapolated net there +70.02
+    economics: +1.82%/yr on 4,122 over 1.1y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 12.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.82x and judge it on its own evidence
+    rejected: +1.82%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+1140.9  spread+slip=719.8  comm=336.2  swap=0.0  exits={'eod_close': 627, 'stop': 520}
+    intraday  : MTM closeDD=10.97%  worstDD=10.99%  peakMargin=49.9%  activeDays=284/1446  L=590(+221.8) S=557(-136.9)
+    trade KPIs: n=1147  win=40.5%  payoff=1.49  PF=1.01  E[R] gross=+0.107 net=+0.019 (cost=+0.088R: spr=0.061, swp=+0.000, com=0.027)
+            E-Ratio=1.51 (MFE=1.24R / MAE=0.83R)  capture=-0.62  medHold=0.2d  L:590t/+222 S:557t/-137
+    vetoes    : {'sizing_refused': 65, 'margin_exceeded': 2, 'kill_switch': 4796}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V3: Top-5 RVOL>=1.5 (stop=10%ATR, hold->15:55)
+    full       fail  trades   110  net   -367.33  months+   0/2    DD  10.8%  DSR    nan
+    recent 5y  fail  trades   110  net   -367.33  months+   0/2    DD  10.8%  DSR    nan   <- decides
+    worst case 10.8% at the tested size, which BREACHES the 10% halt; re-test at 0.93x (account ~3,673) — extrapolated net there -340.00
+    economics: -66.70%/yr on 3,673 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.8% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.93x and judge it on its own evidence
+    rejected: -66.70%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-89.0  spread+slip=191.5  comm=86.8  swap=0.0  exits={'stop': 94, 'eod_close': 16}
+    intraday  : MTM closeDD=11.06%  worstDD=11.11%  peakMargin=49.9%  activeDays=26/1446  L=57(-254.2) S=53(-113.1)
+    trade KPIs: n=110  win=13.6%  payoff=4.17  PF=0.66  E[R] gross=-0.036 net=-0.320 (cost=+0.284R: spr=0.195, swp=+0.000, com=0.089)
+            E-Ratio=1.28 (MFE=2.48R / MAE=1.94R)  capture=-1.07  medHold=0.0d  L:57t/-254 S:53t/-113
+    vetoes    : {'stop_too_tight': 1, 'kill_switch': 5899}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V4: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=OR)
+    full       fail  trades   762  net     -5.74  months+   6/13   DD  11.4%  DSR  0.000
+    recent 5y  fail  trades   762  net     -5.74  months+   6/13   DD  11.4%  DSR  0.000   <- decides
+    worst case 11.4% at the tested size, which BREACHES the 10% halt; re-test at 0.88x (account ~3,868) — extrapolated net there -5.05
+    economics: -0.15%/yr on 3,868 over 1.0y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 6/13 periods
+    rejected: drawdown 11.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.88x and judge it on its own evidence
+    rejected: -0.15%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+579.6  spread+slip=400.6  comm=184.7  swap=0.0  exits={'stop': 343, 'eod_close': 419}
+    intraday  : MTM closeDD=10.49%  worstDD=10.53%  peakMargin=48.0%  activeDays=238/1446  L=394(-156.6) S=368(+150.9)
+    trade KPIs: n=762  win=40.7%  payoff=1.46  PF=1.00  E[R] gross=+0.078 net=+0.001 (cost=+0.078R: spr=0.053, swp=+0.000, com=0.024)
+            E-Ratio=1.49 (MFE=1.20R / MAE=0.80R)  capture=-0.54  medHold=0.2d  L:394t/-157 S:368t/+151
+    vetoes    : {'sizing_refused': 56, 'kill_switch': 4027}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V5: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=10%ATR)
+    full       fail  trades    52  net   -341.97  months+   0/2    DD  10.1%  DSR    nan
+    recent 5y  fail  trades    52  net   -341.97  months+   0/2    DD  10.1%  DSR    nan   <- decides
+    worst case 10.1% at the tested size, which BREACHES the 10% halt; re-test at 0.99x (account ~3,420) — extrapolated net there -340.00
+    economics: -71.76%/yr on 3,420 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.1% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.99x and judge it on its own evidence
+    rejected: -71.76%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-197.8  spread+slip=102.5  comm=41.7  swap=0.0  exits={'stop': 49, 'eod_close': 3}
+    intraday  : MTM closeDD=10.06%  worstDD=10.06%  peakMargin=49.8%  activeDays=15/1446  L=25(-14.1) S=27(-327.8)
+    trade KPIs: n=52  win=5.8%  payoff=6.80  PF=0.42  E[R] gross=-0.410 net=-0.711 (cost=+0.301R: spr=0.213, swp=+0.000, com=0.087)
+            E-Ratio=1.24 (MFE=2.42R / MAE=1.95R)  capture=-0.92  medHold=0.0d  L:25t/-14 S:27t/-328
+    vetoes    : {'stop_too_tight': 1, 'kill_switch': 4792}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V6: Top-5 REL_RANGE>=1.5 (stop=OR, price-only)
+    full       fail  trades  1559  net    516.94  months+  12/20   DD  13.6%  DSR  0.000
+    recent 5y  fail  trades  1559  net    516.94  months+  12/20   DD  13.6%  DSR  0.000   <- decides
+    worst case 13.6% at the tested size, which BREACHES the 10% halt; re-test at 0.73x (account ~4,631) — extrapolated net there +379.54
+    economics: +6.98%/yr on 4,631 over 1.6y vs a 5.07% hurdle — worth it
+    rejected: drawdown 13.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.73x and judge it on its own evidence
+    breakdown : gross=+1551.9  spread+slip=720.0  comm=314.9  swap=0.0  exits={'eod_close': 1044, 'stop': 515}
+    intraday  : MTM closeDD=11.30%  worstDD=11.34%  peakMargin=42.9%  activeDays=392/1446  L=831(+269.8) S=728(+247.2)
+    trade KPIs: n=1559  win=46.2%  payoff=1.24  PF=1.07  E[R] gross=+0.089 net=+0.030 (cost=+0.059R: spr=0.041, swp=+0.000, com=0.017)
+            E-Ratio=1.43 (MFE=0.97R / MAE=0.68R)  capture=-0.11  medHold=0.3d  L:831t/+270 S:728t/+247
+    vetoes    : {'sizing_refused': 82, 'kill_switch': 4295}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V7: Top-5 RVOL>=1.5 (stop=OR, TP=3R or EOD)
+    full       fail  trades  1000  net     19.95  months+   4/13   DD  11.8%  DSR  0.000
+    recent 5y  fail  trades  1000  net     19.95  months+   4/13   DD  11.8%  DSR  0.000   <- decides
+    worst case 11.8% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~4,014) — extrapolated net there +16.90
+    economics: +0.51%/yr on 4,014 over 1.0y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/13 periods
+    rejected: drawdown 11.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +0.51%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+942.3  spread+slip=631.4  comm=291.0  swap=0.0  exits={'eod_close': 472, 'stop': 442, 'target': 86}
+    intraday  : MTM closeDD=10.67%  worstDD=10.67%  peakMargin=49.8%  activeDays=248/1446  L=516(+170.0) S=484(-150.0)
+    trade KPIs: n=1000  win=41.3%  payoff=1.43  PF=1.00  E[R] gross=+0.104 net=+0.015 (cost=+0.089R: spr=0.062, swp=+0.000, com=0.028)
+            E-Ratio=1.38 (MFE=1.14R / MAE=0.82R)  capture=-0.58  medHold=0.2d  L:516t/+170 S:484t/-150
+    vetoes    : {'sizing_refused': 59, 'kill_switch': 4951}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V8: Top-5 GAP+RVOL LONG-ONLY (stop=OR)
+    full       fail  trades   217  net   -239.88  months+   2/6    DD  10.4%  DSR  0.000
+    recent 5y  fail  trades   217  net   -239.88  months+   2/6    DD  10.4%  DSR  0.000   <- decides
+    worst case 10.4% at the tested size, which BREACHES the 10% halt; re-test at 0.96x (account ~3,536) — extrapolated net there -230.67
+    economics: -15.44%/yr on 3,536 over 0.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/6 periods
+    rejected: drawdown 10.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.96x and judge it on its own evidence
+    rejected: -15.44%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-59.4  spread+slip=125.6  comm=54.9  swap=0.0  exits={'eod_close': 112, 'stop': 105}
+    intraday  : MTM closeDD=10.46%  worstDD=10.48%  peakMargin=43.1%  activeDays=83/1446  L=217(-239.9) S=0(+0.0)
+    trade KPIs: n=217  win=39.6%  payoff=1.21  PF=0.79  E[R] gross=-0.037 net=-0.123 (cost=+0.086R: spr=0.060, swp=+0.000, com=0.026)
+            E-Ratio=1.25 (MFE=1.08R / MAE=0.86R)  capture=-0.66  medHold=0.2d  L:217t/-240 S:0t/+0
+    vetoes    : {'sizing_refused': 4, 'kill_switch': 3131}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+
+============================================================================================================
+SUITE 2 — 3,400 NZD SLIPPAGE STRESS (+$0.04/sh RT on top of spread + comm)
+  stocks=83  days=1446 (2021-02-16..2026-11-20)  balance=3,400 NZD  risk=0.35%  maxMargin=50%  extraSlipRT=$0.04/sh
+============================================================================================================
+  n_trials=8  trial_variance=1.50383  (non-zero => DSR deflation LIVE)
+
+  V1: Control UNFILTERED (cap 5, stop=OR)
+    full       fail  trades   401  net    -77.65  months+   2/6    DD  11.1%  DSR  0.000
+    recent 5y  fail  trades   401  net    -77.65  months+   2/6    DD  11.1%  DSR  0.000   <- decides
+    worst case 11.1% at the tested size, which BREACHES the 10% halt; re-test at 0.90x (account ~3,764) — extrapolated net there -70.14
+    economics: -5.48%/yr on 3,764 over 0.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/6 periods
+    rejected: drawdown 11.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.90x and judge it on its own evidence
+    rejected: -5.48%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+504.6  spread+slip=444.6  comm=137.6  swap=0.0  exits={'stop': 207, 'eod_close': 194}
+    intraday  : MTM closeDD=11.16%  worstDD=11.17%  peakMargin=45.3%  activeDays=95/1446  L=208(-77.7) S=193(+0.0)
+    trade KPIs: n=401  win=38.2%  payoff=1.57  PF=0.97  E[R] gross=+0.132 net=-0.012 (cost=+0.144R: spr=0.110, swp=+0.000, com=0.033)
+            E-Ratio=1.60 (MFE=1.37R / MAE=0.86R)  capture=-0.64  medHold=0.2d  L:208t/-78 S:193t/+0
+    vetoes    : {'sizing_refused': 7, 'kill_switch': 5821}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V2: Top-5 RVOL>=1.5 (stop=OR, hold->15:55)
+    full       fail  trades   374  net   -121.23  months+   2/5    DD  11.5%  DSR  0.000
+    recent 5y  fail  trades   374  net   -121.23  months+   2/5    DD  11.5%  DSR  0.000   <- decides
+    worst case 11.5% at the tested size, which BREACHES the 10% halt; re-test at 0.87x (account ~3,902) — extrapolated net there -105.63
+    economics: -8.36%/yr on 3,902 over 0.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/5 periods
+    rejected: drawdown 11.5% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.87x and judge it on its own evidence
+    rejected: -8.36%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+400.8  spread+slip=420.2  comm=101.8  swap=0.0  exits={'eod_close': 212, 'stop': 162}
+    intraday  : MTM closeDD=10.25%  worstDD=10.33%  peakMargin=45.1%  activeDays=92/1446  L=196(-213.5) S=178(+92.2)
+    trade KPIs: n=374  win=40.4%  payoff=1.39  PF=0.94  E[R] gross=+0.125 net=-0.019 (cost=+0.144R: spr=0.116, swp=+0.000, com=0.028)
+            E-Ratio=1.56 (MFE=1.27R / MAE=0.81R)  capture=-0.57  medHold=0.2d  L:196t/-213 S:178t/+92
+    vetoes    : {'sizing_refused': 14, 'kill_switch': 5622}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V3: Top-5 RVOL>=1.5 (stop=10%ATR, hold->15:55)
+    full       fail  trades    96  net   -344.05  months+   0/2    DD  10.1%  DSR    nan
+    recent 5y  fail  trades    96  net   -344.05  months+   0/2    DD  10.1%  DSR    nan   <- decides
+    worst case 10.1% at the tested size, which BREACHES the 10% halt; re-test at 0.99x (account ~3,441) — extrapolated net there -340.00
+    economics: -71.76%/yr on 3,441 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.1% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.99x and judge it on its own evidence
+    rejected: -71.76%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+15.1  spread+slip=288.7  comm=70.4  swap=0.0  exits={'stop': 82, 'eod_close': 14}
+    intraday  : MTM closeDD=10.31%  worstDD=10.31%  peakMargin=49.9%  activeDays=24/1446  L=47(-208.5) S=49(-135.6)
+    trade KPIs: n=96  win=13.5%  payoff=4.25  PF=0.66  E[R] gross=+0.071 net=-0.357 (cost=+0.428R: spr=0.344, swp=+0.000, com=0.084)
+            E-Ratio=1.31 (MFE=2.63R / MAE=2.01R)  capture=-1.15  medHold=0.0d  L:47t/-208 S:49t/-136
+    vetoes    : {'stop_too_tight': 4, 'kill_switch': 5910}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V4: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=OR)
+    full       fail  trades   497  net   -155.97  months+   3/9    DD  10.9%  DSR  0.000
+    recent 5y  fail  trades   497  net   -155.97  months+   3/9    DD  10.9%  DSR  0.000   <- decides
+    worst case 10.9% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~3,697) — extrapolated net there -143.45
+    economics: -6.59%/yr on 3,697 over 0.6y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/9 periods
+    rejected: drawdown 10.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -6.59%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+499.0  spread+slip=530.3  comm=124.7  swap=0.0  exits={'stop': 214, 'eod_close': 283}
+    intraday  : MTM closeDD=10.48%  worstDD=10.49%  peakMargin=48.8%  activeDays=155/1446  L=271(-315.8) S=226(+159.8)
+    trade KPIs: n=497  win=41.9%  payoff=1.31  PF=0.94  E[R] gross=+0.095 net=-0.038 (cost=+0.133R: spr=0.108, swp=+0.000, com=0.025)
+            E-Ratio=1.52 (MFE=1.21R / MAE=0.79R)  capture=-0.43  medHold=0.2d  L:271t/-316 S:226t/+160
+    vetoes    : {'sizing_refused': 16, 'kill_switch': 4332}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V5: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=10%ATR)
+    full       fail  trades    49  net   -354.86  months+   0/2    DD  10.4%  DSR    nan
+    recent 5y  fail  trades    49  net   -354.86  months+   0/2    DD  10.4%  DSR    nan   <- decides
+    worst case 10.4% at the tested size, which BREACHES the 10% halt; re-test at 0.96x (account ~3,549) — extrapolated net there -340.00
+    economics: -71.76%/yr on 3,549 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.4% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.96x and judge it on its own evidence
+    rejected: -71.76%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-158.8  spread+slip=158.7  comm=37.4  swap=0.0  exits={'stop': 46, 'eod_close': 3}
+    intraday  : MTM closeDD=10.44%  worstDD=10.44%  peakMargin=49.8%  activeDays=14/1446  L=25(-45.5) S=24(-309.4)
+    trade KPIs: n=49  win=6.1%  payoff=6.20  PF=0.40  E[R] gross=-0.374 net=-0.811 (cost=+0.437R: spr=0.354, swp=+0.000, com=0.083)
+            E-Ratio=1.28 (MFE=2.51R / MAE=1.97R)  capture=-1.08  medHold=0.0d  L:25t/-45 S:24t/-309
+    vetoes    : {'stop_too_tight': 3, 'kill_switch': 4793}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V6: Top-5 REL_RANGE>=1.5 (stop=OR, price-only)
+    full       fail  trades   939  net    -34.71  months+   7/12   DD  11.0%  DSR  0.000
+    recent 5y  fail  trades   939  net    -34.71  months+   7/12   DD  11.0%  DSR  0.000   <- decides
+    worst case 11.0% at the tested size, which BREACHES the 10% halt; re-test at 0.91x (account ~3,747) — extrapolated net there -31.50
+    economics: -0.99%/yr on 3,747 over 0.9y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 11.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.91x and judge it on its own evidence
+    rejected: -0.99%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+895.5  spread+slip=754.7  comm=175.5  swap=0.0  exits={'eod_close': 629, 'stop': 310}
+    intraday  : MTM closeDD=10.63%  worstDD=10.63%  peakMargin=43.2%  activeDays=236/1446  L=523(+47.1) S=416(-81.9)
+    trade KPIs: n=939  win=44.3%  payoff=1.25  PF=0.99  E[R] gross=+0.086 net=-0.008 (cost=+0.094R: spr=0.077, swp=+0.000, com=0.017)
+            E-Ratio=1.39 (MFE=0.95R / MAE=0.68R)  capture=-0.15  medHold=0.3d  L:523t/+47 S:416t/-82
+    vetoes    : {'sizing_refused': 61, 'kill_switch': 4936}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V7: Top-5 RVOL>=1.5 (stop=OR, TP=3R or EOD)
+    full       fail  trades   748  net   -112.46  months+   4/10   DD  11.2%  DSR  0.000
+    recent 5y  fail  trades   748  net   -112.46  months+   4/10   DD  11.2%  DSR  0.000   <- decides
+    worst case 11.2% at the tested size, which BREACHES the 10% halt; re-test at 0.89x (account ~3,811) — extrapolated net there -100.34
+    economics: -4.03%/yr on 3,811 over 0.7y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/10 periods
+    rejected: drawdown 11.2% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.89x and judge it on its own evidence
+    rejected: -4.03%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+890.6  spread+slip=809.4  comm=193.6  swap=0.0  exits={'eod_close': 359, 'stop': 318, 'target': 71}
+    intraday  : MTM closeDD=10.47%  worstDD=10.59%  peakMargin=49.8%  activeDays=185/1446  L=382(-13.5) S=366(-99.0)
+    trade KPIs: n=748  win=41.2%  payoff=1.38  PF=0.97  E[R] gross=+0.151 net=-0.001 (cost=+0.152R: spr=0.123, swp=+0.000, com=0.029)
+            E-Ratio=1.44 (MFE=1.17R / MAE=0.81R)  capture=-0.58  medHold=0.2d  L:382t/-13 S:366t/-99
+    vetoes    : {'sizing_refused': 44, 'kill_switch': 5218}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V8: Top-5 GAP+RVOL LONG-ONLY (stop=OR)
+    full       fail  trades   177  net   -243.60  months+   1/5    DD  10.4%  DSR  0.000
+    recent 5y  fail  trades   177  net   -243.60  months+   1/5    DD  10.4%  DSR  0.000   <- decides
+    worst case 10.4% at the tested size, which BREACHES the 10% halt; re-test at 0.97x (account ~3,522) — extrapolated net there -235.18
+    economics: -19.75%/yr on 3,522 over 0.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 1/5 periods
+    rejected: drawdown 10.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.97x and judge it on its own evidence
+    rejected: -19.75%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-14.6  spread+slip=186.4  comm=42.6  swap=0.0  exits={'eod_close': 91, 'stop': 86}
+    intraday  : MTM closeDD=10.23%  worstDD=10.23%  peakMargin=32.2%  activeDays=67/1446  L=177(-243.6) S=0(+0.0)
+    trade KPIs: n=177  win=40.1%  payoff=1.11  PF=0.75  E[R] gross=-0.018 net=-0.157 (cost=+0.139R: spr=0.113, swp=+0.000, com=0.026)
+            E-Ratio=1.29 (MFE=1.12R / MAE=0.87R)  capture=-0.69  medHold=0.2d  L:177t/-244 S:0t/+0
+    vetoes    : {'sizing_refused': 3, 'kill_switch': 3172}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+
+============================================================================================================
+SUITE 3 — 3,400 NZD SEVERE SLIPPAGE STRESS (+$0.10/sh RT on top of spread + comm)
+  stocks=83  days=1446 (2021-02-16..2026-11-20)  balance=3,400 NZD  risk=0.35%  maxMargin=50%  extraSlipRT=$0.10/sh
+============================================================================================================
+  n_trials=8  trial_variance=0.49743  (non-zero => DSR deflation LIVE)
+
+  V1: Control UNFILTERED (cap 5, stop=OR)
+    full       fail  trades   256  net   -189.85  months+   2/4    DD  10.6%  DSR  0.007
+    recent 5y  fail  trades   256  net   -189.85  months+   2/4    DD  10.6%  DSR  0.007   <- decides
+    worst case 10.6% at the tested size, which BREACHES the 10% halt; re-test at 0.95x (account ~3,595) — extrapolated net there -179.55
+    economics: -20.80%/yr on 3,595 over 0.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/4 periods
+    rejected: drawdown 10.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.007 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.95x and judge it on its own evidence
+    rejected: -20.80%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+387.1  spread+slip=497.2  comm=79.8  swap=0.0  exits={'stop': 132, 'eod_close': 124}
+    intraday  : MTM closeDD=10.97%  worstDD=10.97%  peakMargin=45.2%  activeDays=60/1446  L=130(-97.4) S=126(-92.4)
+    trade KPIs: n=256  win=36.3%  payoff=1.56  PF=0.89  E[R] gross=+0.137 net=-0.083 (cost=+0.220R: spr=0.190, swp=+0.000, com=0.030)
+            E-Ratio=1.64 (MFE=1.42R / MAE=0.87R)  capture=-0.75  medHold=0.2d  L:130t/-97 S:126t/-92
+    vetoes    : {'sizing_refused': 5, 'kill_switch': 5968}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V2: Top-5 RVOL>=1.5 (stop=OR, hold->15:55)
+    full       fail  trades   225  net   -179.31  months+   0/4    DD  10.9%  DSR  0.000
+    recent 5y  fail  trades   225  net   -179.31  months+   0/4    DD  10.9%  DSR  0.000   <- decides
+    worst case 10.9% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~3,691) — extrapolated net there -165.16
+    economics: -20.80%/yr on 3,691 over 0.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/4 periods
+    rejected: drawdown 10.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -20.80%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+269.1  spread+slip=393.0  comm=55.4  swap=0.0  exits={'eod_close': 128, 'stop': 97}
+    intraday  : MTM closeDD=10.22%  worstDD=10.22%  peakMargin=42.6%  activeDays=55/1446  L=117(-172.5) S=108(-6.8)
+    trade KPIs: n=225  win=38.2%  payoff=1.39  PF=0.86  E[R] gross=+0.119 net=-0.088 (cost=+0.208R: spr=0.182, swp=+0.000, com=0.025)
+            E-Ratio=1.58 (MFE=1.29R / MAE=0.82R)  capture=-0.62  medHold=0.2d  L:117t/-173 S:108t/-7
+    vetoes    : {'sizing_refused': 10, 'stop_too_tight': 1, 'kill_switch': 5774}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V3: Top-5 RVOL>=1.5 (stop=10%ATR, hold->15:55)
+    full       fail  trades    85  net   -346.79  months+   0/2    DD  10.2%  DSR    nan
+    recent 5y  fail  trades    85  net   -346.79  months+   0/2    DD  10.2%  DSR    nan   <- decides
+    worst case 10.2% at the tested size, which BREACHES the 10% halt; re-test at 0.98x (account ~3,468) — extrapolated net there -340.00
+    economics: -71.10%/yr on 3,468 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.2% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.98x and judge it on its own evidence
+    rejected: -71.10%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+74.7  spread+slip=370.7  comm=50.9  swap=0.0  exits={'stop': 72, 'eod_close': 13}
+    intraday  : MTM closeDD=10.30%  worstDD=10.30%  peakMargin=48.9%  activeDays=24/1446  L=42(-185.5) S=43(-161.3)
+    trade KPIs: n=85  win=14.1%  payoff=3.99  PF=0.66  E[R] gross=+0.158 net=-0.390 (cost=+0.548R: spr=0.482, swp=+0.000, com=0.066)
+            E-Ratio=1.40 (MFE=2.67R / MAE=1.91R)  capture=-1.37  medHold=0.0d  L:42t/-185 S:43t/-161
+    vetoes    : {'stop_too_tight': 17, 'kill_switch': 5908}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V4: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=OR)
+    full       fail  trades   299  net   -311.84  months+   0/6    DD  10.1%  DSR  0.000
+    recent 5y  fail  trades   299  net   -311.84  months+   0/6    DD  10.1%  DSR  0.000   <- decides
+    worst case 10.1% at the tested size, which BREACHES the 10% halt; re-test at 0.99x (account ~3,441) — extrapolated net there -308.12
+    economics: -22.52%/yr on 3,441 over 0.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/6 periods
+    rejected: drawdown 10.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.99x and judge it on its own evidence
+    rejected: -22.52%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+224.4  spread+slip=471.0  comm=65.2  swap=0.0  exits={'stop': 135, 'eod_close': 164}
+    intraday  : MTM closeDD=10.43%  worstDD=10.43%  peakMargin=34.1%  activeDays=93/1446  L=163(-217.1) S=136(-94.7)
+    trade KPIs: n=299  win=39.5%  payoff=1.24  PF=0.81  E[R] gross=+0.111 net=-0.096 (cost=+0.206R: spr=0.181, swp=+0.000, com=0.025)
+            E-Ratio=1.51 (MFE=1.23R / MAE=0.82R)  capture=-0.66  medHold=0.2d  L:163t/-217 S:136t/-95
+    vetoes    : {'sizing_refused': 11, 'stop_too_tight': 1, 'kill_switch': 4534}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V5: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=10%ATR)
+    full       fail  trades    44  net   -363.46  months+   0/2    DD  10.7%  DSR    nan
+    recent 5y  fail  trades    44  net   -363.46  months+   0/2    DD  10.7%  DSR    nan   <- decides
+    worst case 10.7% at the tested size, which BREACHES the 10% halt; re-test at 0.94x (account ~3,635) — extrapolated net there -340.00
+    economics: -71.76%/yr on 3,635 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.7% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.94x and judge it on its own evidence
+    rejected: -71.76%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-117.7  spread+slip=215.7  comm=30.1  swap=0.0  exits={'stop': 41, 'eod_close': 3}
+    intraday  : MTM closeDD=10.69%  worstDD=10.69%  peakMargin=49.3%  activeDays=14/1446  L=21(-12.0) S=23(-351.5)
+    trade KPIs: n=44  win=6.8%  payoff=5.37  PF=0.39  E[R] gross=-0.303 net=-0.926 (cost=+0.623R: spr=0.546, swp=+0.000, com=0.076)
+            E-Ratio=1.32 (MFE=2.53R / MAE=1.92R)  capture=-1.39  medHold=0.0d  L:21t/-12 S:23t/-351
+    vetoes    : {'stop_too_tight': 7, 'kill_switch': 4794}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V6: Top-5 REL_RANGE>=1.5 (stop=OR, price-only)
+    full       fail  trades   784  net   -332.03  months+   3/10   DD  10.6%  DSR  0.000
+    recent 5y  fail  trades   784  net   -332.03  months+   3/10   DD  10.6%  DSR  0.000   <- decides
+    worst case 10.6% at the tested size, which BREACHES the 10% halt; re-test at 0.94x (account ~3,599) — extrapolated net there -313.64
+    economics: -11.59%/yr on 3,599 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/10 periods
+    rejected: drawdown 10.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.94x and judge it on its own evidence
+    rejected: -11.59%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+795.1  spread+slip=990.6  comm=136.5  swap=0.0  exits={'eod_close': 539, 'stop': 245}
+    intraday  : MTM closeDD=10.95%  worstDD=10.95%  peakMargin=42.6%  activeDays=199/1446  L=438(-150.4) S=346(-181.6)
+    trade KPIs: n=784  win=43.6%  payoff=1.16  PF=0.90  E[R] gross=+0.108 net=-0.042 (cost=+0.150R: spr=0.132, swp=+0.000, com=0.018)
+            E-Ratio=1.43 (MFE=0.96R / MAE=0.67R)  capture=-0.18  medHold=0.3d  L:438t/-150 S:346t/-182
+    vetoes    : {'sizing_refused': 58, 'kill_switch': 5094}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V7: Top-5 RVOL>=1.5 (stop=OR, TP=3R or EOD)
+    full       fail  trades   225  net   -186.67  months+   1/4    DD  11.0%  DSR  0.000
+    recent 5y  fail  trades   225  net   -186.67  months+   1/4    DD  11.0%  DSR  0.000   <- decides
+    worst case 11.0% at the tested size, which BREACHES the 10% halt; re-test at 0.91x (account ~3,740) — extrapolated net there -169.72
+    economics: -21.32%/yr on 3,740 over 0.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 1/4 periods
+    rejected: drawdown 11.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.91x and judge it on its own evidence
+    rejected: -21.32%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+261.7  spread+slip=393.0  comm=55.4  swap=0.0  exits={'eod_close': 110, 'stop': 97, 'target': 18}
+    intraday  : MTM closeDD=10.56%  worstDD=10.56%  peakMargin=42.4%  activeDays=55/1446  L=117(-145.0) S=108(-41.7)
+    trade KPIs: n=225  win=38.2%  payoff=1.38  PF=0.85  E[R] gross=+0.117 net=-0.091 (cost=+0.208R: spr=0.182, swp=+0.000, com=0.025)
+            E-Ratio=1.46 (MFE=1.19R / MAE=0.82R)  capture=-0.62  medHold=0.2d  L:117t/-145 S:108t/-42
+    vetoes    : {'sizing_refused': 10, 'stop_too_tight': 1, 'kill_switch': 5774}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V8: Top-5 GAP+RVOL LONG-ONLY (stop=OR)
+    full       fail  trades   136  net   -258.48  months+   1/4    DD  10.6%  DSR  0.004
+    recent 5y  fail  trades   136  net   -258.48  months+   1/4    DD  10.6%  DSR  0.004   <- decides
+    worst case 10.6% at the tested size, which BREACHES the 10% halt; re-test at 0.95x (account ~3,594) — extrapolated net there -244.54
+    economics: -27.17%/yr on 3,594 over 0.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 1/4 periods
+    rejected: drawdown 10.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.004 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.95x and judge it on its own evidence
+    rejected: -27.17%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+8.4  spread+slip=234.9  comm=32.0  swap=0.0  exits={'eod_close': 70, 'stop': 66}
+    intraday  : MTM closeDD=10.54%  worstDD=10.56%  peakMargin=29.6%  activeDays=48/1446  L=136(-258.5) S=0(+0.0)
+    trade KPIs: n=136  win=38.2%  payoff=1.09  PF=0.67  E[R] gross=-0.023 net=-0.233 (cost=+0.210R: spr=0.185, swp=+0.000, com=0.025)
+            E-Ratio=1.29 (MFE=1.11R / MAE=0.86R)  capture=-0.83  medHold=0.2d  L:136t/-258 S:0t/+0
+    vetoes    : {'sizing_refused': 4, 'kill_switch': 3212}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+
+============================================================================================================
+SUITE 4 — 3,400 NZD STRICT D-014 25% MARGIN CAP (+$0.04/sh RT slip)
+  stocks=83  days=1446 (2021-02-16..2026-11-20)  balance=3,400 NZD  risk=0.35%  maxMargin=25%  extraSlipRT=$0.04/sh
+============================================================================================================
+  n_trials=8  trial_variance=4.58829  (non-zero => DSR deflation LIVE)
+
+  V1: Control UNFILTERED (cap 5, stop=OR)
+    full       fail  trades   399  net   -112.45  months+   2/6    DD  10.8%  DSR  0.000
+    recent 5y  fail  trades   399  net   -112.45  months+   2/6    DD  10.8%  DSR  0.000   <- decides
+    worst case 10.8% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~3,684) — extrapolated net there -103.78
+    economics: -8.04%/yr on 3,684 over 0.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/6 periods
+    rejected: drawdown 10.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -8.04%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+466.9  spread+slip=442.0  comm=137.4  swap=0.0  exits={'stop': 207, 'eod_close': 192}
+    intraday  : MTM closeDD=11.06%  worstDD=11.06%  peakMargin=24.9%  activeDays=95/1446  L=208(-108.0) S=191(-4.5)
+    trade KPIs: n=399  win=37.8%  payoff=1.57  PF=0.95  E[R] gross=+0.116 net=-0.027 (cost=+0.144R: spr=0.110, swp=+0.000, com=0.033)
+            E-Ratio=1.58 (MFE=1.36R / MAE=0.86R)  capture=-0.65  medHold=0.2d  L:208t/-108 S:191t/-4
+    vetoes    : {'margin_exceeded': 3, 'sizing_refused': 6, 'kill_switch': 5821}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V2: Top-5 RVOL>=1.5 (stop=OR, hold->15:55)
+    full       fail  trades   719  net   -135.41  months+   5/10   DD  11.0%  DSR  0.000
+    recent 5y  fail  trades   719  net   -135.41  months+   5/10   DD  11.0%  DSR  0.000   <- decides
+    worst case 11.0% at the tested size, which BREACHES the 10% halt; re-test at 0.91x (account ~3,744) — extrapolated net there -122.99
+    economics: -4.95%/yr on 3,744 over 0.7y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 5/10 periods
+    rejected: drawdown 11.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.91x and judge it on its own evidence
+    rejected: -4.95%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+842.8  spread+slip=786.7  comm=191.5  swap=0.0  exits={'eod_close': 410, 'stop': 309}
+    intraday  : MTM closeDD=10.38%  worstDD=10.50%  peakMargin=25.0%  activeDays=184/1446  L=366(-252.5) S=353(+117.1)
+    trade KPIs: n=719  win=40.9%  payoff=1.39  PF=0.96  E[R] gross=+0.157 net=+0.005 (cost=+0.152R: spr=0.123, swp=+0.000, com=0.029)
+            E-Ratio=1.59 (MFE=1.30R / MAE=0.82R)  capture=-0.56  medHold=0.2d  L:366t/-253 S:353t/+117
+    vetoes    : {'margin_exceeded': 29, 'sizing_refused': 37, 'kill_switch': 5225}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V3: Top-5 RVOL>=1.5 (stop=10%ATR, hold->15:55)
+    full       fail  trades    96  net   -348.03  months+   0/2    DD  10.2%  DSR    nan
+    recent 5y  fail  trades    96  net   -348.03  months+   0/2    DD  10.2%  DSR    nan   <- decides
+    worst case 10.2% at the tested size, which BREACHES the 10% halt; re-test at 0.98x (account ~3,480) — extrapolated net there -340.00
+    economics: -66.70%/yr on 3,480 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.2% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.98x and judge it on its own evidence
+    rejected: -66.70%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-11.5  spread+slip=267.6  comm=68.9  swap=0.0  exits={'stop': 81, 'eod_close': 15}
+    intraday  : MTM closeDD=11.54%  worstDD=11.59%  peakMargin=25.0%  activeDays=26/1446  L=48(-163.7) S=48(-184.3)
+    trade KPIs: n=96  win=13.5%  payoff=3.99  PF=0.63  E[R] gross=-0.056 net=-0.492 (cost=+0.436R: spr=0.347, swp=+0.000, com=0.088)
+            E-Ratio=1.29 (MFE=2.50R / MAE=1.93R)  capture=-1.22  medHold=0.0d  L:48t/-164 S:48t/-184
+    vetoes    : {'stop_too_tight': 4, 'margin_exceeded': 12, 'kill_switch': 5898}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V4: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=OR)
+    full       fail  trades   598  net   -207.25  months+   3/10   DD  11.2%  DSR  0.000
+    recent 5y  fail  trades   598  net   -207.25  months+   3/10   DD  11.2%  DSR  0.000   <- decides
+    worst case 11.2% at the tested size, which BREACHES the 10% halt; re-test at 0.90x (account ~3,796) — extrapolated net there -185.63
+    economics: -6.99%/yr on 3,796 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/10 periods
+    rejected: drawdown 11.2% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.90x and judge it on its own evidence
+    rejected: -6.99%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+509.5  spread+slip=579.1  comm=137.7  swap=0.0  exits={'stop': 260, 'eod_close': 338}
+    intraday  : MTM closeDD=11.22%  worstDD=11.30%  peakMargin=25.0%  activeDays=190/1446  L=327(-222.6) S=271(+15.3)
+    trade KPIs: n=598  win=41.0%  payoff=1.34  PF=0.93  E[R] gross=+0.094 net=-0.038 (cost=+0.132R: spr=0.107, swp=+0.000, com=0.025)
+            E-Ratio=1.52 (MFE=1.21R / MAE=0.80R)  capture=-0.53  medHold=0.2d  L:327t/-223 S:271t/+15
+    vetoes    : {'margin_exceeded': 9, 'sizing_refused': 42, 'kill_switch': 4196}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V5: Top-5 GAP>=0.5ATR+RVOL>=1.2 (stop=10%ATR)
+    full       fail  trades    58  net   -348.22  months+   0/2    DD  10.2%  DSR    nan
+    recent 5y  fail  trades    58  net   -348.22  months+   0/2    DD  10.2%  DSR    nan   <- decides
+    worst case 10.2% at the tested size, which BREACHES the 10% halt; re-test at 0.98x (account ~3,482) — extrapolated net there -340.00
+    economics: -71.76%/yr on 3,482 over 0.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 0/2 periods
+    rejected: drawdown 10.2% breaches the 10% halt
+    rejected: deflated Sharpe undefined
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.98x and judge it on its own evidence
+    rejected: -71.76%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-171.9  spread+slip=142.5  comm=33.8  swap=0.0  exits={'stop': 55, 'eod_close': 3}
+    intraday  : MTM closeDD=10.24%  worstDD=10.24%  peakMargin=25.0%  activeDays=18/1446  L=27(-7.7) S=31(-340.5)
+    trade KPIs: n=58  win=5.2%  payoff=7.06  PF=0.39  E[R] gross=-0.471 net=-0.910 (cost=+0.439R: spr=0.357, swp=+0.000, com=0.081)
+            E-Ratio=1.20 (MFE=2.41R / MAE=2.01R)  capture=-0.99  medHold=0.0d  L:27t/-8 S:31t/-340
+    vetoes    : {'stop_too_tight': 4, 'margin_exceeded': 3, 'kill_switch': 4780}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V6: Top-5 REL_RANGE>=1.5 (stop=OR, price-only)
+    full       fail  trades  1485  net    -67.54  months+   9/19   DD  11.4%  DSR  0.000
+    recent 5y  fail  trades  1485  net    -67.54  months+   9/19   DD  11.4%  DSR  0.000   <- decides
+    worst case 11.4% at the tested size, which BREACHES the 10% halt; re-test at 0.88x (account ~3,867) — extrapolated net there -59.38
+    economics: -1.14%/yr on 3,867 over 1.5y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 9/19 periods
+    rejected: drawdown 11.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.88x and judge it on its own evidence
+    rejected: -1.14%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+1298.3  spread+slip=1103.7  comm=262.2  swap=0.0  exits={'eod_close': 992, 'stop': 493}
+    intraday  : MTM closeDD=10.94%  worstDD=10.98%  peakMargin=25.0%  activeDays=385/1446  L=792(+15.8) S=693(-83.3)
+    trade KPIs: n=1485  win=44.6%  payoff=1.23  PF=0.99  E[R] gross=+0.090 net=-0.002 (cost=+0.092R: spr=0.075, swp=+0.000, com=0.017)
+            E-Ratio=1.44 (MFE=0.98R / MAE=0.68R)  capture=-0.16  medHold=0.3d  L:792t/+16 S:693t/-83
+    vetoes    : {'sizing_refused': 110, 'margin_exceeded': 13, 'kill_switch': 4328}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V7: Top-5 RVOL>=1.5 (stop=OR, TP=3R or EOD)
+    full       fail  trades   797  net   -118.98  months+   4/11   DD  10.9%  DSR  0.000
+    recent 5y  fail  trades   797  net   -118.98  months+   4/11   DD  10.9%  DSR  0.000   <- decides
+    worst case 10.9% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~3,702) — extrapolated net there -109.28
+    economics: -3.99%/yr on 3,702 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/11 periods
+    rejected: drawdown 10.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -3.99%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=+923.8  spread+slip=839.6  comm=203.1  swap=0.0  exits={'eod_close': 388, 'stop': 338, 'target': 71}
+    intraday  : MTM closeDD=10.28%  worstDD=10.28%  peakMargin=25.0%  activeDays=203/1446  L=410(-71.9) S=387(-47.1)
+    trade KPIs: n=797  win=41.0%  payoff=1.39  PF=0.97  E[R] gross=+0.133 net=-0.016 (cost=+0.149R: spr=0.121, swp=+0.000, com=0.029)
+            E-Ratio=1.42 (MFE=1.15R / MAE=0.81R)  capture=-0.57  medHold=0.2d  L:410t/-72 S:387t/-47
+    vetoes    : {'margin_exceeded': 23, 'sizing_refused': 55, 'kill_switch': 5135}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  V8: Top-5 GAP+RVOL LONG-ONLY (stop=OR)
+    full       fail  trades   180  net   -255.48  months+   1/5    DD  10.4%  DSR  0.000
+    recent 5y  fail  trades   180  net   -255.48  months+   1/5    DD  10.4%  DSR  0.000   <- decides
+    worst case 10.4% at the tested size, which BREACHES the 10% halt; re-test at 0.96x (account ~3,534) — extrapolated net there -245.77
+    economics: -20.27%/yr on 3,534 over 0.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 1/5 periods
+    rejected: drawdown 10.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.96x and judge it on its own evidence
+    rejected: -20.27%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown : gross=-28.9  spread+slip=184.5  comm=42.0  swap=0.0  exits={'eod_close': 92, 'stop': 88}
+    intraday  : MTM closeDD=10.29%  worstDD=10.29%  peakMargin=24.8%  activeDays=69/1446  L=180(-255.5) S=0(+0.0)
+    trade KPIs: n=180  win=40.0%  payoff=1.10  PF=0.73  E[R] gross=-0.027 net=-0.166 (cost=+0.139R: spr=0.113, swp=+0.000, com=0.026)
+            E-Ratio=1.28 (MFE=1.11R / MAE=0.87R)  capture=-0.69  medHold=0.2d  L:180t/-255 S:0t/+0
+    vetoes    : {'sizing_refused': 3, 'kill_switch': 3169}
+    PASSES ALL 5 GATES (D-070 5.07% hurdle)? False
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+

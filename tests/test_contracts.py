@@ -330,3 +330,12 @@ class TestBrokerHealth:
         assert BrokerHealth(BrokerStatus.HEALTHY).is_usable is True
         assert BrokerHealth(BrokerStatus.DEGRADED).is_usable is False
         assert BrokerHealth(BrokerStatus.DISCONNECTED).is_usable is False
+
+
+class TestTimeframe:
+    def test_m5_timeframe_seconds_and_openapi_period(self):
+        from broker.openapi_client import TIMEFRAME_PERIOD
+
+        assert Timeframe.M5.value == "M5"
+        assert Timeframe.M5.seconds == 300
+        assert TIMEFRAME_PERIOD[Timeframe.M5] == "M5"

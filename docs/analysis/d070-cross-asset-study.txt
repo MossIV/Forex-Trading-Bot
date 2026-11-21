@@ -1,0 +1,344 @@
+========================================================================================================
+SUITE 1 — 3,400 NZD RETAIL BASIS (D-013) — 7-SLEEVE CROSS-ASSET (H4-EXPRESSIBLE)
+  universe (7): SPX500, WTI, EURUSD, USDJPY, AUDJPY, EURGBP, USDCAD
+  window   : 2023-05-15 -> 2026-10-16  |  preset=ecn_standard  balance=3,400 NZD  risk=0.50%
+  hurdle   : D-070 DD-matched 5.07%/yr at 10% DD  |  corr pairs=9
+========================================================================================================
+  n_trials=8  trial_variance=0.09298  (non-zero => deflation LIVE)
+
+  F1: tsmom(126) D1->H4 [price-only, rev]
+    full       fail  trades     9  net    -75.36  months+   4/27   DD   3.5%  DSR  0.001
+    recent 5y  fail  trades     9  net    -75.36  months+   4/27   DD   3.5%  DSR  0.001   <- decides
+    worst case 3.5% — inside the 10% halt at the tested size
+    economics: -1.03%/yr on 3,400 over 2.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/27 periods
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: -1.03%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-1.8  spread=1.4  comm=0.0  swap=+72.2  exits={'stop': 4, 'reverse': 4, 'target': 1}
+    per-sym  : WTI:9t/-75
+    gate     : 1524 checks, 1515 vetoes {'sizing_refused': 1515}
+
+  F2: tsmom(63) D1->H4 + trail(3ATR) [price-only]
+    full       fail  trades    33  net      2.18  months+  14/27   DD   0.4%  DSR  0.016
+    recent 5y  fail  trades    33  net      2.18  months+  14/27   DD   0.4%  DSR  0.016   <- decides
+    worst case 0.4% — inside the 10% halt at the tested size
+    economics: +0.03%/yr on 3,400 over 2.5y vs a 5.07% hurdle — NOT worth it
+    rejected: deflated Sharpe 0.016 < 0.95
+    rejected: +0.03%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+12.9  spread=5.2  comm=0.0  swap=+5.5  exits={'trailing_stop': 33}
+    per-sym  : WTI:33t/+2
+    gate     : 1601 checks, 1568 vetoes {'sizing_refused': 1568}
+
+  F3: donchian(55) H4 [price-only, rev]
+    full       fail  trades   243  net   -304.46  months+  11/28   DD  11.0%  DSR  0.000
+    recent 5y  fail  trades   243  net   -304.46  months+  11/28   DD  11.0%  DSR  0.000   <- decides
+    worst case 11.0% at the tested size, which BREACHES the 10% halt; re-test at 0.91x (account ~3,730) — extrapolated net there -277.50
+    economics: -3.70%/yr on 3,730 over 2.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 11/28 periods
+    rejected: drawdown 11.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.91x and judge it on its own evidence
+    rejected: -3.70%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-73.2  spread=96.1  comm=0.0  swap=+135.2  exits={'stop': 179, 'target': 25, 'reverse': 39}
+    per-sym  : SPX500:32t/+117  WTI:54t/-153  EURUSD:23t/-114  USDJPY:16t/+37  AUDJPY:26t/-68  EURGBP:45t/-183  USDCAD:47t/+61
+    gate     : 1792 checks, 1549 vetoes {'weekly_open': 9, 'heat_exceeded': 113, 'spread_too_wide': 50, 'sizing_refused': 499, 'max_positions': 18, 'rollover_window': 16, 'kill_switch': 844}
+
+  F4: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   161  net   -218.33  months+   3/11   DD  10.4%  DSR  0.014
+    recent 5y  fail  trades   161  net   -218.33  months+   3/11   DD  10.4%  DSR  0.014   <- decides
+    worst case 10.4% at the tested size, which BREACHES the 10% halt; re-test at 0.96x (account ~3,545) — extrapolated net there -209.40
+    economics: -7.69%/yr on 3,545 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/11 periods
+    rejected: drawdown 10.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.014 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.96x and judge it on its own evidence
+    rejected: -7.69%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-133.5  spread=67.3  comm=0.0  swap=+17.6  exits={'trailing_stop': 103, 'stop': 57, 'target': 1}
+    per-sym  : SPX500:25t/+112  WTI:30t/-82  EURUSD:21t/-93  USDJPY:15t/-29  AUDJPY:22t/-31  EURGBP:24t/-77  USDCAD:24t/-19
+    gate     : 2255 checks, 2094 vetoes {'weekly_open': 2, 'heat_exceeded': 26, 'spread_too_wide': 14, 'sizing_refused': 174, 'rollover_window': 2, 'kill_switch': 1876}
+
+  F5: ma(12,26) H4 + trail(3ATR) [price-only]
+    full       fail  trades   252  net    -90.35  months+   5/11   DD  11.4%  DSR  0.055
+    recent 5y  fail  trades   252  net    -90.35  months+   5/11   DD  11.4%  DSR  0.055   <- decides
+    worst case 11.4% at the tested size, which BREACHES the 10% halt; re-test at 0.88x (account ~3,870) — extrapolated net there -79.37
+    economics: -2.89%/yr on 3,870 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 5/11 periods
+    rejected: drawdown 11.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.055 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.88x and judge it on its own evidence
+    rejected: -2.89%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+172.2  spread=166.4  comm=0.0  swap=+96.1  exits={'stop': 101, 'trailing_stop': 125, 'reverse': 23, 'target': 3}
+    per-sym  : SPX500:29t/+129  WTI:41t/+27  EURUSD:30t/+80  USDJPY:33t/-136  AUDJPY:45t/-71  EURGBP:47t/-47  USDCAD:27t/-71
+    gate     : 1494 checks, 1242 vetoes {'heat_exceeded': 49, 'weekly_open': 4, 'spread_too_wide': 33, 'rollover_window': 17, 'max_positions': 2, 'sizing_refused': 17, 'kill_switch': 1120}
+
+  F6: carry(3ATR) D1->H4 [static-2026-swap]
+    full       fail  trades    21  net    347.02  months+  31/41   DD   1.7%  DSR  0.835
+    recent 5y  fail  trades    21  net    347.02  months+  31/41   DD   1.7%  DSR  0.835   <- decides
+    worst case 1.7% — inside the 10% halt at the tested size
+    economics: +2.99%/yr on 3,400 over 3.3y vs a 5.07% hurdle — NOT worth it
+    rejected: deflated Sharpe 0.835 < 0.95
+    rejected: +2.99%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+184.2  spread=4.9  comm=0.0  swap=-167.8  exits={'stop': 16, 'target': 3, 'end': 2}
+    per-sym  : SPX500:1t/-13  WTI:10t/+202  USDJPY:1t/-10  AUDJPY:1t/+127  EURGBP:5t/-12  USDCAD:3t/+53
+    gate     : 1389 checks, 1368 vetoes {'sizing_refused': 1368}
+
+  F7: donchian(55)+carry H4 [static-2026-swap, rev]
+    full       fail  trades    60  net   -117.61  months+   3/12   DD  11.3%  DSR  0.040
+    recent 5y  fail  trades    60  net   -117.61  months+   3/12   DD  11.3%  DSR  0.040   <- decides
+    worst case 11.3% at the tested size, which BREACHES the 10% halt; re-test at 0.89x (account ~3,837) — extrapolated net there -104.22
+    economics: -3.38%/yr on 3,837 over 0.9y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/12 periods
+    rejected: drawdown 11.3% breaches the 10% halt
+    rejected: deflated Sharpe 0.040 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.89x and judge it on its own evidence
+    rejected: -3.38%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-184.3  spread=28.6  comm=0.0  swap=-95.3  exits={'stop': 54, 'target': 6}
+    per-sym  : SPX500:4t/+55  WTI:13t/-19  EURUSD:6t/+10  USDJPY:9t/-30  AUDJPY:11t/-53  EURGBP:6t/-76  USDCAD:11t/-4
+    gate     : 1186 checks, 1126 vetoes {'sizing_refused': 56, 'heat_exceeded': 34, 'spread_too_wide': 3, 'kill_switch': 1033}
+
+  F8: PORTFOLIO donchian+trail(3ATR) H4 + carry(3ATR) D1->H4
+    full       fail  trades   350  net   -242.58  months+  11/29   DD  10.7%  DSR  0.000
+    recent 5y  fail  trades   350  net   -242.58  months+  11/29   DD  10.7%  DSR  0.000   <- decides
+    worst case 10.7% at the tested size, which BREACHES the 10% halt; re-test at 0.93x (account ~3,652) — extrapolated net there -225.85
+    economics: -2.98%/yr on 3,652 over 2.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 11/29 periods
+    rejected: drawdown 10.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.93x and judge it on its own evidence
+    rejected: -2.98%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-109.7  spread=138.7  comm=0.0  swap=-5.8  exits={'trailing_stop': 234, 'stop': 112, 'target': 4}
+    per-sym  : SPX500:50t/+37  WTI:83t/-192  EURUSD:35t/-74  USDJPY:23t/+24  AUDJPY:37t/+8  EURGBP:58t/-79  USDCAD:64t/+33
+    gate     : 3484 checks, 3134 vetoes {'sizing_refused': 2120, 'weekly_open': 16, 'heat_exceeded': 38, 'spread_too_wide': 52, 'rollover_window': 18, 'kill_switch': 890}
+
+  SUMMARY: 0 of 8 PASS all 5 gates under D-070 (5.07% hurdle) | 0 of 8 under legacy 9.00% hurdle.
+
+========================================================================================================
+SUITE 2 — 15,000 NZD BASIS (D-069 PARITY) — 7-SLEEVE CROSS-ASSET
+  universe (7): SPX500, WTI, EURUSD, USDJPY, AUDJPY, EURGBP, USDCAD
+  window   : 2023-05-15 -> 2026-10-16  |  preset=ecn_standard  balance=15,000 NZD  risk=0.50%
+  hurdle   : D-070 DD-matched 5.07%/yr at 10% DD  |  corr pairs=9
+========================================================================================================
+  n_trials=8  trial_variance=0.02503  (non-zero => deflation LIVE)
+
+  F1: tsmom(126) D1->H4 [price-only, rev]
+    full       fail  trades    54  net   -780.39  months+  17/41   DD   6.9%  DSR  0.000
+    recent 5y  fail  trades    54  net   -780.39  months+  17/41   DD   6.9%  DSR  0.000   <- decides
+    worst case 6.9% — inside the 10% halt at the tested size
+    economics: -1.61%/yr on 15,000 over 3.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 17/41 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.61%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-535.7  spread=16.1  comm=0.0  swap=+228.6  exits={'stop': 26, 'reverse': 21, 'target': 4, 'end': 3}
+    per-sym  : SPX500:5t/-43  WTI:5t/+26  EURUSD:9t/-318  USDJPY:8t/-334  AUDJPY:5t/+187  EURGBP:9t/-97  USDCAD:13t/-203
+    gate     : 810 checks, 756 vetoes {'heat_exceeded': 344, 'spread_too_wide': 58, 'rollover_window': 19, 'weekly_open': 11, 'sizing_refused': 317, 'max_positions': 7}
+
+  F2: tsmom(63) D1->H4 + trail(3ATR) [price-only]
+    full       fail  trades   315  net    -39.29  months+  18/42   DD   2.0%  DSR  0.053
+    recent 5y  fail  trades   315  net    -39.29  months+  18/42   DD   2.0%  DSR  0.053   <- decides
+    worst case 2.0% — inside the 10% halt at the tested size
+    economics: -0.08%/yr on 15,000 over 3.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 18/42 periods
+    rejected: deflated Sharpe 0.053 < 0.95
+    rejected: -0.08%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+226.5  spread=135.0  comm=0.0  swap=+130.8  exits={'trailing_stop': 315}
+    per-sym  : SPX500:39t/-1  WTI:45t/-37  EURUSD:49t/+12  USDJPY:44t/-118  AUDJPY:43t/+79  EURGBP:47t/-33  USDCAD:48t/+58
+    gate     : 403 checks, 88 vetoes {'rollover_window': 1, 'sizing_refused': 53, 'spread_too_wide': 5, 'weekly_open': 3, 'heat_exceeded': 26}
+
+  F3: donchian(55) H4 [price-only, rev]
+    full       fail  trades   104  net  -1206.27  months+   4/13   DD  11.4%  DSR  0.040
+    recent 5y  fail  trades   104  net  -1206.27  months+   4/13   DD  11.4%  DSR  0.040   <- decides
+    worst case 11.4% at the tested size, which BREACHES the 10% halt; re-test at 0.87x (account ~17,164) — extrapolated net there -1054.19
+    economics: -6.96%/yr on 17,164 over 1.0y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/13 periods
+    rejected: drawdown 11.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.040 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.87x and judge it on its own evidence
+    rejected: -6.96%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-643.5  spread=242.6  comm=0.0  swap=+320.1  exits={'stop': 75, 'target': 8, 'reverse': 21}
+    per-sym  : SPX500:19t/+664  WTI:20t/+110  EURUSD:11t/-385  USDJPY:14t/+67  AUDJPY:15t/-897  EURGBP:17t/-966  USDCAD:8t/+201
+    gate     : 2222 checks, 2118 vetoes {'weekly_open': 2, 'heat_exceeded': 207, 'spread_too_wide': 17, 'rollover_window': 8, 'kill_switch': 1884}
+
+  F4: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   165  net  -1060.20  months+   5/11   DD  10.7%  DSR  0.035
+    recent 5y  fail  trades   165  net  -1060.20  months+   5/11   DD  10.7%  DSR  0.035   <- decides
+    worst case 10.7% at the tested size, which BREACHES the 10% halt; re-test at 0.94x (account ~16,005) — extrapolated net there -993.60
+    economics: -8.58%/yr on 16,005 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 5/11 periods
+    rejected: drawdown 10.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.035 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.94x and judge it on its own evidence
+    rejected: -8.58%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-576.2  spread=341.1  comm=0.0  swap=+142.9  exits={'trailing_stop': 112, 'stop': 52, 'target': 1}
+    per-sym  : SPX500:24t/+445  WTI:27t/-350  EURUSD:28t/-593  USDJPY:22t/-140  AUDJPY:22t/-104  EURGBP:21t/-199  USDCAD:21t/-119
+    gate     : 2242 checks, 2077 vetoes {'weekly_open': 1, 'heat_exceeded': 68, 'spread_too_wide': 12, 'rollover_window': 2, 'kill_switch': 1994}
+
+  F5: ma(12,26) H4 + trail(3ATR) [price-only]
+    full       fail  trades   233  net   -809.77  months+   5/11   DD  10.8%  DSR  0.115
+    recent 5y  fail  trades   233  net   -809.77  months+   5/11   DD  10.8%  DSR  0.115   <- decides
+    worst case 10.8% at the tested size, which BREACHES the 10% halt; re-test at 0.93x (account ~16,133) — extrapolated net there -752.89
+    economics: -5.91%/yr on 16,133 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 5/11 periods
+    rejected: drawdown 10.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.115 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.93x and judge it on its own evidence
+    rejected: -5.91%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+630.4  spread=832.9  comm=0.0  swap=+607.3  exits={'stop': 94, 'trailing_stop': 115, 'reverse': 21, 'target': 3}
+    per-sym  : SPX500:35t/+1047  WTI:29t/-434  EURUSD:30t/+591  USDJPY:27t/-807  AUDJPY:41t/-284  EURGBP:48t/-403  USDCAD:23t/-520
+    gate     : 1494 checks, 1261 vetoes {'heat_exceeded': 102, 'weekly_open': 4, 'spread_too_wide': 34, 'rollover_window': 20, 'kill_switch': 1101}
+
+  F6: carry(3ATR) D1->H4 [static-2026-swap]
+    full       fail  trades    47  net    239.00  months+  21/42   DD   7.1%  DSR  0.165
+    recent 5y  fail  trades    47  net    239.00  months+  21/42   DD   7.1%  DSR  0.165   <- decides
+    worst case 7.1% — inside the 10% halt at the tested size
+    economics: +0.47%/yr on 15,000 over 3.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 21/42 periods
+    rejected: deflated Sharpe 0.165 < 0.95
+    rejected: +0.47%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-387.6  spread=21.5  comm=0.0  swap=-648.1  exits={'stop': 39, 'target': 4, 'end': 4}
+    per-sym  : SPX500:12t/-580  WTI:11t/+489  EURUSD:4t/-131  USDJPY:6t/+304  AUDJPY:3t/+119  EURGBP:9t/-198  USDCAD:2t/+235
+    gate     : 695 checks, 648 vetoes {'heat_exceeded': 356, 'spread_too_wide': 27, 'weekly_open': 11, 'rollover_window': 30, 'sizing_refused': 91, 'max_positions': 133}
+
+  F7: donchian(55)+carry H4 [static-2026-swap, rev]
+    full       fail  trades    58  net   -887.05  months+   3/12   DD  11.2%  DSR  0.062
+    recent 5y  fail  trades    58  net   -887.05  months+   3/12   DD  11.2%  DSR  0.062   <- decides
+    worst case 11.2% at the tested size, which BREACHES the 10% halt; re-test at 0.89x (account ~16,778) — extrapolated net there -793.07
+    economics: -5.82%/yr on 16,778 over 0.9y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/12 periods
+    rejected: drawdown 11.2% breaches the 10% halt
+    rejected: deflated Sharpe 0.062 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.89x and judge it on its own evidence
+    rejected: -5.82%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-1301.2  spread=140.6  comm=0.0  swap=-554.7  exits={'stop': 53, 'target': 5}
+    per-sym  : SPX500:4t/-273  WTI:9t/+695  EURUSD:11t/-167  USDJPY:6t/-8  AUDJPY:13t/-255  EURGBP:6t/-373  USDCAD:9t/-506
+    gate     : 1175 checks, 1117 vetoes {'heat_exceeded': 79, 'spread_too_wide': 5, 'kill_switch': 1033}
+
+  F8: PORTFOLIO donchian+trail(3ATR) H4 + carry(3ATR) D1->H4
+    full       fail  trades   238  net  -1106.72  months+  11/27   DD  10.9%  DSR  0.023
+    recent 5y  fail  trades   238  net  -1106.72  months+  11/27   DD  10.9%  DSR  0.023   <- decides
+    worst case 10.9% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~16,334) — extrapolated net there -1016.36
+    economics: -3.18%/yr on 16,334 over 2.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 11/27 periods
+    rejected: drawdown 10.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.023 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -3.18%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-818.1  spread=512.5  comm=0.0  swap=-223.8  exits={'trailing_stop': 149, 'stop': 87, 'target': 2}
+    per-sym  : SPX500:39t/+469  WTI:36t/-172  EURUSD:33t/-601  USDJPY:34t/-191  AUDJPY:36t/-348  EURGBP:33t/-598  USDCAD:27t/+334
+    gate     : 3155 checks, 2917 vetoes {'weekly_open': 3, 'heat_exceeded': 191, 'spread_too_wide': 29, 'rollover_window': 9, 'kill_switch': 2663, 'sizing_refused': 22}
+
+  SUMMARY: 0 of 8 PASS all 5 gates under D-070 (5.07% hurdle) | 0 of 8 under legacy 9.00% hurdle.
+
+========================================================================================================
+SUITE 3 — 30,000 NZD FULL MACRO CROSS-ASSET (ADDS XAUUSD + NAS100 + USDCHF)
+  universe (9): SPX500, NAS100, XAUUSD, WTI, EURUSD, USDJPY, AUDJPY, USDCHF, EURGBP
+  window   : 2023-05-15 -> 2026-10-16  |  preset=ecn_standard  balance=30,000 NZD  risk=0.50%
+  hurdle   : D-070 DD-matched 5.07%/yr at 10% DD  |  corr pairs=12
+========================================================================================================
+  n_trials=8  trial_variance=0.09965  (non-zero => deflation LIVE)
+
+  F1: tsmom(126) D1->H4 [price-only, rev]
+    full       fail  trades    65  net  -2370.79  months+  14/41   DD   9.5%  DSR  0.000
+    recent 5y  fail  trades    65  net  -2370.79  months+  14/41   DD   9.5%  DSR  0.000   <- decides
+    worst case 9.5% — inside the 10% halt at the tested size
+    economics: -2.45%/yr on 30,000 over 3.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 14/41 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -2.45%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-1813.9  spread=38.8  comm=0.0  swap=+518.1  exits={'stop': 35, 'reverse': 22, 'target': 3, 'end': 5}
+    per-sym  : SPX500:6t/-238  XAUUSD:2t/-259  WTI:8t/-209  EURUSD:12t/-439  USDJPY:6t/-399  AUDJPY:9t/+590  USDCHF:14t/-1240  EURGBP:8t/-177
+    gate     : 1079 checks, 1014 vetoes {'sizing_refused': 488, 'heat_exceeded': 233, 'spread_too_wide': 52, 'rollover_window': 16, 'weekly_open': 9, 'max_positions': 216}
+
+  F2: tsmom(63) D1->H4 + trail(3ATR) [price-only]
+    full       fail  trades   324  net   -148.43  months+  21/42   DD   2.1%  DSR  0.001
+    recent 5y  fail  trades   324  net   -148.43  months+  21/42   DD   2.1%  DSR  0.001   <- decides
+    worst case 2.1% — inside the 10% halt at the tested size
+    economics: -0.15%/yr on 30,000 over 3.4y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 21/42 periods
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: -0.15%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+460.3  spread=289.6  comm=0.0  swap=+319.1  exits={'trailing_stop': 323, 'stop': 1}
+    per-sym  : SPX500:40t/-5  NAS100:1t/-2  XAUUSD:6t/-209  WTI:44t/-87  EURUSD:49t/-13  USDJPY:48t/-262  AUDJPY:42t/+149  USDCHF:47t/+369  EURGBP:47t/-88
+    gate     : 840 checks, 516 vetoes {'sizing_refused': 459, 'rollover_window': 3, 'heat_exceeded': 46, 'weekly_open': 4, 'spread_too_wide': 4}
+
+  F3: donchian(55) H4 [price-only, rev]
+    full       fail  trades   260  net  -2446.70  months+  11/28   DD  11.0%  DSR  0.001
+    recent 5y  fail  trades   260  net  -2446.70  months+  11/28   DD  11.0%  DSR  0.001   <- decides
+    worst case 11.0% at the tested size, which BREACHES the 10% halt; re-test at 0.91x (account ~32,901) — extrapolated net there -2230.94
+    economics: -3.48%/yr on 32,901 over 2.2y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 11/28 periods
+    rejected: drawdown 11.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.91x and judge it on its own evidence
+    rejected: -3.48%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1165.8  spread=1039.1  comm=0.0  swap=+2573.4  exits={'stop': 177, 'target': 28, 'reverse': 55}
+    per-sym  : SPX500:23t/-444  NAS100:26t/-750  XAUUSD:22t/+1078  WTI:38t/-1932  EURUSD:35t/-696  USDJPY:18t/+1504  AUDJPY:32t/-1133  USDCHF:26t/+1861  EURGBP:40t/-1934
+    gate     : 2483 checks, 2223 vetoes {'weekly_open': 14, 'heat_exceeded': 899, 'spread_too_wide': 36, 'rollover_window': 35, 'max_positions': 21, 'kill_switch': 1137, 'sizing_refused': 81}
+
+  F4: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   505  net   1214.49  months+  14/28   DD  11.7%  DSR  0.016
+    recent 5y  fail  trades   505  net   1214.49  months+  14/28   DD  11.7%  DSR  0.016   <- decides
+    worst case 11.7% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~35,161) — extrapolated net there +1036.22
+    economics: +1.52%/yr on 35,161 over 2.3y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 14/28 periods
+    rejected: drawdown 11.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.016 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +1.52%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+5623.0  spread=2106.8  comm=0.0  swap=+2301.7  exits={'trailing_stop': 361, 'stop': 133, 'target': 11}
+    per-sym  : SPX500:61t/-548  NAS100:63t/+665  XAUUSD:60t/+1136  WTI:63t/-1109  EURUSD:62t/-2188  USDJPY:43t/-136  AUDJPY:51t/+439  USDCHF:52t/+2780  EURGBP:50t/+175
+    gate     : 2226 checks, 1721 vetoes {'weekly_open': 15, 'heat_exceeded': 539, 'spread_too_wide': 41, 'rollover_window': 27, 'sizing_refused': 38, 'kill_switch': 1061}
+
+  F5: ma(12,26) H4 + trail(3ATR) [price-only]
+    full       fail  trades   249  net  -1243.21  months+   4/11   DD  10.9%  DSR  0.043
+    recent 5y  fail  trades   249  net  -1243.21  months+   4/11   DD  10.9%  DSR  0.043   <- decides
+    worst case 10.9% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~32,693) — extrapolated net there -1140.81
+    economics: -4.72%/yr on 32,693 over 0.8y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/11 periods
+    rejected: drawdown 10.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.043 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -4.72%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1195.9  spread=1422.0  comm=0.0  swap=+1017.1  exits={'stop': 103, 'trailing_stop': 121, 'reverse': 20, 'target': 5}
+    per-sym  : SPX500:21t/+2252  NAS100:27t/+904  XAUUSD:28t/-135  WTI:25t/-827  EURUSD:24t/+583  USDJPY:23t/-1621  AUDJPY:32t/-763  USDCHF:33t/-1180  EURGBP:36t/-455
+    gate     : 1947 checks, 1698 vetoes {'heat_exceeded': 157, 'weekly_open': 9, 'spread_too_wide': 24, 'rollover_window': 27, 'kill_switch': 1466, 'sizing_refused': 15}
+
+  F6: carry(3ATR) D1->H4 [static-2026-swap]
+    full       fail  trades    33  net   3144.87  months+  29/42   DD   2.9%  DSR  0.643
+    recent 5y  fail  trades    33  net   3144.87  months+  29/42   DD   2.9%  DSR  0.643   <- decides
+    worst case 2.9% — inside the 10% halt at the tested size
+    economics: +2.98%/yr on 30,000 over 3.4y vs a 5.07% hurdle — NOT worth it
+    rejected: deflated Sharpe 0.643 < 0.95
+    rejected: +2.98%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1095.7  spread=36.0  comm=0.0  swap=-2085.2  exits={'stop': 26, 'target': 4, 'end': 3}
+    per-sym  : SPX500:7t/-797  NAS100:4t/-467  XAUUSD:1t/-35  WTI:8t/+2065  EURUSD:2t/-163  USDJPY:3t/+1330  AUDJPY:1t/+953  USDCHF:2t/+334  EURGBP:5t/-77
+    gate     : 1312 checks, 1279 vetoes {'sizing_refused': 341, 'heat_exceeded': 853, 'spread_too_wide': 21, 'weekly_open': 17, 'rollover_window': 47}
+
+  F7: donchian(55)+carry H4 [static-2026-swap, rev]
+    full       fail  trades   173  net  -1992.90  months+  14/33   DD  10.7%  DSR  0.000
+    recent 5y  fail  trades   173  net  -1992.90  months+  14/33   DD  10.7%  DSR  0.000   <- decides
+    worst case 10.7% at the tested size, which BREACHES the 10% halt; re-test at 0.94x (account ~31,969) — extrapolated net there -1870.16
+    economics: -2.38%/yr on 31,969 over 2.7y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 14/33 periods
+    rejected: drawdown 10.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.94x and judge it on its own evidence
+    rejected: -2.38%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-4704.4  spread=788.4  comm=0.0  swap=-3499.9  exits={'stop': 154, 'target': 19}
+    per-sym  : SPX500:11t/+683  NAS100:19t/+523  XAUUSD:14t/-1524  WTI:27t/+442  EURUSD:19t/-1491  USDJPY:16t/+1256  AUDJPY:33t/-1600  USDCHF:13t/+384  EURGBP:21t/-666
+    gate     : 962 checks, 789 vetoes {'heat_exceeded': 353, 'spread_too_wide': 18, 'weekly_open': 7, 'rollover_window': 12, 'sizing_refused': 26, 'kill_switch': 373}
+
+  F8: PORTFOLIO donchian+trail(3ATR) H4 + carry(3ATR) D1->H4
+    full       fail  trades   326  net    859.61  months+  27/42   DD  12.3%  DSR  0.004
+    recent 5y  fail  trades   326  net    859.61  months+  27/42   DD  12.3%  DSR  0.004   <- decides
+    worst case 12.3% at the tested size, which BREACHES the 10% halt; re-test at 0.81x (account ~37,010) — extrapolated net there +696.80
+    economics: +0.68%/yr on 37,010 over 3.4y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 12.3% breaches the 10% halt
+    rejected: deflated Sharpe 0.004 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.81x and judge it on its own evidence
+    rejected: +0.68%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1486.9  spread=1121.2  comm=0.0  swap=-494.0  exits={'trailing_stop': 202, 'stop': 110, 'target': 10, 'end': 4}
+    per-sym  : SPX500:38t/-405  NAS100:36t/+630  XAUUSD:34t/-1102  WTI:46t/-796  EURUSD:38t/-279  USDJPY:25t/+1568  AUDJPY:41t/+1696  USDCHF:31t/-413  EURGBP:37t/-38
+    gate     : 3799 checks, 3473 vetoes {'sizing_refused': 375, 'weekly_open': 46, 'heat_exceeded': 2000, 'spread_too_wide': 64, 'rollover_window': 69, 'kill_switch': 919}
+
+  SUMMARY: 0 of 8 PASS all 5 gates under D-070 (5.07% hurdle) | 0 of 8 under legacy 9.00% hurdle.
+

@@ -1,0 +1,422 @@
+  offline: SymbolRecordCache(reports\symbol_records.json: 7 symbols, written 19h ago)
+====================================================================================================
+FULL H4 WINDOW (2021-04..2026-10) — ECN Standard (measured spreads)  |  preset=ecn_standard  balance=15,000 NZD  risk=0.50%
+====================================================================================================
+  n_trials=8  trial_variance=0.15791  (non-zero => deflation LIVE)
+
+  B1: ma(12,26) H4 [baseline]
+    full       fail  trades   547  net  -1210.72  months+  13/30   DD  10.5%  DSR  0.000
+    recent 5y  fail  trades   547  net  -1210.72  months+  13/30   DD  10.5%  DSR  0.000   <- decides
+    worst case 10.5% at the tested size, which BREACHES the 10% halt; re-test at 0.95x (account ~15,808) — extrapolated net there -1148.81
+    economics: -3.32%/yr on 15,808 over 2.4y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 13/30 periods
+    rejected: drawdown 10.5% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.95x and judge it on its own evidence
+    rejected: -3.32%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+189.8  spread=900.7  comm=0.0  swap=+499.8  exits={'stop': 352, 'target': 195}
+    gate: 1973 checks, 1426 vetoes {'spread_too_wide': 132, 'heat_exceeded': 71, 'max_positions': 29, 'sizing_refused': 1, 'kill_switch': 1193}
+
+  B2: carry(3ATR) D1->H4 [baseline]
+    full       PASS  trades    24  net   2249.39  months+  60/67   DD   1.6%  DSR  0.990
+    recent 5y  PASS  trades    21  net   2447.87  months+  61/66   DD   1.5%  DSR  0.997   <- decides
+    worst case 1.6% — inside the 10% halt at the tested size
+    economics: +2.98%/yr on 15,000 over 5.1y vs a 9.00% hurdle — NOT worth it
+    rejected: +2.98%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1702.7  spread=10.0  comm=0.0  swap=-556.7  exits={'stop': 14, 'target': 6, 'end': 4}
+    gate: 40 checks, 16 vetoes {'heat_exceeded': 13, 'spread_too_wide': 3}
+
+  V1: donchian(55) H4 [price-only, rev]
+    full       fail  trades   303  net   -895.41  months+  13/36   DD  11.6%  DSR  0.000
+    recent 5y  fail  trades   303  net   -895.41  months+  13/36   DD  11.6%  DSR  0.000   <- decides
+    worst case 11.6% at the tested size, which BREACHES the 10% halt; re-test at 0.87x (account ~17,338) — extrapolated net there -774.68
+    economics: -1.84%/yr on 17,338 over 2.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 13/36 periods
+    rejected: drawdown 11.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.87x and judge it on its own evidence
+    rejected: -1.84%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+118.5  spread=354.0  comm=0.0  swap=+659.9  exits={'stop': 213, 'reverse': 61, 'target': 29}
+    gate: 2561 checks, 2258 vetoes {'heat_exceeded': 237, 'spread_too_wide': 85, 'max_positions': 199, 'kill_switch': 1737}
+
+  V2: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   312  net   -349.91  months+  11/24   DD  11.2%  DSR  0.002
+    recent 5y  fail  trades   312  net   -349.91  months+  11/24   DD  11.2%  DSR  0.002   <- decides
+    worst case 11.2% at the tested size, which BREACHES the 10% halt; re-test at 0.90x (account ~16,737) — extrapolated net there -313.60
+    economics: -1.12%/yr on 16,737 over 1.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 11/24 periods
+    rejected: drawdown 11.2% breaches the 10% halt
+    rejected: deflated Sharpe 0.002 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.90x and judge it on its own evidence
+    rejected: -1.12%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+247.6  spread=402.5  comm=0.0  swap=+195.0  exits={'trailing_stop': 215, 'stop': 88, 'target': 9}
+    gate: 2924 checks, 2612 vetoes {'heat_exceeded': 160, 'spread_too_wide': 52, 'max_positions': 36, 'kill_switch': 2364}
+
+  V3: donchian(55)+carry H4 [rev]
+    full       fail  trades   245  net   4303.04  months+  31/64   DD  14.9%  DSR  0.000
+    recent 5y  fail  trades   233  net   4636.96  months+  31/62   DD  14.9%  DSR  0.000   <- decides
+    worst case 14.9% at the tested size, which BREACHES the 10% halt; re-test at 0.67x (account ~22,305) — extrapolated net there +3118.31
+    economics: +3.85%/yr on 22,305 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 31/62 periods
+    rejected: drawdown 14.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.67x and judge it on its own evidence
+    rejected: +3.85%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+3195.9  spread=425.7  comm=0.0  swap=-1532.9  exits={'stop': 203, 'target': 42}
+    gate: 429 checks, 184 vetoes {'heat_exceeded': 36, 'spread_too_wide': 40, 'kill_switch': 108}
+
+  V4: donchian(55)+carry H4 + trail(3ATR)
+    full       fail  trades   220  net   1886.97  months+  18/35   DD  12.6%  DSR  0.006
+    recent 5y  fail  trades   220  net   1886.97  months+  18/35   DD  12.6%  DSR  0.006   <- decides
+    worst case 12.6% at the tested size, which BREACHES the 10% halt; re-test at 0.79x (account ~18,963) — extrapolated net there +1492.58
+    economics: +3.48%/yr on 18,963 over 2.8y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 12.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.006 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.79x and judge it on its own evidence
+    rejected: +3.48%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1823.2  spread=326.5  comm=0.0  swap=-390.3  exits={'trailing_stop': 140, 'stop': 71, 'target': 9}
+    gate: 974 checks, 754 vetoes {'spread_too_wide': 21, 'heat_exceeded': 4, 'kill_switch': 729}
+
+  V5: ma(12,26)+carry H4 + trail(3ATR)
+    full       fail  trades   367  net   3301.16  months+  24/42   DD  13.7%  DSR  0.018
+    recent 5y  fail  trades   367  net   3301.16  months+  24/42   DD  13.7%  DSR  0.018   <- decides
+    worst case 13.7% at the tested size, which BREACHES the 10% halt; re-test at 0.73x (account ~20,542) — extrapolated net there +2410.59
+    economics: +4.47%/yr on 20,542 over 3.4y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 13.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.018 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.73x and judge it on its own evidence
+    rejected: +4.47%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+3339.6  spread=819.2  comm=0.0  swap=-780.7  exits={'stop': 152, 'trailing_stop': 206, 'target': 9}
+    gate: 699 checks, 332 vetoes {'spread_too_wide': 66, 'heat_exceeded': 7, 'kill_switch': 259}
+
+  V6: PORTFOLIO carry(3ATR) + donchian+carry(trail 3ATR)
+    full       fail  trades   262  net   3440.07  months+  47/67   DD  13.9%  DSR  0.000
+    recent 5y  fail  trades   221  net   3813.81  months+  49/66   DD  13.9%  DSR  0.001   <- decides
+    worst case 13.9% at the tested size, which BREACHES the 10% halt; re-test at 0.72x (account ~20,921) — extrapolated net there +2734.47
+    economics: +3.39%/yr on 20,921 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 13.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.72x and judge it on its own evidence
+    rejected: +3.39%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+2891.1  spread=367.9  comm=0.0  swap=-916.8  exits={'trailing_stop': 159, 'stop': 88, 'target': 14, 'end': 1}
+    gate: 1285 checks, 1023 vetoes {'heat_exceeded': 10, 'spread_too_wide': 29, 'sizing_refused': 33, 'kill_switch': 951}
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+
+====================================================================================================
+FULL H4 WINDOW (2021-04..2026-10) — ECN Prime (assumed raw spreads + $3/side)  |  preset=ecn_prime  balance=15,000 NZD  risk=0.50%
+====================================================================================================
+  n_trials=8  trial_variance=0.15180  (non-zero => deflation LIVE)
+
+  B1: ma(12,26) H4 [baseline]
+    full       fail  trades   595  net   -456.68  months+  14/31   DD  11.9%  DSR  0.000
+    recent 5y  fail  trades   595  net   -456.68  months+  14/31   DD  11.9%  DSR  0.000   <- decides
+    worst case 11.9% at the tested size, which BREACHES the 10% halt; re-test at 0.84x (account ~17,924) — extrapolated net there -382.18
+    economics: -1.03%/yr on 17,924 over 2.5y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 14/31 periods
+    rejected: drawdown 11.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.84x and judge it on its own evidence
+    rejected: -1.03%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1020.5  spread=253.3  comm=567.9  swap=+655.9  exits={'stop': 389, 'target': 206}
+    gate: 1957 checks, 1362 vetoes {'heat_exceeded': 137, 'max_positions': 31, 'weekly_open': 20, 'rollover_window': 42, 'kill_switch': 1132}
+
+  B2: carry(3ATR) D1->H4 [baseline]
+    full       PASS  trades    24  net   2253.42  months+  60/67   DD   1.6%  DSR  0.991
+    recent 5y  PASS  trades    21  net   2451.74  months+  61/66   DD   1.5%  DSR  0.998   <- decides
+    worst case 1.6% — inside the 10% halt at the tested size
+    economics: +2.99%/yr on 15,000 over 5.1y vs a 9.00% hurdle — NOT worth it
+    rejected: +2.99%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1702.7  spread=1.9  comm=4.0  swap=-556.7  exits={'stop': 14, 'target': 6, 'end': 4}
+    gate: 40 checks, 16 vetoes {'heat_exceeded': 16}
+
+  V1: donchian(55) H4 [price-only, rev]
+    full       fail  trades   295  net  -1440.81  months+  13/36   DD  11.0%  DSR  0.000
+    recent 5y  fail  trades   295  net  -1440.81  months+  13/36   DD  11.0%  DSR  0.000   <- decides
+    worst case 11.0% at the tested size, which BREACHES the 10% halt; re-test at 0.91x (account ~16,473) — extrapolated net there -1311.97
+    economics: -3.16%/yr on 16,473 over 2.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 13/36 periods
+    rejected: drawdown 11.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.91x and judge it on its own evidence
+    rejected: -3.16%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-480.7  spread=86.7  comm=187.7  swap=+685.7  exits={'stop': 204, 'reverse': 64, 'target': 27}
+    gate: 2547 checks, 2252 vetoes {'heat_exceeded': 274, 'weekly_open': 16, 'max_positions': 208, 'rollover_window': 34, 'kill_switch': 1720}
+
+  V2: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   314  net    -65.25  months+  11/24   DD  11.4%  DSR  0.003
+    recent 5y  fail  trades   314  net    -65.25  months+  11/24   DD  11.4%  DSR  0.003   <- decides
+    worst case 11.4% at the tested size, which BREACHES the 10% halt; re-test at 0.88x (account ~17,072) — extrapolated net there -57.33
+    economics: -0.20%/yr on 17,072 over 1.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 11/24 periods
+    rejected: drawdown 11.4% breaches the 10% halt
+    rejected: deflated Sharpe 0.003 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.88x and judge it on its own evidence
+    rejected: -0.20%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+447.9  spread=99.8  comm=220.5  swap=+192.9  exits={'trailing_stop': 214, 'stop': 91, 'target': 9}
+    gate: 2918 checks, 2604 vetoes {'heat_exceeded': 162, 'weekly_open': 11, 'max_positions': 42, 'rollover_window': 25, 'kill_switch': 2364}
+
+  V3: donchian(55)+carry H4 [rev]
+    full       fail  trades   247  net   4351.71  months+  31/64   DD  15.0%  DSR  0.000
+    recent 5y  fail  trades   235  net   4684.85  months+  31/62   DD  15.0%  DSR  0.001   <- decides
+    worst case 15.0% at the tested size, which BREACHES the 10% halt; re-test at 0.67x (account ~22,555) — extrapolated net there +3115.63
+    economics: +3.85%/yr on 22,555 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 31/62 periods
+    rejected: drawdown 15.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.67x and judge it on its own evidence
+    rejected: +3.85%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+3113.4  spread=111.9  comm=250.1  swap=-1600.4  exits={'stop': 204, 'target': 43}
+    gate: 417 checks, 170 vetoes {'heat_exceeded': 43, 'rollover_window': 15, 'weekly_open': 5, 'kill_switch': 107}
+
+  V4: donchian(55)+carry H4 + trail(3ATR)
+    full       fail  trades   222  net   2025.71  months+  18/35   DD  12.6%  DSR  0.008
+    recent 5y  fail  trades   222  net   2025.71  months+  18/35   DD  12.6%  DSR  0.008   <- decides
+    worst case 12.6% at the tested size, which BREACHES the 10% halt; re-test at 0.79x (account ~18,928) — extrapolated net there +1605.35
+    economics: +3.74%/yr on 18,928 over 2.8y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 12.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.008 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.79x and judge it on its own evidence
+    rejected: +3.74%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1913.6  spread=84.4  comm=203.3  swap=-399.8  exits={'trailing_stop': 141, 'stop': 72, 'target': 9}
+    gate: 969 checks, 747 vetoes {'rollover_window': 10, 'weekly_open': 3, 'heat_exceeded': 5, 'kill_switch': 729}
+
+  V5: ma(12,26)+carry H4 + trail(3ATR)
+    full       fail  trades   620  net   9203.51  months+  41/67   DD  14.8%  DSR  0.004
+    recent 5y  fail  trades   554  net   8912.39  months+  37/61   DD  14.8%  DSR  0.007   <- decides
+    worst case 14.8% at the tested size, which BREACHES the 10% halt; re-test at 0.68x (account ~22,182) — extrapolated net there +6026.81
+    economics: +6.96%/yr on 22,182 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 14.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.007 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.68x and judge it on its own evidence
+    rejected: +6.96%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+8867.7  spread=369.0  comm=842.4  swap=-1547.2  exits={'stop': 239, 'trailing_stop': 366, 'target': 15}
+    gate: 681 checks, 61 vetoes {'heat_exceeded': 12, 'weekly_open': 17, 'rollover_window': 31, 'kill_switch': 1}
+
+  V6: PORTFOLIO carry(3ATR) + donchian+carry(trail 3ATR)
+    full       fail  trades   265  net   3643.01  months+  46/67   DD  14.1%  DSR  0.000
+    recent 5y  fail  trades   224  net   4003.01  months+  48/66   DD  14.1%  DSR  0.001   <- decides
+    worst case 14.1% at the tested size, which BREACHES the 10% halt; re-test at 0.71x (account ~21,204) — extrapolated net there +2831.74
+    economics: +3.51%/yr on 21,204 over 5.0y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 14.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.71x and judge it on its own evidence
+    rejected: +3.51%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+3046.3  spread=95.9  comm=226.0  swap=-918.6  exits={'trailing_stop': 161, 'stop': 89, 'target': 14, 'end': 1}
+    gate: 1325 checks, 1060 vetoes {'heat_exceeded': 12, 'rollover_window': 15, 'weekly_open': 3, 'sizing_refused': 30, 'kill_switch': 1000}
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+
+====================================================================================================
+STRICT POST-2022-04 WINDOW (no 2021 swap look-ahead) — ECN Standard  |  preset=ecn_standard  balance=15,000 NZD  risk=0.50%
+====================================================================================================
+  n_trials=8  trial_variance=0.23333  (non-zero => deflation LIVE)
+
+  B1: ma(12,26) H4 [baseline]
+    full       fail  trades   305  net   -940.68  months+   7/18   DD  10.5%  DSR  0.000
+    recent 5y  fail  trades   305  net   -940.68  months+   7/18   DD  10.5%  DSR  0.000   <- decides
+    worst case 10.5% at the tested size, which BREACHES the 10% halt; re-test at 0.95x (account ~15,777) — extrapolated net there -894.36
+    economics: -4.29%/yr on 15,777 over 1.4y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 7/18 periods
+    rejected: drawdown 10.5% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.95x and judge it on its own evidence
+    rejected: -4.29%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-247.9  spread=464.2  comm=0.0  swap=+228.5  exits={'target': 104, 'stop': 201}
+    gate: 1650 checks, 1345 vetoes {'heat_exceeded': 69, 'spread_too_wide': 81, 'max_positions': 5, 'kill_switch': 1190}
+
+  B2: carry(3ATR) D1->H4 [baseline]
+    full       PASS  trades    18  net   1499.67  months+  51/55   DD   1.6%  DSR  0.996
+    recent 5y  PASS  trades    18  net   1499.67  months+  51/55   DD   1.6%  DSR  0.996   <- decides
+    worst case 1.6% — inside the 10% halt at the tested size
+    economics: +2.16%/yr on 15,000 over 4.5y vs a 9.00% hurdle — NOT worth it
+    rejected: +2.16%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1101.3  spread=5.8  comm=0.0  swap=-404.2  exits={'stop': 11, 'target': 3, 'end': 4}
+    gate: 30 checks, 12 vetoes {'heat_exceeded': 10, 'spread_too_wide': 2}
+
+  V1: donchian(55) H4 [price-only, rev]
+    full       fail  trades   190  net   -774.75  months+  10/24   DD  11.7%  DSR  0.000
+    recent 5y  fail  trades   190  net   -774.75  months+  10/24   DD  11.7%  DSR  0.000   <- decides
+    worst case 11.7% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~17,595) — extrapolated net there -660.50
+    economics: -2.35%/yr on 17,595 over 1.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 10/24 periods
+    rejected: drawdown 11.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: -2.35%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-236.2  spread=184.9  comm=0.0  swap=+353.7  exits={'stop': 132, 'target': 16, 'reverse': 42}
+    gate: 2292 checks, 2102 vetoes {'spread_too_wide': 67, 'heat_exceeded': 174, 'max_positions': 130, 'kill_switch': 1731}
+
+  V2: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   165  net   -549.47  months+   5/12   DD  11.7%  DSR  0.004
+    recent 5y  fail  trades   165  net   -549.47  months+   5/12   DD  11.7%  DSR  0.004   <- decides
+    worst case 11.7% at the tested size, which BREACHES the 10% halt; re-test at 0.86x (account ~17,480) — extrapolated net there -471.52
+    economics: -3.44%/yr on 17,480 over 0.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 5/12 periods
+    rejected: drawdown 11.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.004 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.86x and judge it on its own evidence
+    rejected: -3.44%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-302.9  spread=161.3  comm=0.0  swap=+85.2  exits={'trailing_stop': 105, 'target': 5, 'stop': 55}
+    gate: 2621 checks, 2456 vetoes {'spread_too_wide': 31, 'heat_exceeded': 45, 'max_positions': 20, 'kill_switch': 2360}
+
+  V3: donchian(55)+carry H4 [rev]
+    full       fail  trades   185  net   1292.15  months+  24/52   DD  12.8%  DSR  0.000
+    recent 5y  fail  trades   185  net   1292.15  months+  24/52   DD  12.8%  DSR  0.000   <- decides
+    worst case 12.8% at the tested size, which BREACHES the 10% halt; re-test at 0.78x (account ~19,185) — extrapolated net there +1010.27
+    economics: +1.53%/yr on 19,185 over 4.3y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 24/52 periods
+    rejected: drawdown 12.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.78x and judge it on its own evidence
+    rejected: +1.53%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+540.6  spread=258.9  comm=0.0  swap=-1010.5  exits={'stop': 156, 'target': 29}
+    gate: 369 checks, 184 vetoes {'spread_too_wide': 32, 'heat_exceeded': 43, 'kill_switch': 109}
+
+  V4: donchian(55)+carry H4 + trail(3ATR)
+    full       fail  trades   148  net    493.53  months+  10/23   DD  11.7%  DSR  0.001
+    recent 5y  fail  trades   148  net    493.53  months+  10/23   DD  11.7%  DSR  0.001   <- decides
+    worst case 11.7% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~17,561) — extrapolated net there +421.55
+    economics: +1.49%/yr on 17,561 over 1.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 10/23 periods
+    rejected: drawdown 11.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +1.49%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+473.6  spread=179.7  comm=0.0  swap=-199.6  exits={'trailing_stop': 91, 'stop': 52, 'target': 5}
+    gate: 876 checks, 728 vetoes {'spread_too_wide': 15, 'heat_exceeded': 4, 'kill_switch': 709}
+
+  V5: ma(12,26)+carry H4 + trail(3ATR)
+    full       fail  trades   264  net    117.79  months+  14/31   DD  11.6%  DSR  0.000
+    recent 5y  fail  trades   264  net    117.79  months+  14/31   DD  11.6%  DSR  0.000   <- decides
+    worst case 11.6% at the tested size, which BREACHES the 10% halt; re-test at 0.86x (account ~17,389) — extrapolated net there +101.61
+    economics: +0.27%/yr on 17,389 over 2.5y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 14/31 periods
+    rejected: drawdown 11.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.86x and judge it on its own evidence
+    rejected: +0.27%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+181.7  spread=436.7  comm=0.0  swap=-372.7  exits={'trailing_stop': 152, 'stop': 109, 'target': 3}
+    gate: 572 checks, 308 vetoes {'spread_too_wide': 48, 'heat_exceeded': 4, 'kill_switch': 256}
+
+  V6: PORTFOLIO carry(3ATR) + donchian+carry(trail 3ATR)
+    full       fail  trades   361  net   2098.29  months+  27/55   DD  11.8%  DSR  0.000
+    recent 5y  fail  trades   361  net   2098.29  months+  27/55   DD  11.8%  DSR  0.000   <- decides
+    worst case 11.8% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~17,711) — extrapolated net there +1777.11
+    economics: +2.52%/yr on 17,711 over 4.5y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 27/55 periods
+    rejected: drawdown 11.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +2.52%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1672.0  spread=479.4  comm=0.0  swap=-905.8  exits={'trailing_stop': 222, 'stop': 124, 'target': 12, 'end': 3}
+    gate: 504 checks, 143 vetoes {'spread_too_wide': 53, 'heat_exceeded': 24, 'sizing_refused': 66}
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+
+====================================================================================================
+STRICT POST-2022-04 WINDOW (no 2021 swap look-ahead) — ECN Prime  |  preset=ecn_prime  balance=15,000 NZD  risk=0.50%
+====================================================================================================
+  n_trials=8  trial_variance=0.22969  (non-zero => deflation LIVE)
+
+  B1: ma(12,26) H4 [baseline]
+    full       fail  trades   366  net  -1030.64  months+   7/19   DD  11.2%  DSR  0.000
+    recent 5y  fail  trades   366  net  -1030.64  months+   7/19   DD  11.2%  DSR  0.000   <- decides
+    worst case 11.2% at the tested size, which BREACHES the 10% halt; re-test at 0.90x (account ~16,734) — extrapolated net there -923.82
+    economics: -4.07%/yr on 16,734 over 1.5y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 7/19 periods
+    rejected: drawdown 11.2% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.90x and judge it on its own evidence
+    rejected: -4.07%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-277.8  spread=131.0  comm=284.2  swap=+337.5  exits={'target': 123, 'stop': 243}
+    gate: 1629 checks, 1263 vetoes {'heat_exceeded': 77, 'weekly_open': 16, 'max_positions': 16, 'rollover_window': 22, 'kill_switch': 1132}
+
+  B2: carry(3ATR) D1->H4 [baseline]
+    full       PASS  trades    18  net   1502.04  months+  51/55   DD   1.6%  DSR  0.996
+    recent 5y  PASS  trades    18  net   1502.04  months+  51/55   DD   1.6%  DSR  0.996   <- decides
+    worst case 1.6% — inside the 10% halt at the tested size
+    economics: +2.17%/yr on 15,000 over 4.5y vs a 9.00% hurdle — NOT worth it
+    rejected: +2.17%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+1101.3  spread=1.0  comm=2.4  swap=-404.2  exits={'stop': 11, 'target': 3, 'end': 4}
+    gate: 30 checks, 12 vetoes {'heat_exceeded': 12}
+
+  V1: donchian(55) H4 [price-only, rev]
+    full       fail  trades   192  net   -894.79  months+   8/24   DD  11.6%  DSR  0.000
+    recent 5y  fail  trades   192  net   -894.79  months+   8/24   DD  11.6%  DSR  0.000   <- decides
+    worst case 11.6% at the tested size, which BREACHES the 10% halt; re-test at 0.87x (account ~17,329) — extrapolated net there -774.53
+    economics: -2.76%/yr on 17,329 over 1.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 8/24 periods
+    rejected: drawdown 11.6% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.87x and judge it on its own evidence
+    rejected: -2.76%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-396.4  spread=46.6  comm=98.3  swap=+353.6  exits={'stop': 133, 'target': 16, 'reverse': 43}
+    gate: 2271 checks, 2079 vetoes {'heat_exceeded': 172, 'weekly_open': 11, 'max_positions': 152, 'rollover_window': 23, 'kill_switch': 1721}
+
+  V2: donchian(55) H4 + trail(3ATR) [price-only]
+    full       fail  trades   166  net   -365.17  months+   5/12   DD  11.1%  DSR  0.005
+    recent 5y  fail  trades   166  net   -365.17  months+   5/12   DD  11.1%  DSR  0.005   <- decides
+    worst case 11.1% at the tested size, which BREACHES the 10% halt; re-test at 0.90x (account ~16,669) — extrapolated net there -328.61
+    economics: -2.40%/yr on 16,669 over 0.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 5/12 periods
+    rejected: drawdown 11.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.005 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.90x and judge it on its own evidence
+    rejected: -2.40%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=-172.3  spread=39.2  comm=83.8  swap=+69.9  exits={'trailing_stop': 102, 'target': 6, 'stop': 58}
+    gate: 2620 checks, 2454 vetoes {'heat_exceeded': 42, 'weekly_open': 9, 'max_positions': 23, 'rollover_window': 16, 'kill_switch': 2364}
+
+  V3: donchian(55)+carry H4 [rev]
+    full       fail  trades   189  net   1214.02  months+  24/52   DD  13.0%  DSR  0.000
+    recent 5y  fail  trades   189  net   1214.02  months+  24/52   DD  13.0%  DSR  0.000   <- decides
+    worst case 13.0% at the tested size, which BREACHES the 10% halt; re-test at 0.77x (account ~19,487) — extrapolated net there +934.46
+    economics: +1.42%/yr on 19,487 over 4.3y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 24/52 periods
+    rejected: drawdown 13.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.77x and judge it on its own evidence
+    rejected: +1.42%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+400.1  spread=70.1  comm=150.0  swap=-1034.0  exits={'stop': 160, 'target': 29}
+    gate: 363 checks, 174 vetoes {'heat_exceeded': 49, 'rollover_window': 12, 'weekly_open': 4, 'kill_switch': 109}
+
+  V4: donchian(55)+carry H4 + trail(3ATR)
+    full       fail  trades   149  net    572.32  months+  10/23   DD  11.9%  DSR  0.001
+    recent 5y  fail  trades   149  net    572.32  months+  10/23   DD  11.9%  DSR  0.001   <- decides
+    worst case 11.9% at the tested size, which BREACHES the 10% halt; re-test at 0.84x (account ~17,886) — extrapolated net there +479.96
+    economics: +1.69%/yr on 17,886 over 1.9y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 10/23 periods
+    rejected: drawdown 11.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.001 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.84x and judge it on its own evidence
+    rejected: +1.69%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+524.0  spread=47.6  comm=109.4  swap=-205.3  exits={'trailing_stop': 92, 'stop': 52, 'target': 5}
+    gate: 873 checks, 724 vetoes {'weekly_open': 3, 'rollover_window': 7, 'heat_exceeded': 5, 'kill_switch': 709}
+
+  V5: ma(12,26)+carry H4 + trail(3ATR)
+    full       fail  trades   507  net   4637.61  months+  31/55   DD  12.0%  DSR  0.000
+    recent 5y  fail  trades   507  net   4637.61  months+  31/55   DD  12.0%  DSR  0.000   <- decides
+    worst case 12.0% at the tested size, which BREACHES the 10% halt; re-test at 0.83x (account ~18,010) — extrapolated net there +3862.43
+    economics: +5.20%/yr on 18,010 over 4.5y vs a 9.00% hurdle — NOT worth it
+    rejected: drawdown 12.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.83x and judge it on its own evidence
+    rejected: +5.20%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+4454.8  spread=235.7  comm=531.8  swap=-950.4  exits={'trailing_stop': 307, 'stop': 191, 'target': 9}
+    gate: 554 checks, 47 vetoes {'weekly_open': 14, 'heat_exceeded': 8, 'rollover_window': 25}
+
+  V6: PORTFOLIO carry(3ATR) + donchian+carry(trail 3ATR)
+    full       fail  trades   346  net   1352.72  months+  25/55   DD  12.3%  DSR  0.000
+    recent 5y  fail  trades   346  net   1352.72  months+  25/55   DD  12.3%  DSR  0.000   <- decides
+    worst case 12.3% at the tested size, which BREACHES the 10% halt; re-test at 0.81x (account ~18,468) — extrapolated net there +1098.72
+    economics: +1.58%/yr on 18,468 over 4.5y vs a 9.00% hurdle — NOT worth it
+    rejected: positive in only 25/55 periods
+    rejected: drawdown 12.3% breaches the 10% halt
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.81x and judge it on its own evidence
+    rejected: +1.58%/yr does not clear the 9.00% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    breakdown: gross=+833.0  spread=106.6  comm=241.6  swap=-868.0  exits={'trailing_stop': 216, 'stop': 117, 'target': 10, 'end': 3}
+    gate: 560 checks, 214 vetoes {'heat_exceeded': 25, 'weekly_open': 10, 'rollover_window': 17, 'sizing_refused': 59, 'kill_switch': 103}
+
+  SUMMARY: 0 of 8 PASS all 5 gates.
+

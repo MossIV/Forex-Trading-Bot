@@ -167,7 +167,7 @@ class CarryFilter(StrategyFilter):
             return FilterVerdict(False, f"no cost parameters for {signal.symbol}")
 
         is_long = signal.direction is Direction.LONG
-        swap = symbol_costs.swap_pips(is_long=is_long)
+        swap = symbol_costs.swap_equivalent_pips(is_long=is_long, price=candle.close)
         allowed = swap >= self.min_swap_pips
         side = "long" if is_long else "short"
         return FilterVerdict(

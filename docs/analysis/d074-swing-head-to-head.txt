@@ -1,0 +1,246 @@
+Loaded 12 macro ETFs + 83 US equities; common calendar=2020-07-27..2026-11-20 (1590d), eval=2021-08-02..2026-11-20
+
+================================================================================================================
+SUITE 1 — BASE REALISTIC COSTS (3,400 NZD, Alpaca 5/10bps vs BlackBull measured+$0.02 slip + swap)
+  eval=2021-08-02..2026-11-20  balance=3,400 NZD  Alpaca cost=5bps/s ETF / 10bps/s stock ($0 comm, $0 swap)  BlackBull=+$0.02/sh slip + $0.01/sh/s + -6.68%/yr swap
+================================================================================================================
+  BENCHMARKS (not in n_trials):
+    REF: Buy & Hold SPY (100% unhedged)    CAGR=+10.31%  MTM_DD= 24.5%  MTM_SR=+0.67  [2021:+8.6% 2022:-18.2% 2023:+26.2% 2024:+24.9% 2025:+17.7% 2026:+2.1%]
+    REF: Buy & Hold SHY (1-3y T-Bills)     CAGR= +1.82%  MTM_DD=  5.7%  MTM_SR=+0.94  [2021:-0.8% 2022:-3.8% 2023:+4.1% 2024:+3.9% 2025:+5.0% 2026:+1.5%]
+
+  n_trials=8  trial_variance=0.02977  (non-zero => DSR deflation LIVE)
+
+  A1 [Alpaca] Antonacci Dual Momentum (GEM)
+    full       fail  trades    64  net   -116.33  months+   4/64   DD  11.9%  DSR  0.012
+    recent 5y  fail  trades    61  net   -271.09  months+   2/61   DD  11.9%  DSR  0.002   <- decides
+    worst case 11.9% at the tested size, which BREACHES the 10% halt; re-test at 0.84x (account ~4,060) — extrapolated net there -227.01
+    economics: -1.36%/yr on 4,060 over 5.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/61 periods
+    rejected: drawdown 11.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.002 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.84x and judge it on its own evidence
+    rejected: -1.36%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -0.65%  MTM_DD=11.54%  MTM_SR=-0.06  Calmar=-0.06  endEq=3,283.7 NZD
+    costs/yr  : spread=3.4  comm=0.0  swap=+0.0  vetoes={'kill_switch': 55}
+    by year   : 2021:+8.5% 2022:-11.0% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=11.54%)
+
+  A2 [Alpaca] 10-ETF Vol-Target Trend (7%v+SHY)
+    full       fail  trades    64  net   -138.26  months+  15/64   DD   7.1%  DSR  0.009
+    recent 5y  fail  trades    61  net   -199.63  months+  13/61   DD   7.1%  DSR  0.004   <- decides
+    worst case 7.1% — inside the 10% halt at the tested size
+    economics: -1.19%/yr on 3,400 over 5.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 13/61 periods
+    rejected: deflated Sharpe 0.004 < 0.95
+    rejected: -1.19%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -0.78%  MTM_DD=10.77%  MTM_SR=-0.12  Calmar=-0.07  endEq=3,261.7 NZD
+    costs/yr  : spread=22.0  comm=0.0  swap=+0.0  vetoes={'kill_switch': 37}
+    by year   : 2021:+2.8% 2022:-5.7% 2023:-1.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.77%)
+
+  A3 [Alpaca] 10-ETF Top-3 6m Mom (8%v+SHY)
+    full       fail  trades    64  net   -302.29  months+   6/64   DD   9.6%  DSR  0.000
+    recent 5y  fail  trades    61  net   -256.78  months+   4/61   DD   7.6%  DSR  0.000   <- decides
+    worst case 9.6% — inside the 10% halt at the tested size
+    economics: -1.54%/yr on 3,400 over 5.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/61 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.54%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -1.74%  MTM_DD=10.80%  MTM_SR=-0.37  Calmar=-0.16  endEq=3,097.7 NZD
+    costs/yr  : spread=14.8  comm=0.0  swap=+0.0  vetoes={'kill_switch': 51}
+    by year   : 2021:-2.1% 2022:-6.9% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.80%)
+
+  A4 [Alpaca] Weekly 5-Macro Risk-Parity Trend
+    full       fail  trades    64  net   1608.85  months+  41/64   DD   3.5%  DSR  0.912
+    recent 5y  fail  trades    61  net   1569.74  months+  39/61   DD   3.5%  DSR  0.909   <- decides
+    worst case 3.5% — inside the 10% halt at the tested size
+    economics: +7.80%/yr on 3,400 over 5.1y vs a 5.07% hurdle — worth it
+    rejected: deflated Sharpe 0.909 < 0.95
+    daily MTM : CAGR= +7.58%  MTM_DD= 5.39%  MTM_SR=+1.25  Calmar=+1.41  endEq=5,008.8 NZD
+    costs/yr  : spread=161.3  comm=0.0  swap=+0.0  vetoes={}
+    by year   : 2021:+0.8% 2022:+3.5% 2023:+8.4% 2024:+11.5% 2025:+12.9% 2026:+3.5%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=5.39%)
+
+  B1 [Alpaca] Connors RSI(2)<10 Pullback (83 eq)
+    full       fail  trades   143  net     17.35  months+   3/8    DD  11.7%  DSR  0.264
+    recent 5y  fail  trades   143  net     17.35  months+   3/8    DD  11.7%  DSR  0.264   <- decides
+    worst case 11.7% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~3,981) — extrapolated net there +14.81
+    economics: +0.75%/yr on 3,981 over 0.6y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/8 periods
+    rejected: drawdown 11.7% breaches the 10% halt
+    rejected: deflated Sharpe 0.264 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +0.75%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= +0.10%  MTM_DD=13.88%  MTM_SR=+0.09  Calmar=+0.01  endEq=3,417.3 NZD
+    costs/yr  : spread=184.5  comm=0.0  swap=+0.0  vetoes={'kill_switch': 3133}
+    by year   : 2021:+11.1% 2022:-9.6% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=13.88%)
+
+  B2 [BlackBull] Connors RSI(2)<10 Pullback (83 eq)
+    full       fail  trades   179  net    106.99  months+   5/11   DD  13.3%  DSR  0.282
+    recent 5y  fail  trades   179  net    106.99  months+   5/11   DD  13.3%  DSR  0.282   <- decides
+    worst case 13.3% at the tested size, which BREACHES the 10% halt; re-test at 0.75x (account ~4,511) — extrapolated net there +80.65
+    economics: +2.63%/yr on 4,511 over 0.9y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 5/11 periods
+    rejected: drawdown 13.3% breaches the 10% halt
+    rejected: deflated Sharpe 0.282 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.75x and judge it on its own evidence
+    rejected: +2.63%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= +0.59%  MTM_DD=12.36%  MTM_SR=+0.15  Calmar=+0.05  endEq=3,507.0 NZD
+    costs/yr  : spread=97.4  comm=35.6  swap=-100.8  vetoes={'sizing_refused': 12, 'kill_switch': 3021}
+    by year   : 2021:+15.3% 2022:-10.5% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=12.36%)
+
+  B3 [Alpaca] Connors RSI(2)<5 Deep Pullback (50%cap)
+    full       fail  trades   697  net    293.46  months+  35/57   DD  13.1%  DSR  0.094
+    recent 5y  fail  trades   697  net    293.46  months+  35/57   DD  13.1%  DSR  0.094   <- decides
+    worst case 13.1% at the tested size, which BREACHES the 10% halt; re-test at 0.76x (account ~4,452) — extrapolated net there +224.11
+    economics: +1.38%/yr on 4,452 over 4.7y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 13.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.094 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.76x and judge it on its own evidence
+    rejected: +1.38%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= +1.57%  MTM_DD=11.27%  MTM_SR=+0.25  Calmar=+0.14  endEq=3,693.5 NZD
+    costs/yr  : spread=470.1  comm=0.0  swap=+0.0  vetoes={'kill_switch': 318}
+    by year   : 2021:+8.7% 2022:-7.2% 2023:+11.0% 2024:+2.7% 2025:-2.9% 2026:-2.7%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=11.27%)
+
+  B4 [BlackBull] Connors RSI(2)<5 Deep Pullback (50%cap)
+    full       fail  trades   548  net    160.14  months+  36/57   DD  11.8%  DSR  0.068
+    recent 5y  fail  trades   548  net    160.14  months+  36/57   DD  11.8%  DSR  0.068   <- decides
+    worst case 11.8% at the tested size, which BREACHES the 10% halt; re-test at 0.85x (account ~4,022) — extrapolated net there +135.36
+    economics: +0.83%/yr on 4,022 over 4.7y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 11.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.068 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.85x and judge it on its own evidence
+    rejected: +0.83%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= +0.87%  MTM_DD=10.26%  MTM_SR=+0.18  Calmar=+0.09  endEq=3,560.1 NZD
+    costs/yr  : spread=180.8  comm=69.7  swap=-157.6  vetoes={'sizing_refused': 403, 'kill_switch': 298}
+    by year   : 2021:+6.7% 2022:-3.7% 2023:+9.9% 2024:-0.2% 2025:-2.3% 2026:-5.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.26%)
+
+  SUMMARY: 0 of 8 PASS all 5 gates + daily MTM DD < 10%.
+
+================================================================================================================
+SUITE 2 — 2x EXECUTION COST STRESS (3,400 NZD, Alpaca 10/20bps vs BlackBull measured+$0.06 slip + swap)
+  eval=2021-08-02..2026-11-20  balance=3,400 NZD  Alpaca cost=10bps/s ETF / 20bps/s stock ($0 comm, $0 swap)  BlackBull=+$0.06/sh slip + $0.01/sh/s + -6.68%/yr swap
+================================================================================================================
+  BENCHMARKS (not in n_trials):
+    REF: Buy & Hold SPY (100% unhedged)    CAGR=+10.31%  MTM_DD= 24.5%  MTM_SR=+0.67  [2021:+8.6% 2022:-18.2% 2023:+26.2% 2024:+24.9% 2025:+17.7% 2026:+2.1%]
+    REF: Buy & Hold SHY (1-3y T-Bills)     CAGR= +1.82%  MTM_DD=  5.7%  MTM_SR=+0.94  [2021:-0.8% 2022:-3.8% 2023:+4.1% 2024:+3.9% 2025:+5.0% 2026:+1.5%]
+
+  n_trials=8  trial_variance=0.02652  (non-zero => DSR deflation LIVE)
+
+  A1 [Alpaca] Antonacci Dual Momentum (GEM)
+    full       fail  trades    64  net   -119.62  months+   4/64   DD  12.0%  DSR  0.016
+    recent 5y  fail  trades    61  net   -272.60  months+   2/61   DD  12.0%  DSR  0.002   <- decides
+    worst case 12.0% at the tested size, which BREACHES the 10% halt; re-test at 0.83x (account ~4,075) — extrapolated net there -227.46
+    economics: -1.36%/yr on 4,075 over 5.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 2/61 periods
+    rejected: drawdown 12.0% breaches the 10% halt
+    rejected: deflated Sharpe 0.002 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.83x and judge it on its own evidence
+    rejected: -1.36%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -0.67%  MTM_DD=11.58%  MTM_SR=-0.07  Calmar=-0.06  endEq=3,280.4 NZD
+    costs/yr  : spread=6.7  comm=0.0  swap=+0.0  vetoes={'kill_switch': 55}
+    by year   : 2021:+8.5% 2022:-11.0% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=11.58%)
+
+  A2 [Alpaca] 10-ETF Vol-Target Trend (7%v+SHY)
+    full       fail  trades    64  net   -148.21  months+  15/64   DD   7.2%  DSR  0.011
+    recent 5y  fail  trades    61  net   -206.32  months+  13/61   DD   7.2%  DSR  0.005   <- decides
+    worst case 7.2% — inside the 10% halt at the tested size
+    economics: -1.23%/yr on 3,400 over 5.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 13/61 periods
+    rejected: deflated Sharpe 0.005 < 0.95
+    rejected: -1.23%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -0.84%  MTM_DD=10.82%  MTM_SR=-0.13  Calmar=-0.08  endEq=3,251.8 NZD
+    costs/yr  : spread=43.3  comm=0.0  swap=+0.0  vetoes={'kill_switch': 37}
+    by year   : 2021:+2.6% 2022:-5.8% 2023:-1.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.82%)
+
+  A3 [Alpaca] 10-ETF Top-3 6m Mom (8%v+SHY)
+    full       fail  trades    64  net   -316.16  months+   6/64   DD  10.0%  DSR  0.001
+    recent 5y  fail  trades    61  net   -265.65  months+   4/61   DD   7.8%  DSR  0.000   <- decides
+    worst case 10.0% — inside the 10% halt at the tested size
+    economics: -1.60%/yr on 3,400 over 5.1y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 4/61 periods
+    rejected: deflated Sharpe 0.000 < 0.95
+    rejected: -1.60%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -1.82%  MTM_DD=10.93%  MTM_SR=-0.38  Calmar=-0.17  endEq=3,083.8 NZD
+    costs/yr  : spread=29.5  comm=0.0  swap=+0.0  vetoes={'kill_switch': 51}
+    by year   : 2021:-2.3% 2022:-7.2% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.93%)
+
+  A4 [Alpaca] Weekly 5-Macro Risk-Parity Trend
+    full       fail  trades    64  net   1408.54  months+  40/64   DD   3.7%  DSR  0.862
+    recent 5y  fail  trades    61  net   1375.28  months+  38/61   DD   3.7%  DSR  0.860   <- decides
+    worst case 3.7% — inside the 10% halt at the tested size
+    economics: +6.96%/yr on 3,400 over 5.1y vs a 5.07% hurdle — worth it
+    rejected: deflated Sharpe 0.860 < 0.95
+    daily MTM : CAGR= +6.76%  MTM_DD= 5.58%  MTM_SR=+1.13  Calmar=+1.21  endEq=4,808.5 NZD
+    costs/yr  : spread=315.0  comm=0.0  swap=+0.0  vetoes={}
+    by year   : 2021:+0.5% 2022:+3.1% 2023:+7.3% 2024:+10.6% 2025:+12.0% 2026:+2.6%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=5.58%)
+
+  B1 [Alpaca] Connors RSI(2)<10 Pullback (83 eq)
+    full       fail  trades   145  net   -108.36  months+   3/8    DD  10.8%  DSR  0.190
+    recent 5y  fail  trades   145  net   -108.36  months+   3/8    DD  10.8%  DSR  0.190   <- decides
+    worst case 10.8% at the tested size, which BREACHES the 10% halt; re-test at 0.92x (account ~3,679) — extrapolated net there -100.15
+    economics: -4.82%/yr on 3,679 over 0.6y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 3/8 periods
+    rejected: drawdown 10.8% breaches the 10% halt
+    rejected: deflated Sharpe 0.190 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.92x and judge it on its own evidence
+    rejected: -4.82%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -0.61%  MTM_DD=11.09%  MTM_SR=-0.02  Calmar=-0.05  endEq=3,291.6 NZD
+    costs/yr  : spread=357.3  comm=0.0  swap=+0.0  vetoes={'kill_switch': 3129}
+    by year   : 2021:+6.6% 2022:-9.2% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=11.09%)
+
+  B2 [BlackBull] Connors RSI(2)<10 Pullback (83 eq)
+    full       fail  trades   179  net     62.18  months+   5/11   DD  13.1%  DSR  0.268
+    recent 5y  fail  trades   179  net     62.18  months+   5/11   DD  13.1%  DSR  0.268   <- decides
+    worst case 13.1% at the tested size, which BREACHES the 10% halt; re-test at 0.77x (account ~4,442) — extrapolated net there +47.59
+    economics: +1.55%/yr on 4,442 over 0.9y vs a 5.07% hurdle — NOT worth it
+    rejected: positive in only 5/11 periods
+    rejected: drawdown 13.1% breaches the 10% halt
+    rejected: deflated Sharpe 0.268 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.77x and judge it on its own evidence
+    rejected: +1.55%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= +0.34%  MTM_DD=12.40%  MTM_SR=+0.12  Calmar=+0.03  endEq=3,462.2 NZD
+    costs/yr  : spread=167.2  comm=35.3  swap=-99.7  vetoes={'sizing_refused': 13, 'kill_switch': 3019}
+    by year   : 2021:+14.0% 2022:-10.7% 2023:+0.0% 2024:+0.0% 2025:+0.0% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=12.40%)
+
+  B3 [Alpaca] Connors RSI(2)<5 Deep Pullback (50%cap)
+    full       fail  trades   577  net     -8.62  months+  30/49   DD  11.9%  DSR  0.048
+    recent 5y  fail  trades   577  net     -8.62  months+  30/49   DD  11.9%  DSR  0.048   <- decides
+    worst case 11.9% at the tested size, which BREACHES the 10% halt; re-test at 0.84x (account ~4,045) — extrapolated net there -7.25
+    economics: -0.05%/yr on 4,045 over 4.0y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 11.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.048 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.84x and judge it on its own evidence
+    rejected: -0.05%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= -0.05%  MTM_DD=10.80%  MTM_SR=+0.04  Calmar=-0.00  endEq=3,391.4 NZD
+    costs/yr  : spread=730.7  comm=0.0  swap=+0.0  vetoes={'kill_switch': 655}
+    by year   : 2021:+7.0% 2022:-7.4% 2023:+6.7% 2024:-1.3% 2025:-4.4% 2026:+0.0%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.80%)
+
+  B4 [BlackBull] Connors RSI(2)<5 Deep Pullback (50%cap)
+    full       fail  trades   534  net     75.03  months+  37/57   DD  11.9%  DSR  0.057
+    recent 5y  fail  trades   534  net     75.03  months+  37/57   DD  11.9%  DSR  0.057   <- decides
+    worst case 11.9% at the tested size, which BREACHES the 10% halt; re-test at 0.84x (account ~4,053) — extrapolated net there +62.94
+    economics: +0.39%/yr on 4,053 over 4.7y vs a 5.07% hurdle — NOT worth it
+    rejected: drawdown 11.9% breaches the 10% halt
+    rejected: deflated Sharpe 0.057 < 0.95
+    rejected: the worst historical episode breaches the halt at the size tested; re-run at 0.84x and judge it on its own evidence
+    rejected: +0.39%/yr does not clear the 5.07% hurdle — a term deposit pays 3.50% with no drawdown and no work
+    daily MTM : CAGR= +0.41%  MTM_DD=10.60%  MTM_SR=+0.10  Calmar=+0.04  endEq=3,475.0 NZD
+    costs/yr  : spread=306.9  comm=66.9  swap=-150.3  vetoes={'sizing_refused': 415, 'kill_switch': 315}
+    by year   : 2021:+6.3% 2022:-4.0% 2023:+8.5% 2024:-1.0% 2025:-2.5% 2026:-4.4%
+    PASSES ALL 5 GATES + MTM DD<10%? False (scoring.passes=False, MTM_DD=10.60%)
+
+  SUMMARY: 0 of 8 PASS all 5 gates + daily MTM DD < 10%.
+
