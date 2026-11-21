@@ -4941,6 +4941,48 @@ Expanded `scripts/fetch_us_equities_m5.py` with `--universe broad` (pre-declared
 
 Built and unit-tested (`tests/test_alpaca_fetch.py`, 4 tests, zero third-party dependencies) an Alpaca Market Data v2 (`5Min` + `1Day`, `feed=iex`, `adjustment=split`) loader writing to `data/cache/us_equities_alpaca.sqlite` (gitignored), wired into `scripts/us_equities_orb_study.py --cache ...`. Once a free `ALPACA_API_KEY` / `ALPACA_SECRET_KEY` is added to `.env`, one command evaluates all 8 variants across 5 full years (`60+` calendar months, including the 2022 bear market) under BlackBull's measured cost card to settle `monthly DSR >= 0.95`.
 
+---
+
+## D-073 — Gate B2 Decisive Verdict: 5.9-Year (2021–2026) Multi-Regime US Equity 5m ORB Kills Path A on BlackBull CFDs (`0/8` Pass; True Gross Edge `+0.08R` Consumed by `0.09–0.14R` CFD Friction)
+
+**Date:** 2026-11-21
+**Status:** Rejected / Closed — **Path A (5-minute ORB on BlackBull US Equity CFDs) is NOT deployable.** Do not deploy; Gate B2 worked exactly as designed and prevented live deployment of a 1-year regime artifact.
+
+### Data & Execution
+
+Upgraded `scripts/fetch_alpaca_us_m5.py` to persistent HTTP Keep-Alive + gzip + 4-worker concurrency and downloaded **83/83 core US equities** (`~9.5M` split-adjusted M5 bars + `1,476–1,479` D1 bars per stock, common window **`2021-02-16 .. 2026-11-20`**, `1,446` trading days, `73–83` active stocks/day — spanning the 2021 bull, 2022 bear market, 2023 recovery, 2024 AI trend, and 2025–2026 regimes) into `data/cache/us_equities_alpaca.sqlite` (gitignored). Replayed all 8 pre-declared ORB variants under BlackBull's measured cost card (`$0.04` median spread + `$0.01/sh/side` commission, `$0` swap, `1:5` leverage). Raw outputs: `docs/analysis/d073-us-equities-5y-orb-study.txt` and `docs/analysis/d073-us-equities-5y-yearly-breakdown.txt`.
+
+### 1. Full 5.9-Year Replay (`0.35%` risk & `0.15%` low-risk continuous)
+
+- **At `0.35%` risk across all 4 suites (`$0.00`, `+$0.04/sh`, `+$0.10/sh`, 25% margin cap):** **`0 of 8` pass.** Every variant breached the 10% halt within Years 1–2 (`3,131–5,910 kill_switch` vetoes), freezing for the rest of the 5.9-year window (`DSR = 0.000`).
+- **At `0.15%` low risk (61 months continuous, `+$0.00` extra slip / `+$0.04/sh` RT slip):**
+
+| Variant (83 stocks, 2021–2026, `0.15%` risk) | `+$0.00` slip: trades / gross / net / PF / E[R]g / E[R]n / DSR | `+$0.04/sh` RT: trades / net / PF / E[R]n / DSR |
+|---|---|---|
+| `V1_Control` (unfiltered) | 1,214 / +302 / −142 / 0.96 / +0.052 / −0.035 / 0.126 | 665 / −175 / 0.90 / −0.065 / 0.101 |
+| `V2_RVOL1.5` (`stop=OR`) | 1,788 / +593 / −181 / 0.96 / +0.075 / −0.029 / 0.065 | 1,284 / −270 / 0.91 / −0.047 / 0.010 |
+| `V4_GAP_RVOL` (`stop=OR`) | 3,148 / +983 / −193 / 0.97 / +0.079 / −0.012 / 0.035 | 1,016 / −258 / 0.88 / −0.054 / 0.008 |
+| `V6_RELRNG` (price-only) | 3,585 / **+1,066** / +184 / 1.03 / **+0.078** / +0.013 / 0.130 *(0 KS)* | 1,466 / −211 / 0.92 / −0.044 / 0.027 |
+| `V8_GAP_LONG` (long-only) | 871 / +11 / −305 / 0.83 / +0.021 / −0.082 / 0.008 | 590 / −311 / 0.76 / −0.138 / 0.000 |
+
+### 2. Year-by-Year Causal Signal Decomposition (`0.25%` risk, reset each year, `$0` extra slip)
+
+| Year | `V2_RVOL1.5` Gross E[R] / Net E[R] / Net NZD | `V6_RELRNG` Gross E[R] / Net E[R] / Net NZD | `V8_GAP_LONG` Gross E[R] / Net NZD |
+|---|---|---|---|
+| **2021** | +0.133 / +0.038 / +147 | +0.104 / +0.041 / +277 | +0.037 / −163 |
+| **2022** *(bear)* | +0.055 / −0.037 / −210 | +0.042 / −0.017 / −15 | +0.004 / −266 |
+| **2023** | +0.071 / −0.042 / −265 | +0.108 / +0.039 / +263 | −0.076 / −212 |
+| **2024** *(AI bull)* | **+0.253** / **+0.163** / **+1,014** | +0.087 / +0.033 / +109 | +0.072 / −70 |
+| **2025** | +0.075 / −0.001 / −55 | +0.067 / +0.021 / +77 | −0.042 / −248 |
+| **2026** | +0.051 / −0.016 / −106 | +0.088 / +0.044 / +210 | +0.065 / −24 |
+
+### Why Path A Failed Multi-Year Verification
+
+1. **The 5m ORB effect is real *gross* — and too thin for retail CFD friction.** Both `V2_RVOL1.5` and `V6_RELRNG` were **gross-positive in 6 of 6 calendar years (`+0.075R` to `+0.10R` average gross expectancy)**, confirming Zarattini et al.'s directional phenomenon exists. However, BlackBull's minimum retail CFD friction (`$0.04` spread + `$0.02/sh` RT commission = `0.06–0.09R`, rising to `0.10–0.14R` with `+$0.04/sh` opening-bell slippage) eats 100% of that gross edge in normal years (only 2024's trend regime cleared it on `V2`).
+2. **D-071's 2026 `V2` win (`+511`) and D-072's 2026 `V8` win (`+441`) did not survive 6-year multi-regime testing:** `V8_GAP_LONG` was net-negative in **6 of 6 years** (`2021..2026`), and `V2_RVOL1.5` was net-negative in **4 of 6 years** (`2022, 2023, 2025, 2026`).
+3. **Structural synthesis across D-001…D-073:** On BlackBull retail CFDs at 3,400 NZD, intraday 5m/15m strategies are killed by **spread + commission per bar** (`0.09–0.31R`), while multi-week H4/D1 strategies are killed by **retail overnight financing** (`−6.45%/yr` indices, `−6.31 pips/night` gold) and **minimum lot floors**. Any viable strategy for this account must break BOTH constraints simultaneously (either low-turnover multi-day holds with negligible swap/no leverage drag on a `$0`-commission fractional-share API like Alpaca cash ETFs/equities, or short 2–5 day equity/ETF mean-reversion where the gross move is `3–5%` vs `~0.08%` swap).
+
+
 
 
 

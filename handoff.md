@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `feat/strategy-improvements` branched off `main`, 1,026 tests passing, 72 decisions (D-001…D-072). The merged feature
+**Current state:** `feat/strategy-improvements` branched off `main`, 1,026 tests passing, 73 decisions (D-001…D-073). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional` — each annotated with what it did and
 where it merged. `git branch <name> archive/<name>` restores one exactly, though the commits are
@@ -169,16 +169,13 @@ acting on the finding.
 (D-071) under time-interleaved risk gating, live-deflated DSR, and the D-070 DD-matched hurdle
 (5.07%/yr at 10% DD): 0 strategies currently pass all 5 gates.** On H4/D1 FX and macro CFDs,
 high minimum-lot capital (`XAUUSD` 25.5k, `NAS100` 14.6k) and retail overnight financing (`−6.45%/yr`
-on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **Path A (D-071/D-072, 5m "Stocks in Play" ORB on BlackBull's 1,152 US Equity CFDs — 1-share min,
-`$0.01/sh/side`, `$0` intraday swap)** is the first family showing genuine, two-sided, cost-surviving
-causal edge at 3,400 NZD on the 82-stock liquid core (`V2: Top-5 RVOL>=1.5, stop=OR`: `+15.0%` /
-`PF 1.26` / `DD 7.2%` / `daily SR +1.74` at `0.35%` risk and `$0` extra slip; `+9.2%` / `PF 1.16`
-at `+$0.04/sh` RT slip vs `-174 NZD` / `PF 0.93` unfiltered control). Expanding unfiltered to 178
-stocks (D-072) weakened pure `RVOL` (`V2`: `+6.1%` / `-3.9%` at `+$0.04` slip) because wide-spread,
-low-tick, `$400–$1,318` industrials triggered `203–254 sizing_refused` vetoes, while strengthening
-price-based `V8` (`GAP>=0.5ATR+RVOL>=1.2`, long-only: `+15.1%/yr` / `PF 1.21` / `DD 4.5%`; `+6.2%/yr`
-at `+$0.04/sh`). Path A remains **not yet deployable** pending execution of **Gate A**
-(`scripts/sample_us_equities_open.py` on weekday 09:29–09:45 NY opens, budget `<= +$0.06/sh` RT) and
-**Gate B2** (`scripts/fetch_alpaca_us_m5.py` 5-year 2021–2026 OOS verification for `DSR >= 0.95`).
-The harness is the durable output: it has killed every weak candidate and caught a D1 rollover
-look-ahead bug before a single dollar was risked.
+on indices, `−6.31 pips/night` on Gold) consume multi-week alpha. **Path A (D-071–D-073, 5m "Stocks in Play" ORB on BlackBull US Equity CFDs)** is now **closed /
+rejected**: Gate B2's 5.9-year (`2021-02..2026-11`, `~9.5M` M5 bars, 83 core US equities) replay
+confirmed the 5m ORB effect is genuinely gross-positive in **6/6 years** (`+0.075R` to `+0.10R`
+average gross E[R] on `V2_RVOL1.5` and `V6_RELRNG`), but BlackBull's minimum retail CFD friction
+(`0.06–0.09R` at `$0` extra slip, `0.10–0.14R` at `+$0.04/sh` RT) consumes 100% of it (`0/8` pass,
+`DSR <= 0.130`; `V2` net-negative in 4/6 years, `V8` net-negative in 6/6 years). Across 73
+decisions on BlackBull CFDs at 3,400 NZD, intraday 5m/15m is killed by spread+commission per bar,
+while H4/D1 is killed by retail overnight swap (`−6.45%/yr` indices, `−6.31 pips/night` Gold) and
+lot floors. The harness is the durable output: it has killed every weak candidate — and caught a
+D1 rollover look-ahead bug and a 1-year regime illusion — before a single dollar was risked.
