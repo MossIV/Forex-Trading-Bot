@@ -6,6 +6,7 @@
 # Usage:
 #   ./start_paper_daemon.sh              # Start 24/7 background paper daemon (M3, $1,860 cap, 15m verbose heartbeat)
 #   ./start_paper_daemon.sh --check      # Preflight check (OS/arch, Python >= 3.11, tzdata, SSL, .env, Alpaca clock)
+#   ./start_paper_daemon.sh --test-alert # Send a test push notification to ALERT_WEBHOOK_URL (.env)
 #   ./start_paper_daemon.sh --fg         # Run in foreground (tmux / screen / Docker / systemd)
 #   ./start_paper_daemon.sh --status     # Check daemon PID + live Alpaca portfolio / KillSwitch / slippage
 #   ./start_paper_daemon.sh --logs       # Follow live rotating log (logs/alpaca_macro_rp.log)
@@ -255,7 +256,17 @@ case "$ACTION" in
         check_env
         py="$(resolve_python)"
         verify_runtime "$py"
-        exec "$py" "$RUNNER" --status --preset "$PRESET" --state "$STATE_FILE"
+        STATUS_ARGS=("--status" "--preset" "$PRESET" "--state" "$STATE_FILE")
+        if [[ "$CAPITAL_CAP_USD" != "none" && -n "$CAPITAL_CAP_USD" ]]; then
+            STATUS_ARGS+=("--capital-cap-usd" "$CAPITAL_CAP_USD")
+        fi
+        exec "$py" "$RUNNER" "${STATUS_ARGS[@]}"
+        ;;
+    --test-alert)
+        check_env
+        py="$(resolve_python)"
+        verify_runtime "$py"
+        exec "$py" "$RUNNER" --test-alert --preset "$PRESET"
         ;;
     --dry-run)
         check_env

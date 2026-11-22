@@ -47,6 +47,7 @@ from broker.alpaca_client import (  # noqa: E402
     AlpacaPosition,
     AlpacaQuote,
 )
+from core.alerts import send_alert  # noqa: E402
 from core.env import load_env  # noqa: E402
 from risk.alpaca_state import (  # noqa: E402
     DEFAULT_ALPACA_STATE_PATH,
@@ -65,6 +66,8 @@ from strategies.macro_risk_parity import (  # noqa: E402
 NY = ZoneInfo("America/New_York")
 TERMINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "rejected", "suspended"})
 DEFAULT_LOG_PATH = Path("logs/alpaca_macro_rp.log")
+MAX_SPREAD_RETRIES = 3
+SPREAD_RETRY_COOLDOWN_S = 15.0 * 60.0
 
 logger = logging.getLogger("alpaca_macro_rp")
 
@@ -332,24 +335,23 @@ def execute_rebalance_cycle(
         )
         return 3, None
 
-    # Budget & KillSwitch equity calculation
+    # Budget & KillSwitch equity calculation (uses persistent virtual sleeve ledger when capped)
     managed_pos_val = sum(
         p.market_value for s, p in positions.items() if s in cfg.all_symbols
     )
-    if capital_cap_usd is not None:
-        if capital_cap_usd <= 0:
-            raise ValueError(f"capital_cap_usd must be positive, got {capital_cap_usd}")
-        budget_usd = min(account.equity, float(capital_cap_usd))
-        tracked_equity = budget_usd if managed_pos_val == 0.0 else min(account.equity, max(managed_pos_val, budget_usd))
-    else:
-        budget_usd = account.equity
-        tracked_equity = account.equity
+    tracked_equity, sleeve_cash = store.compute_tracked_equity(
+        account_equity=account.equity,
+        managed_pos_val=managed_pos_val,
+        capital_cap_usd=capital_cap_usd,
+        persist=not dry_run,
+    )
+    budget_usd = tracked_equity
 
     _, ks_decision, ks_dd = store.build_kill_switch(tracked_equity)
     peak_usd = store.record_snapshot(
         ny_date=rebal_date,
         equity_usd=tracked_equity,
-        cash_usd=account.cash,
+        cash_usd=sleeve_cash if sleeve_cash is not None else account.cash,
         drawdown_pct=ks_dd,
         decision=ks_decision,
         positions={s: round(p.market_value, 2) for s, p in positions.items() if s in cfg.all_symbols},
@@ -421,13 +423,22 @@ def execute_rebalance_cycle(
     if dry_run:
         return 0, plan
 
+    spread_deferred = [s for s in plan.skipped if "live spread" in s and "(deferred)" in s]
+
     if not plan.all_orders:
-        store.finish_rebalance_run(run_id, "completed", "no_orders_needed")
-        _emit("Rebalance complete: zero orders required.")
+        if spread_deferred and store.spread_retry_count(period_key, cfg.preset) < MAX_SPREAD_RETRIES:
+            store.finish_rebalance_run(run_id, "deferred_spread", "; ".join(spread_deferred))
+            _emit(f"Rebalance deferred (spread_guard): {'; '.join(spread_deferred)} — will retry in 15m.")
+            return 6, plan
+        final_st = "completed_partial_spread" if spread_deferred else "completed"
+        final_note = "; ".join(spread_deferred) if spread_deferred else "no_orders_needed"
+        store.finish_rebalance_run(run_id, final_st, final_note)
+        _emit(f"Rebalance complete ({final_st}): zero orders required.")
         return 0, plan
 
     # Phase 1: Execute ALL sells first and wait for fills
     failed_orders: list[str] = []
+    fill_lines: list[str] = []
     for planned in plan.sells:
         q_mid = quotes[planned.symbol].mid if planned.symbol in quotes else planned.reference_price
         try:
@@ -445,11 +456,17 @@ def execute_rebalance_cycle(
                 filled_avg_price=res.filled_avg_price,
                 quote_mid=q_mid,
             )
+            if res.status == "filled" and capital_cap_usd is not None:
+                sleeve_cash = store.apply_sleeve_fill(
+                    side="sell", filled_qty=res.filled_qty, filled_avg_price=res.filled_avg_price
+                )
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
-            _emit(
+            line = (
                 f"  SELL {planned.symbol:<4} status={res.status} filled={res.filled_qty:.6g} "
                 f"@ {res.filled_avg_price or 0.0:.4f} (slip={slip_s})"
             )
+            _emit(line)
+            fill_lines.append(line.strip())
             if res.status != "filled":
                 failed_orders.append(f"SELL {planned.symbol}:{res.status}")
         except AlpacaApiError as exc:
@@ -458,12 +475,8 @@ def execute_rebalance_cycle(
 
     # Refresh cash & positions before buys so 1x cash account never exceeds settled buying power
     acct_post_sell = client.get_account()
-    pos_post_sell = client.list_positions()
-    managed_after_sell = sum(
-        p.market_value for s, p in pos_post_sell.items() if s in cfg.all_symbols
-    )
-    if capital_cap_usd is not None:
-        available_buy_cash = min(acct_post_sell.cash, max(0.0, budget_usd - managed_after_sell))
+    if capital_cap_usd is not None and sleeve_cash is not None:
+        available_buy_cash = min(acct_post_sell.cash, max(0.0, sleeve_cash))
     else:
         available_buy_cash = acct_post_sell.cash
     buy_cap = available_buy_cash * (1.0 - cfg.buy_cash_buffer_fraction)
@@ -508,36 +521,94 @@ def execute_rebalance_cycle(
                 filled_avg_price=res.filled_avg_price,
                 quote_mid=q_mid,
             )
+            if res.status == "filled" and capital_cap_usd is not None:
+                sleeve_cash = store.apply_sleeve_fill(
+                    side="buy", filled_qty=res.filled_qty, filled_avg_price=res.filled_avg_price
+                )
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
-            _emit(
+            line = (
                 f"  BUY  {adj.symbol:<4} status={res.status} filled={res.filled_qty:.6g} "
                 f"@ {res.filled_avg_price or 0.0:.4f} (slip={slip_s})"
             )
+            _emit(line)
+            fill_lines.append(line.strip())
             if res.status != "filled":
                 failed_orders.append(f"BUY {adj.symbol}:{res.status}")
         except AlpacaApiError as exc:
             failed_orders.append(f"BUY {adj.symbol}:ERROR")
             _emit(f"  ERROR submitting BUY {adj.symbol}: {exc}", error=True)
 
-    status = "completed" if not failed_orders else "partial_failure"
-    store.finish_rebalance_run(run_id, status, "; ".join(failed_orders))
+    if failed_orders:
+        status = "partial_failure"
+        notes = "; ".join(failed_orders)
+        rc = 5
+    elif spread_deferred and store.spread_retry_count(period_key, cfg.preset) < MAX_SPREAD_RETRIES:
+        status = "deferred_spread"
+        notes = "; ".join(spread_deferred)
+        rc = 6
+    elif spread_deferred:
+        status = "completed_partial_spread"
+        notes = "; ".join(spread_deferred)
+        rc = 0
+    else:
+        status = "completed"
+        notes = ""
+        rc = 0
+
+    store.finish_rebalance_run(run_id, status, notes)
     _emit(f"Rebalance run #{run_id} finished: status={status}")
-    return (0 if not failed_orders else 5), plan
+
+    env_tag = "PAPER" if client.is_paper else "LIVE"
+    wt_str = " ".join(f"{s}:{w*100:.0f}%" for s, w in sorted(allocation.weights.items()) if w > 0)
+    alert_body = (
+        f"Period: {period_key} ({cfg.preset.upper()}) | Status: {status}\n"
+        f"Equity: ${tracked_equity:,.2f} (Peak: ${peak_usd:,.2f}, DD: {ks_dd:.2%}, KS: {ks_decision.state.value})\n"
+        f"Targets: {wt_str}\n"
+        + ("\n".join(fill_lines) if fill_lines else "No fills.")
+    )
+    if notes:
+        alert_body += f"\nNotes: {notes}"
+    send_alert(
+        f"[{env_tag}] Macro-RP Rebalance {status.upper()}",
+        alert_body,
+        level="error" if failed_orders else ("warning" if spread_deferred else "info"),
+    )
+    return rc, plan
 
 
-def print_status(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskParityConfig) -> int:
+def print_status(
+    client: AlpacaClient,
+    store: AlpacaStateStore,
+    cfg: MacroRiskParityConfig,
+    capital_cap_usd: float | None = None,
+) -> int:
     account = client.get_account()
     clock = client.get_clock()
     positions = client.list_positions()
-    _, kd, ks_dd = store.build_kill_switch(account.equity)
-    pk = store.peak_equity_usd() or account.equity
+    managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
+    tracked_eq, sleeve_cash = store.compute_tracked_equity(
+        account_equity=account.equity,
+        managed_pos_val=managed_val,
+        capital_cap_usd=capital_cap_usd,
+        persist=False,
+    )
+    _, kd, ks_dd = store.build_kill_switch(tracked_eq)
+    pk = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
     slip = store.slippage_summary()
 
     print("=" * 90)
     print(f"ALPACA 5-MACRO RISK-PARITY STATUS ({'PAPER' if client.is_paper else 'LIVE'}, preset={cfg.preset.upper()})")
     print(f"  market_open={clock.is_open}  next_open={clock.next_open.astimezone(NY):%Y-%m-%d %H:%M %Z}")
-    print(f"  equity=${account.equity:,.2f}  cash=${account.cash:,.2f}  peak=${pk:,.2f}  "
-          f"DD={ks_dd:.2%}  KillSwitch={kd.state.value}")
+    if sleeve_cash is not None:
+        print(
+            f"  sleeve_eq=${tracked_eq:,.2f}  sleeve_cash=${sleeve_cash:,.2f}  "
+            f"(acct_eq=${account.equity:,.2f})  peak=${pk:,.2f}  DD={ks_dd:.2%}  KillSwitch={kd.state.value}"
+        )
+    else:
+        print(
+            f"  equity=${tracked_eq:,.2f}  cash=${account.cash:,.2f}  peak=${pk:,.2f}  "
+            f"DD={ks_dd:.2%}  KillSwitch={kd.state.value}"
+        )
     print("=" * 90)
     managed = [positions[s] for s in cfg.all_symbols if s in positions]
     if not managed:
@@ -545,7 +616,7 @@ def print_status(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskPa
     else:
         print(f"  {'SYM':<5} {'QTY':>12} {'MKT_VAL':>11} {'WEIGHT':>8} {'AVG_PX':>9} {'LAST_PX':>9} {'UNREAL_PL':>10}")
         for p in managed:
-            w = (p.market_value / account.equity) if account.equity > 0 else 0.0
+            w = (p.market_value / tracked_eq) if tracked_eq > 0 else 0.0
             print(
                 f"  {p.symbol:<5} {p.qty:>12.5f} ${p.market_value:>10,.2f} {w*100:>7.1f}% "
                 f"{p.avg_entry_price:>9.2f} {p.current_price:>9.2f} {p.unrealized_pl:>+10.2f}"
@@ -569,13 +640,18 @@ def run_snapshot(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskPa
     account = client.get_account()
     positions = client.list_positions()
     managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
-    tracked_eq = min(account.equity, max(managed_val, capital_cap_usd)) if capital_cap_usd else account.equity
+    tracked_eq, sleeve_cash = store.compute_tracked_equity(
+        account_equity=account.equity,
+        managed_pos_val=managed_val,
+        capital_cap_usd=capital_cap_usd,
+        persist=True,
+    )
     _, kd, ks_dd = store.build_kill_switch(tracked_eq)
     ny_today = datetime.now(NY).date()
     pk = store.record_snapshot(
         ny_date=ny_today,
         equity_usd=tracked_eq,
-        cash_usd=account.cash,
+        cash_usd=sleeve_cash if sleeve_cash is not None else account.cash,
         drawdown_pct=ks_dd,
         decision=kd,
         positions={s: round(p.market_value, 2) for s, p in positions.items() if s in cfg.all_symbols},
@@ -630,19 +706,29 @@ def run_daemon(
 
     started_mono = time.monotonic()
     last_hb_mono = -1e9  # emit first heartbeat immediately on startup
+    last_spread_retry_mono = -1e9
+    last_err_alert_mono = -1e9
     hb_interval_s = max(0.0, float(heartbeat_minutes) * 60.0)
     last_snapshot_date: date | None = None
+    last_kill_state: str | None = None
 
     while not stop_requested:
         try:
             now_utc = datetime.now(timezone.utc)
             ny_now = now_utc.astimezone(NY)
+            now_mono = time.monotonic()
             clock = client.get_clock()
             pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
             period_done = store.has_completed_period(pkey, cfg.preset)
 
             # 1. Rebalance window: first open market day of the period, >= 09:35 NY (5m auction settle)
-            if clock.is_open and (9, 35) <= (ny_now.hour, ny_now.minute) < (15, 45) and not period_done:
+            #    Respects 15-minute cooldown if a prior attempt was deferred by the NBBO spread guard.
+            if (
+                clock.is_open
+                and (9, 35) <= (ny_now.hour, ny_now.minute) < (15, 45)
+                and not period_done
+                and (now_mono - last_spread_retry_mono) >= SPREAD_RETRY_COOLDOWN_S
+            ):
                 logger.info("REBALANCE TRIGGER | ny=%s period=%s preset=%s", ny_now.strftime("%Y-%m-%d %H:%M %Z"), pkey, cfg.preset)
                 rc, _ = execute_rebalance_cycle(
                     client, store, cfg,
@@ -651,6 +737,8 @@ def run_daemon(
                     feed=feed,
                 )
                 logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
+                if rc == 6:
+                    last_spread_retry_mono = time.monotonic()
                 period_done = store.has_completed_period(pkey, cfg.preset)
 
             # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays
@@ -665,13 +753,22 @@ def run_daemon(
                 account = client.get_account()
                 positions = client.list_positions()
                 managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
-                tracked_eq = (
-                    min(account.equity, max(managed_val, capital_cap_usd))
-                    if capital_cap_usd
-                    else account.equity
+                tracked_eq, _ = store.compute_tracked_equity(
+                    account_equity=account.equity,
+                    managed_pos_val=managed_val,
+                    capital_cap_usd=capital_cap_usd,
+                    persist=False,
                 )
                 _, kd, ks_dd = store.build_kill_switch(tracked_eq)
                 peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
+                if last_kill_state is not None and kd.state.value != last_kill_state:
+                    send_alert(
+                        f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
+                        f"Transition: {last_kill_state} -> {kd.state.value}\n"
+                        f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
+                        level="error" if kd.state.value != "normal" else "info",
+                    )
+                last_kill_state = kd.state.value
                 hb = format_heartbeat(
                     mode=mode_str,
                     cfg=cfg,
@@ -690,6 +787,13 @@ def run_daemon(
                 last_hb_mono = now_mono
         except Exception as exc:  # noqa: BLE001 — daemon logs loud error and retries next tick
             logger.error("DAEMON TICK ERROR: %s", exc)
+            if (time.monotonic() - last_err_alert_mono) >= 1800.0:
+                send_alert(
+                    f"[{mode_str}] Daemon Tick Error",
+                    f"{type(exc).__name__}: {exc}",
+                    level="error",
+                )
+                last_err_alert_mono = time.monotonic()
 
         # Interruptible sleep so SIGTERM exits within 1 second
         sleep_end = time.monotonic() + poll_seconds
@@ -708,6 +812,7 @@ def main() -> int:
     mode.add_argument("--status", action="store_true", help="print portfolio, KillSwitch, and slippage status")
     mode.add_argument("--snapshot", action="store_true", help="record daily MTM equity snapshot only")
     mode.add_argument("--daemon", action="store_true", help="run 24/7 loop (daily 16:05 NY snapshot + weekly 09:35 NY rebalance)")
+    mode.add_argument("--test-alert", action="store_true", help="send a test notification to ALERT_WEBHOOK_URL and exit")
 
     parser.add_argument("--preset", choices=sorted(PRESETS.keys()), default="m3", help="m3=Weekly BIL 2%db (default), m1=Weekly SHY, m4=Bi-Weekly BIL")
     parser.add_argument("--capital-cap-usd", type=float, default=None, help="optional USD capital cap (e.g. 1860 to mirror 3,400 NZD on a $100k paper account)")
@@ -725,6 +830,18 @@ def main() -> int:
     setup_logging(args.log_file if args.daemon else None, verbose=args.verbose)
 
     load_env()
+    if args.test_alert:
+        if not os.environ.get("ALERT_WEBHOOK_URL", "").strip():
+            print("ERROR: ALERT_WEBHOOK_URL is not set in .env", file=sys.stderr)
+            return 2
+        ok = send_alert(
+            "[PAPER] Alpaca Macro-RP Test Alert",
+            f"Webhook delivery verified (preset={args.preset}, cap={args.capital_cap_usd or '100%'}).",
+            level="info",
+        )
+        print("Test alert delivered successfully." if ok else "ERROR: Test alert failed (check webhook URL/network).")
+        return 0 if ok else 1
+
     api_key = os.environ.get("ALPACA_API_KEY", "").strip()
     secret_key = os.environ.get("ALPACA_SECRET_KEY", "").strip()
     if not api_key or not secret_key:
@@ -739,7 +856,7 @@ def main() -> int:
         AlpacaStateStore(args.state) as store,
     ):
         if args.status:
-            return print_status(client, store, cfg)
+            return print_status(client, store, cfg, args.capital_cap_usd)
         if args.snapshot:
             return run_snapshot(client, store, cfg, args.capital_cap_usd)
         if args.daemon:

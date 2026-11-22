@@ -103,9 +103,89 @@ class AlpacaStateStore:
                 slippage_bps REAL,
                 FOREIGN KEY(run_id) REFERENCES rebalance_runs(id)
             );
+
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_utc TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
+
+    def get_kv(self, key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM kv_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO kv_state (key, value, updated_utc)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_utc = excluded.updated_utc
+            """,
+            (key, value, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        )
+        self._conn.commit()
+
+    def compute_tracked_equity(
+        self,
+        *,
+        account_equity: float,
+        managed_pos_val: float,
+        capital_cap_usd: float | None,
+        persist: bool = True,
+    ) -> tuple[float, float | None]:
+        """Compute true MTM equity & virtual cash for the managed sleeve.
+
+        When ``capital_cap_usd`` is None, tracks full ``account_equity``.
+        When ``capital_cap_usd`` is set (e.g. $1,860 inside a $100k paper account), tracks a
+        persistent virtual sleeve cash ledger (``sleeve_cash_usd``) updated on every fill so:
+          - Drawdowns below ``capital_cap_usd`` are measured accurately for D-010 KillSwitch
+            (never masked by clamping back up to the initial cap), AND
+          - Gains above ``capital_cap_usd`` compound naturally rather than staying flat.
+        """
+        if capital_cap_usd is None:
+            return float(account_equity), None
+        if capital_cap_usd <= 0:
+            raise ValueError(f"capital_cap_usd must be positive, got {capital_cap_usd}")
+
+        stored = self.get_kv("sleeve_cash_usd")
+        if stored is not None:
+            sleeve_cash = float(stored)
+        else:
+            sleeve_cash = max(0.0, float(capital_cap_usd) - float(managed_pos_val))
+            if persist:
+                self.set_kv("sleeve_cash_usd", f"{sleeve_cash:.6f}")
+                self.set_kv("sleeve_initial_cap_usd", f"{float(capital_cap_usd):.6f}")
+
+        sleeve_equity = min(float(account_equity), sleeve_cash + float(managed_pos_val))
+        return sleeve_equity, sleeve_cash
+
+    def apply_sleeve_fill(
+        self,
+        *,
+        side: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+    ) -> float | None:
+        """Debit/credit the virtual sleeve cash ledger on a filled order (if sleeve cap is active)."""
+        stored = self.get_kv("sleeve_cash_usd")
+        if stored is None or filled_avg_price is None or filled_qty <= 0 or filled_avg_price <= 0:
+            return float(stored) if stored is not None else None
+        cash = float(stored)
+        notional = float(filled_qty) * float(filled_avg_price)
+        if side.lower() == "sell":
+            cash += notional
+        elif side.lower() == "buy":
+            cash = max(0.0, cash - notional)
+        self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
+        return cash
 
     def peak_equity_usd(self) -> float | None:
         row = self._conn.execute(
@@ -164,12 +244,23 @@ class AlpacaStateStore:
         row = self._conn.execute(
             """
             SELECT 1 FROM rebalance_runs
-            WHERE period_key = ? AND preset = ? AND dry_run = 0 AND status = 'completed'
+            WHERE period_key = ? AND preset = ? AND dry_run = 0
+              AND status IN ('completed', 'completed_partial_spread')
             LIMIT 1
             """,
             (period_key, preset),
         ).fetchone()
         return row is not None
+
+    def spread_retry_count(self, period_key: str, preset: str) -> int:
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM rebalance_runs
+            WHERE period_key = ? AND preset = ? AND dry_run = 0 AND status = 'deferred_spread'
+            """,
+            (period_key, preset),
+        ).fetchone()
+        return int(row["n"]) if row is not None else 0
 
     def start_rebalance_run(
         self,
