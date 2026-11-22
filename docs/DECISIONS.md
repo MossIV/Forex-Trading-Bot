@@ -5082,6 +5082,36 @@ Cached 19-year dividend+split total-return daily OHLC bars (`2007-01-03 .. 2026-
 - Verified read-only against `paper-api.alpaca.markets` on `2026-11-21`: fetched live account (`ACTIVE`), clock (`next_open=2026-11-23 09:30 EST`), all 6 `M3` asset specs, and 180+ trading days of total-return D1 bars.
 - Computed exact defensive target allocation for Monday `2026-11-23` open (`SPY −9.3%`, `GLD −24.3%`, `DBC −5.2%`, `TLT −0.2%` all inactive; **`UUP +5.9%/+6.7%` → `35.0%` (`$647.75`)** and **`BIL` → `65.0%` (`$1,202.96`)**, total `$1,850.71` with exact 0.5% cash buffer).
 
+---
+
+## D-077 — NZD-Translated FX Audit & Pre-Open Runner Hardening (Sleeve Cash Ledger, Spread-Guard Retry, Webhook Alerts)
+
+**Date:** 2026-11-22
+**Status:** Accepted — Empirical FX disclosure recorded (`docs/analysis/d077_macro_rp_nzd_study.txt`); runner hardened & verified (1,055 unit tests passing).
+
+### 1. NZD-Translated 18.9-Year Audit (`scripts/research/macro_rp_nzd_study.py`)
+
+Measured what a New Zealand retail investor funding Alpaca with `3,400 NZD` actually experiences in **NZD terms** when translating D-075 daily USD equity through daily `NZD/USD` spot (`2008-01-02 .. 2026-11-20`, `NZD/USD` moved `0.7754 -> 0.5481`, `−1.82%/yr` drift, **`12.10%` ann. vol**):
+
+| Strategy (`2 bps/s` Alpaca NBBO) | 18.9y USD CAGR / DD / SR | 18.9y NZD CAGR / DD / SR | 5y USD CAGR / DD / SR | 5y NZD CAGR / DD / SR | 2008 GFC (NZD) | 2020 COVID (NZD) | 2022 Bear (NZD) |
+|---|---|---|---|---|---|---|---|
+| **M3 (`Weekly BIL, 2%db`, Default)** | +5.16% / **8.64%** / +0.91 | **+7.11%** / 36.84% / +0.59 | +8.79% / **4.77%** / +1.45 | **+14.22%** / 15.06% / +1.26 | **+66.0%** | **+11.4%** | **+33.4%** |
+| **M1 (`Weekly SHY`)** | +5.72% / **7.55%** / +0.96 | **+7.68%** / 33.80% / +0.62 | +8.57% / **4.78%** / +1.37 | **+13.99%** / 14.87% / +1.24 | **+67.3%** | **+14.6%** | **+29.8%** |
+| *BM: `BIL` Only (100% USD T-Bills)* | +1.32% / 0.78% / +2.81 | +3.20% / 44.27% / +0.32 | +3.78% / 0.04% / +14.65 | +8.96% / 13.51% / +0.89 | +59.4% | +14.0% | +22.7% |
+| *BM: `SPY` Buy & Hold* | +10.60% / 51.87% / +0.61 | +12.65% / 27.49% / +0.70 | +9.56% / 24.50% / +0.61 | +15.03% / 20.52% / +0.84 | −24.6% | −24.7% | −8.0% |
+
+**Key empirical takeaways:**
+1. **Massive NZD crisis protection:** Because NZD falls sharply during global risk-off events (`−36.2%` in 2008 GFC, `−12.0%` in 2020 COVID, `−18.0%` in 2022), unhedged `M3` delivered `+66.0%` (GFC), `+11.4%` (COVID), and `+33.4%` (2022) in NZD, beating USD T-bills (`BIL`) by `+3.91%/yr` over 18.9y and `+5.26%/yr` over the recent 5y (`6/6` positive NZD years `2021–2026`).
+2. **FX volatility dominates NZD drawdowns:** `NZD/USD` (`12.10%` ann. vol) is `> 2×` more volatile than `M3` itself (`5.73%` USD vol). During post-crash NZD surges (2009–2011), even risk-free USD T-bills suffered a `44.3%` NZD drawdown (`M3`: `36.8%` NZD vs `8.64%` USD).
+3. **Operational rule:** Keep D-010 KillSwitch anchored in **USD** (measuring strategy health cleanly without FX false halts), and treat Alpaca USD capital as long-horizon USD allocation — not short-term NZD cash needed during an NZD rebound.
+
+### 2. Pre-Open Production Runner Hardening
+
+1. **Fixed `--capital-cap-usd` KillSwitch blindness (`risk/alpaca_state.py`, `scripts/alpaca_macro_runner.py`):** Replaced `max(managed_val, capital_cap_usd)` with a persistent virtual sleeve cash ledger (`kv_state.sleeve_cash_usd`, debited on BUY fills, credited on SELL fills) so sleeve drawdowns inside a `$100k` paper account trigger D-010 KillSwitch accurately, gains compound naturally, and `--status` displays true sleeve weights.
+2. **Bounded spread-guard retry:** When an order is skipped by the `25 bps` live NBBO spread guard, the run finishes as `deferred_spread` (`rc=6`) instead of marking the week complete, and the daemon retries after a 15-minute cooldown (capped at `MAX_SPREAD_RETRIES = 3`, finalizing as `completed_partial_spread`).
+3. **Zero-dependency webhook alerts (`core/alerts.py`):** Optional `ALERT_WEBHOOK_URL` in `.env` (Discord, Slack, or `ntfy.sh` via stdlib `urllib`, zero pip deps, URL/token redacted on errors) notifies on weekly fills + slippage, KillSwitch transitions, and rate-limited daemon errors (`./start_paper_daemon.sh --test-alert`).
+
+
 
 
 

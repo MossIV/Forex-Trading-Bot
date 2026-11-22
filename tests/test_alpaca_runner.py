@@ -13,10 +13,12 @@ from broker.alpaca_client import (
     AlpacaPosition,
     AlpacaQuote,
 )
+from core.alerts import _build_payload, send_alert
 from core.env import load_env
 from risk.alpaca_state import AlpacaStateStore, rebalance_period_key
 from risk.killswitch import KillState
 from scripts.alpaca_macro_runner import (
+    MAX_SPREAD_RETRIES,
     execute_rebalance_cycle,
     format_heartbeat,
     last_completed_trading_day,
@@ -337,3 +339,101 @@ class TestStateAndRunner:
             assert str(mode).lower() == "wal"
         finally:
             store.close()
+
+    def test_virtual_sleeve_ledger_detects_drawdown_inside_100k_paper_account(self, tmp_path):
+        """Regression test: --capital-cap-usd must NOT mask sleeve drawdowns inside a $100k paper account."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=True, slip_bps=0.0)
+        store = AlpacaStateStore(tmp_path / "sleeve.sqlite")
+        try:
+            # Week 1: invest $1,860 sleeve inside $100k paper account
+            rc, plan = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=False, capital_cap_usd=1860.0, now_utc=now_mon
+            )
+            assert rc == 0
+            assert plan is not None
+            managed_val = sum(p.market_value for p in client._positions.values())
+            eq1, cash1 = store.compute_tracked_equity(
+                account_equity=client._equity, managed_pos_val=managed_val, capital_cap_usd=1860.0, persist=False
+            )
+            assert eq1 == pytest.approx(1860.0, abs=1.0)
+            assert cash1 is not None and cash1 < 20.0  # ~0.5% cash buffer left
+
+            # Simulate -12% market drop on held positions while $100k account barely moves ($99,780)
+            for sym, pos in list(client._positions.items()):
+                client._positions[sym] = AlpacaPosition(
+                    sym, pos.qty, pos.market_value * 0.88, pos.avg_entry_price, pos.current_price * 0.88, -pos.market_value * 0.12
+                )
+            dropped_val = sum(p.market_value for p in client._positions.values())
+            eq_drop, _ = store.compute_tracked_equity(
+                account_equity=99_780.0, managed_pos_val=dropped_val, capital_cap_usd=1860.0, persist=False
+            )
+            assert eq_drop < 1860.0 * 0.90  # > 10% drawdown detected!
+            _, kd, dd = store.build_kill_switch(eq_drop)
+            assert dd >= 0.10
+            assert kd.state is KillState.REDUCED
+
+            # Next week: KillSwitch MUST rotate 100% into BIL despite $99.7k account equity
+            next_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+            rc2, plan2 = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=False, force=True, capital_cap_usd=1860.0, now_utc=next_mon
+            )
+            assert rc2 == 0
+            assert plan2 is not None
+            assert plan2.allocation.halted_to_cash is True
+            assert plan2.allocation.weights == {"BIL": pytest.approx(1.0)}
+        finally:
+            store.close()
+
+    def test_spread_guard_defers_and_retries_bounded_times(self, tmp_path):
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+
+        class WideSpreadClient(FakeAlpacaClient):
+            def __init__(self, *args, wide: bool = True, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.wide = wide
+
+            def get_latest_quotes(self, symbols, **kwargs):
+                now = datetime(2026, 8, 17, 13, 35, tzinfo=timezone.utc)
+                half = 0.0020 if self.wide else 0.0001  # 40 bps wide vs 2 bps normal
+                return {
+                    s: AlpacaQuote(s, bid=self._bars[s][-1].close * (1 - half), ask=self._bars[s][-1].close * (1 + half), timestamp=now)
+                    for s in symbols
+                }
+
+        client = WideSpreadClient(bars=bars, equity=1860.0, cash=1860.0, is_open=True, wide=True)
+        store = AlpacaStateStore(tmp_path / "spread.sqlite")
+        try:
+            # First 3 attempts with wide spreads defer with rc=6 and leave period incomplete
+            for attempt in range(MAX_SPREAD_RETRIES):
+                rc, _ = execute_rebalance_cycle(client, store, PRESETS["m3"], dry_run=False, now_utc=now_mon)
+                assert rc == 6
+                assert not store.has_completed_period(rebalance_period_key(as_of, "weekly"), "m3")
+                assert store.spread_retry_count(rebalance_period_key(as_of, "weekly"), "m3") == attempt + 1
+
+            # Once spreads tighten, retry fills cleanly and marks period completed
+            client.wide = False
+            rc_ok, _ = execute_rebalance_cycle(client, store, PRESETS["m3"], dry_run=False, now_utc=now_mon)
+            assert rc_ok == 0
+            assert store.has_completed_period(rebalance_period_key(as_of, "weekly"), "m3")
+            assert len(client.submitted) > 0
+        finally:
+            store.close()
+
+    def test_alerts_payload_and_noop_when_unconfigured(self, monkeypatch):
+        monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+        assert send_alert("Title", "Body") is False
+
+        d_bytes, d_hdr = _build_payload("https://discord.com/api/webhooks/123/secret", "T", "B", "info")
+        assert b'"content": "**T**\\nB"' in d_bytes
+        assert d_hdr["Content-Type"] == "application/json"
+
+        s_bytes, _ = _build_payload("https://hooks.slack.com/services/A/B/C", "T", "B", "info")
+        assert b'"text": "*T*\\nB"' in s_bytes
+
+        n_bytes, n_hdr = _build_payload("https://ntfy.sh/my-private-topic", "AlertTitle", "BodyText", "error")
+        assert n_bytes == b"BodyText"
+        assert n_hdr["Title"] == "AlertTitle"
+        assert n_hdr["Priority"] == "4"
