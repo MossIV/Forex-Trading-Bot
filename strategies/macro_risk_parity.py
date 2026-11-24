@@ -340,7 +340,7 @@ def build_rebalance_plan(
         pos = positions.get(sym)
         cur_val = pos.market_value if pos is not None else 0.0
         cur_qty = pos.qty if pos is not None else 0.0
-        cur_w = cur_val / budget_usd if budget_usd > 0 else 0.0
+        cur_w = cur_val / investable_usd if investable_usd > 0 else 0.0
         tgt_w = allocation.weights.get(sym, 0.0)
         tgt_val = investable_usd * tgt_w if tgt_w > 0 else 0.0
 

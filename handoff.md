@@ -3,7 +3,7 @@
 Read this before editing. `DECISIONS.md` is the authoritative record; this file is the short
 version — the decisions not to reopen, and the traps that have already caught someone.
 
-**Current state:** `main`, 1,055 tests passing, 77 decisions (D-001…D-077). The merged feature
+**Current state:** `main`, 1,057 tests passing, 77 decisions (D-001…D-077). The merged feature
 branches are **deleted and archived as tags** — `archive/chore-alignment-guard`,
 `archive/feat-risk-gate`, `archive/feat-cross-sectional`, `archive/feat-strategy-improvements`,
 `archive/feat-alpaca-macro-runner`, `archive/chore-repo-organise-and-launcher`,

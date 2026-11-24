@@ -182,8 +182,8 @@ def _wait_for_order_terminal(
     client: AlpacaClient,
     order: AlpacaOrder,
     *,
-    timeout_s: float = 60.0,
-    poll_s: float = 1.5,
+    timeout_s: float = 180.0,
+    poll_s: float = 2.0,
 ) -> AlpacaOrder:
     cur = order
     deadline = time.monotonic() + timeout_s
@@ -197,7 +197,7 @@ def _submit_idempotent(
     client: AlpacaClient,
     planned: PlannedOrder,
     *,
-    timeout_s: float = 60.0,
+    timeout_s: float = 180.0,
 ) -> AlpacaOrder:
     existing = client.get_order_by_client_id(planned.client_order_id)
     if existing is not None:
@@ -211,6 +211,48 @@ def _submit_idempotent(
         time_in_force="day",
     )
     return _wait_for_order_terminal(client, submitted, timeout_s=timeout_s)
+
+
+def reconcile_pending_orders(
+    client: AlpacaClient,
+    store: AlpacaStateStore,
+    capital_cap_usd: float | None,
+) -> int:
+    """Reconcile any previously timed-out non-terminal orders with Alpaca BEFORE computing equity.
+
+    Prevents virtual sleeve cash + filled positions from ever being double-counted if an order
+    timed out during polling and filled asynchronously between daemon ticks.
+    """
+    pending = store.unreconciled_orders()
+    reconciled = 0
+    for row in pending:
+        cid = str(row["client_order_id"])
+        order = client.get_order_by_client_id(cid)
+        if order is None or order.status not in TERMINAL_ORDER_STATUSES:
+            continue
+        slip = store.update_order_fill_terminal(
+            row_id=int(row["id"]),
+            side=order.side,
+            status=order.status,
+            filled_qty=order.filled_qty,
+            filled_avg_price=order.filled_avg_price,
+            quote_mid=row["quote_mid"],
+        )
+        if order.status == "filled" and capital_cap_usd is not None:
+            store.apply_sleeve_fill(
+                side=order.side,
+                filled_qty=order.filled_qty,
+                filled_avg_price=order.filled_avg_price,
+                client_order_id=cid,
+            )
+        slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
+        _emit(
+            f"  RECONCILED {order.side.upper():<4} {order.symbol:<4} cid={cid} "
+            f"status={order.status} filled={order.filled_qty:.6g} "
+            f"@ {order.filled_avg_price or 0.0:.4f} (slip={slip_s})"
+        )
+        reconciled += 1
+    return reconciled
 
 
 def format_blotter(
@@ -281,7 +323,7 @@ def execute_rebalance_cycle(
     force: bool = False,
     capital_cap_usd: float | None = None,
     feed: str = "iex",
-    fill_timeout_s: float = 60.0,
+    fill_timeout_s: float = 180.0,
     now_utc: datetime | None = None,
 ) -> tuple[int, RebalancePlan | None]:
     """Run one complete causal rebalance cycle (dry-run or live paper execution).
@@ -335,6 +377,10 @@ def execute_rebalance_cycle(
         )
         return 3, None
 
+    # Settle any previously timed-out orders into the sleeve cash ledger BEFORE computing equity
+    if not dry_run:
+        reconcile_pending_orders(client, store, capital_cap_usd)
+
     # Budget & KillSwitch equity calculation (uses persistent virtual sleeve ledger when capped)
     managed_pos_val = sum(
         p.market_value for s, p in positions.items() if s in cfg.all_symbols
@@ -367,10 +413,11 @@ def execute_rebalance_cycle(
     latest_trades = client.get_latest_trades(list(cfg.all_symbols), feed=feed)
     prices = _resolve_reference_prices(cfg.all_symbols, quotes, latest_trades, bars_by_sym)
 
+    investable_usd = budget_usd * (1.0 - cfg.buy_cash_buffer_fraction)
     current_weights = {
-        s: (positions[s].market_value / budget_usd)
+        s: (positions[s].market_value / investable_usd)
         for s in cfg.all_symbols
-        if s in positions and budget_usd > 0
+        if s in positions and investable_usd > 0
     }
     allocation = compute_target_allocation(
         bars_by_sym,
@@ -458,7 +505,10 @@ def execute_rebalance_cycle(
             )
             if res.status == "filled" and capital_cap_usd is not None:
                 sleeve_cash = store.apply_sleeve_fill(
-                    side="sell", filled_qty=res.filled_qty, filled_avg_price=res.filled_avg_price
+                    side="sell",
+                    filled_qty=res.filled_qty,
+                    filled_avg_price=res.filled_avg_price,
+                    client_order_id=planned.client_order_id,
                 )
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
             line = (
@@ -523,7 +573,10 @@ def execute_rebalance_cycle(
             )
             if res.status == "filled" and capital_cap_usd is not None:
                 sleeve_cash = store.apply_sleeve_fill(
-                    side="buy", filled_qty=res.filled_qty, filled_avg_price=res.filled_avg_price
+                    side="buy",
+                    filled_qty=res.filled_qty,
+                    filled_avg_price=res.filled_avg_price,
+                    client_order_id=adj.client_order_id,
                 )
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
             line = (
@@ -637,6 +690,7 @@ def print_status(
 
 
 def run_snapshot(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskParityConfig, capital_cap_usd: float | None) -> int:
+    reconcile_pending_orders(client, store, capital_cap_usd)
     account = client.get_account()
     positions = client.list_positions()
     managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
@@ -657,6 +711,37 @@ def run_snapshot(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskPa
         positions={s: round(p.market_value, 2) for s, p in positions.items() if s in cfg.all_symbols},
     )
     _emit(f"Snapshot saved ({ny_today}): eq=${tracked_eq:,.2f} peak=${pk:,.2f} DD={ks_dd:.2%} state={kd.state.value}")
+    return 0
+
+
+def run_repair_state(
+    client: AlpacaClient,
+    store: AlpacaStateStore,
+    cfg: MacroRiskParityConfig,
+    capital_cap_usd: float | None,
+) -> int:
+    """Reconcile any pending orders, recompute sleeve cash from unique fills, and repair inflated peak."""
+    reconcile_pending_orders(client, store, capital_cap_usd)
+    account = client.get_account()
+    positions = client.list_positions()
+    managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
+
+    # First recompute sleeve cash from unique fills so current_equity is exact before clamping peak
+    if capital_cap_usd is not None:
+        store.repair_state(current_equity_usd=account.equity, capital_cap_usd=capital_cap_usd)
+    tracked_eq, sleeve_cash = store.compute_tracked_equity(
+        account_equity=account.equity,
+        managed_pos_val=managed_val,
+        capital_cap_usd=capital_cap_usd,
+        persist=True,
+    )
+    res = store.repair_state(current_equity_usd=tracked_eq, capital_cap_usd=capital_cap_usd)
+    _, kd, ks_dd = store.build_kill_switch(tracked_eq)
+    print(
+        f"STATE REPAIRED | eq=${tracked_eq:,.2f}  sleeve_cash=${(sleeve_cash if sleeve_cash is not None else account.cash):,.2f}  "
+        f"old_peak=${(res['old_peak'] or 0.0):,.2f} -> new_peak=${res['new_peak']:,.2f}  "
+        f"DD={ks_dd:.2%}  KillSwitch={kd.state.value}"
+    )
     return 0
 
 
@@ -750,6 +835,7 @@ def run_daemon(
             # 3. Lightweight verbose heartbeat (zero overhead: fires every heartbeat_minutes)
             now_mono = time.monotonic()
             if hb_interval_s > 0.0 and (now_mono - last_hb_mono) >= hb_interval_s:
+                reconcile_pending_orders(client, store, capital_cap_usd)
                 account = client.get_account()
                 positions = client.list_positions()
                 managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
@@ -813,6 +899,7 @@ def main() -> int:
     mode.add_argument("--snapshot", action="store_true", help="record daily MTM equity snapshot only")
     mode.add_argument("--daemon", action="store_true", help="run 24/7 loop (daily 16:05 NY snapshot + weekly 09:35 NY rebalance)")
     mode.add_argument("--test-alert", action="store_true", help="send a test notification to ALERT_WEBHOOK_URL and exit")
+    mode.add_argument("--repair-state", action="store_true", help="reconcile pending fills, recompute sleeve cash, and repair inflated peak")
 
     parser.add_argument("--preset", choices=sorted(PRESETS.keys()), default="m3", help="m3=Weekly BIL 2%db (default), m1=Weekly SHY, m4=Bi-Weekly BIL")
     parser.add_argument("--capital-cap-usd", type=float, default=None, help="optional USD capital cap (e.g. 1860 to mirror 3,400 NZD on a $100k paper account)")
@@ -857,6 +944,8 @@ def main() -> int:
     ):
         if args.status:
             return print_status(client, store, cfg, args.capital_cap_usd)
+        if args.repair_state:
+            return run_repair_state(client, store, cfg, args.capital_cap_usd)
         if args.snapshot:
             return run_snapshot(client, store, cfg, args.capital_cap_usd)
         if args.daemon:
