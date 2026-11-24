@@ -437,3 +437,136 @@ class TestStateAndRunner:
         assert n_bytes == b"BodyText"
         assert n_hdr["Title"] == "AlertTitle"
         assert n_hdr["Priority"] == "4"
+
+    def test_slow_fill_timeout_does_not_double_count_peak_on_retry(self, tmp_path):
+        """Regression test for 2026-11-23 live paper run:
+        If Run #1 submits BUY orders that time out while status='new' and fill asynchronously
+        before Run #2 starts, Run #2 MUST reconcile pending fills BEFORE computing equity so
+        sleeve_cash + managed_positions are NEVER double-counted into a bogus 2x peak.
+        """
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+
+        class SlowFillClient(FakeAlpacaClient):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._pending_fills: dict[str, tuple[AlpacaOrder, AlpacaPosition, float]] = {}
+
+            def submit_market_order(self, *, symbol, side, client_order_id, notional_usd=None, qty=None, time_in_force="day"):
+                self.submitted.append({"symbol": symbol, "side": side, "cid": client_order_id, "notional": notional_usd, "qty": qty})
+                mid = self._bars[symbol][-1].close
+                sh = notional_usd / mid
+                pending_ord = AlpacaOrder(
+                    order_id=f"ord-{len(self.submitted)}",
+                    client_order_id=client_order_id,
+                    symbol=symbol,
+                    side=side,
+                    status="new",
+                    notional=notional_usd,
+                    qty=qty,
+                    filled_qty=0.0,
+                    filled_avg_price=None,
+                    submitted_at=now_mon,
+                    filled_at=None,
+                )
+                filled_ord = AlpacaOrder(
+                    order_id=pending_ord.order_id,
+                    client_order_id=client_order_id,
+                    symbol=symbol,
+                    side=side,
+                    status="filled",
+                    notional=notional_usd,
+                    qty=qty,
+                    filled_qty=sh,
+                    filled_avg_price=mid,
+                    submitted_at=now_mon,
+                    filled_at=now_mon,
+                )
+                pos = AlpacaPosition(symbol, sh, sh * mid, mid, mid, 0.0)
+                self._orders_by_cid[client_order_id] = pending_ord
+                self._pending_fills[client_order_id] = (filled_ord, pos, notional_usd)
+                return pending_ord
+
+            def complete_async_fills(self):
+                for cid, (filled_ord, pos, cost) in self._pending_fills.items():
+                    self._orders_by_cid[cid] = filled_ord
+                    self._positions[pos.symbol] = pos
+                    self._cash -= cost
+                self._pending_fills.clear()
+
+        client = SlowFillClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=True)
+        store = AlpacaStateStore(tmp_path / "slow.sqlite")
+        try:
+            # Run #1: submits orders, polling times out immediately (timeout=0) with status='new'
+            rc1, _ = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=False, capital_cap_usd=1860.0, fill_timeout_s=0.0, now_utc=now_mon
+            )
+            assert rc1 == 5  # partial_failure (non-terminal on timeout)
+            assert len(store.unreconciled_orders()) > 0
+
+            # Broker fills orders asynchronously between ticks
+            client.complete_async_fills()
+
+            # Run #2: MUST reconcile pending orders BEFORE computing equity -> ZERO double-counting!
+            rc2, _ = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=False, capital_cap_usd=1860.0, fill_timeout_s=0.0, now_utc=now_mon
+            )
+            assert rc2 == 0
+            assert store.unreconciled_orders() == []
+            # Peak MUST stay ~$1,860 (NEVER ~$3,710!)
+            peak = store.peak_equity_usd()
+            assert peak is not None and peak == pytest.approx(1860.0, abs=5.0)
+            managed_val = sum(p.market_value for p in client._positions.values())
+            eq_after, cash_after = store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=managed_val, capital_cap_usd=1860.0, persist=False
+            )
+            assert eq_after == pytest.approx(1860.0, abs=5.0)
+            assert cash_after is not None and cash_after < 20.0
+            _, kd, dd = store.build_kill_switch(eq_after)
+            assert dd < 0.01
+            assert kd.state is KillState.NORMAL
+
+            # Idempotency check: re-applying an already-applied cid must NOT double-debit cash
+            first_cid = client.submitted[0]["cid"]
+            cash_before = cash_after
+            cash_re = store.apply_sleeve_fill(side="buy", filled_qty=10.0, filled_avg_price=90.0, client_order_id=first_cid)
+            assert cash_re == pytest.approx(cash_before, abs=1e-6)
+        finally:
+            store.close()
+
+    def test_repair_state_clamps_poisoned_peak_and_recomputes_cash(self, tmp_path):
+        store = AlpacaStateStore(tmp_path / "repair.sqlite")
+        try:
+            store.compute_tracked_equity(account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True)
+            _, kd0, _ = store.build_kill_switch(3710.54)
+            store.record_snapshot(
+                ny_date=date(2026, 11, 23), equity_usd=3710.54, cash_usd=1860.0,
+                drawdown_pct=0.0, decision=kd0, positions={"BIL": 1202.82, "UUP": 649.05},
+            )
+            run_id = store.start_rebalance_run(
+                period_key="2026-W48", rebal_date=date(2026, 11, 23), as_of_date=date(2026, 11, 20),
+                preset="m3", dry_run=False, equity_usd=3710.54, peak_equity_usd=3710.54,
+                drawdown_pct=0.0, decision=kd0, target_weights={"BIL": 0.65, "UUP": 0.35},
+            )
+            store.record_order_fill(
+                run_id=run_id, client_order_id="cid-bil", broker_order_id="b1", symbol="BIL", side="buy",
+                requested_usd=1202.96, requested_qty=None, status="filled", filled_qty=13.13121,
+                filled_avg_price=91.61, quote_mid=91.605,
+            )
+            store.record_order_fill(
+                run_id=run_id, client_order_id="cid-uup", broker_order_id="b2", symbol="UUP", side="buy",
+                requested_usd=647.75, requested_qty=None, status="filled", filled_qty=21.79475,
+                filled_avg_price=29.72, quote_mid=29.715,
+            )
+            assert store.peak_equity_usd() == pytest.approx(3710.54)
+
+            res = store.repair_state(current_equity_usd=1861.18, capital_cap_usd=1860.0)
+            assert res["old_peak"] == pytest.approx(3710.54)
+            assert res["new_peak"] == pytest.approx(1861.18)
+            assert res["sleeve_cash_usd"] == pytest.approx(9.31, abs=0.02)
+            assert store.peak_equity_usd() == pytest.approx(1861.18)
+            _, kd_fixed, dd_fixed = store.build_kill_switch(1861.18)
+            assert dd_fixed == pytest.approx(0.0)
+            assert kd_fixed.state is KillState.NORMAL
+        finally:
+            store.close()

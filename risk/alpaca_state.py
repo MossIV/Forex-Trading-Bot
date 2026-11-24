@@ -109,6 +109,13 @@ class AlpacaStateStore:
                 value TEXT NOT NULL,
                 updated_utc TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS applied_sleeve_fills (
+                client_order_id TEXT PRIMARY KEY,
+                side TEXT NOT NULL,
+                notional_usd REAL NOT NULL,
+                applied_utc TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -173,19 +180,132 @@ class AlpacaStateStore:
         side: str,
         filled_qty: float,
         filled_avg_price: float | None,
+        client_order_id: str | None = None,
     ) -> float | None:
-        """Debit/credit the virtual sleeve cash ledger on a filled order (if sleeve cap is active)."""
+        """Idempotently debit/credit the virtual sleeve cash ledger on a filled order."""
         stored = self.get_kv("sleeve_cash_usd")
         if stored is None or filled_avg_price is None or filled_qty <= 0 or filled_avg_price <= 0:
             return float(stored) if stored is not None else None
+        if client_order_id:
+            seen = self._conn.execute(
+                "SELECT 1 FROM applied_sleeve_fills WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+            if seen is not None:
+                return float(stored)
         cash = float(stored)
         notional = float(filled_qty) * float(filled_avg_price)
         if side.lower() == "sell":
             cash += notional
         elif side.lower() == "buy":
             cash = max(0.0, cash - notional)
+        if client_order_id:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO applied_sleeve_fills (client_order_id, side, notional_usd, applied_utc)
+                VALUES (?, ?, ?, ?)
+                """,
+                (client_order_id, side.lower(), notional, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
         self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
         return cash
+
+    def unreconciled_orders(self) -> list[dict[str, Any]]:
+        """Return latest order_fills rows whose client_order_id is still non-terminal."""
+        rows = self._conn.execute(
+            """
+            SELECT f.*
+            FROM order_fills f
+            INNER JOIN (
+                SELECT client_order_id, MAX(id) AS max_id
+                FROM order_fills
+                GROUP BY client_order_id
+            ) latest ON f.id = latest.max_id
+            WHERE f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+            ORDER BY f.id ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_order_fill_terminal(
+        self,
+        *,
+        row_id: int,
+        side: str,
+        status: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+        quote_mid: float | None,
+    ) -> float | None:
+        """Update a previously non-terminal order_fills row once broker confirms terminal status."""
+        slip_bps: float | None = None
+        if filled_avg_price is not None and quote_mid is not None and quote_mid > 0:
+            sign = 1.0 if side.lower() == "buy" else -1.0
+            slip_bps = sign * ((filled_avg_price - quote_mid) / quote_mid) * 10_000.0
+        self._conn.execute(
+            """
+            UPDATE order_fills
+            SET status = ?, filled_qty = ?, filled_avg_price = ?, slippage_bps = ?
+            WHERE id = ?
+            """,
+            (status.lower(), float(filled_qty), filled_avg_price, slip_bps, int(row_id)),
+        )
+        self._conn.commit()
+        return slip_bps
+
+    def repair_state(
+        self,
+        *,
+        current_equity_usd: float,
+        capital_cap_usd: float | None = None,
+    ) -> dict[str, Any]:
+        """Repair poisoned high-water mark & verify sleeve cash from unique filled orders."""
+        old_peak = self.peak_equity_usd()
+        recomputed_cash: float | None = None
+        if capital_cap_usd is not None:
+            init_cap = float(self.get_kv("sleeve_initial_cap_usd") or capital_cap_usd)
+            rows = self._conn.execute(
+                """
+                SELECT client_order_id, side, MAX(filled_qty) AS fq, MAX(filled_avg_price) AS fp
+                FROM order_fills
+                WHERE status = 'filled' AND filled_qty > 0 AND filled_avg_price IS NOT NULL
+                GROUP BY client_order_id, side
+                """
+            ).fetchall()
+            cash = init_cap
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            for r in rows:
+                notional = float(r["fq"]) * float(r["fp"])
+                if str(r["side"]).lower() == "sell":
+                    cash += notional
+                elif str(r["side"]).lower() == "buy":
+                    cash = max(0.0, cash - notional)
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO applied_sleeve_fills (client_order_id, side, notional_usd, applied_utc)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (str(r["client_order_id"]), str(r["side"]).lower(), notional, now_iso),
+                )
+            recomputed_cash = cash
+            self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
+
+        # Clamp any inflated historical peak_equity_usd snapshots down to current true equity
+        self._conn.execute(
+            "UPDATE equity_snapshots SET peak_equity_usd = ? WHERE peak_equity_usd > ?",
+            (float(current_equity_usd), float(current_equity_usd)),
+        )
+        self._conn.execute(
+            "UPDATE rebalance_runs SET peak_equity_usd = ? WHERE peak_equity_usd > ?",
+            (float(current_equity_usd), float(current_equity_usd)),
+        )
+        self._conn.commit()
+        new_peak = self.peak_equity_usd() or float(current_equity_usd)
+        return {
+            "old_peak": old_peak,
+            "new_peak": new_peak,
+            "sleeve_cash_usd": recomputed_cash,
+        }
 
     def peak_equity_usd(self) -> float | None:
         row = self._conn.execute(

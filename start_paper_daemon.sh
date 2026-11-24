@@ -7,6 +7,7 @@
 #   ./start_paper_daemon.sh              # Start 24/7 background paper daemon (M3, $1,860 cap, 15m verbose heartbeat)
 #   ./start_paper_daemon.sh --check      # Preflight check (OS/arch, Python >= 3.11, tzdata, SSL, .env, Alpaca clock)
 #   ./start_paper_daemon.sh --test-alert # Send a test push notification to ALERT_WEBHOOK_URL (.env)
+#   ./start_paper_daemon.sh --repair     # Reconcile fills, verify sleeve cash, and repair inflated peak
 #   ./start_paper_daemon.sh --fg         # Run in foreground (tmux / screen / Docker / systemd)
 #   ./start_paper_daemon.sh --status     # Check daemon PID + live Alpaca portfolio / KillSwitch / slippage
 #   ./start_paper_daemon.sh --logs       # Follow live rotating log (logs/alpaca_macro_rp.log)
@@ -267,6 +268,16 @@ case "$ACTION" in
         py="$(resolve_python)"
         verify_runtime "$py"
         exec "$py" "$RUNNER" --test-alert --preset "$PRESET"
+        ;;
+    --repair|--repair-state)
+        check_env
+        py="$(resolve_python)"
+        verify_runtime "$py"
+        REPAIR_ARGS=("--repair-state" "--preset" "$PRESET" "--state" "$STATE_FILE")
+        if [[ "$CAPITAL_CAP_USD" != "none" && -n "$CAPITAL_CAP_USD" ]]; then
+            REPAIR_ARGS+=("--capital-cap-usd" "$CAPITAL_CAP_USD")
+        fi
+        exec "$py" "$RUNNER" "${REPAIR_ARGS[@]}"
         ;;
     --dry-run)
         check_env
