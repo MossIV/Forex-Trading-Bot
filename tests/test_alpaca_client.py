@@ -1,7 +1,7 @@
 """Unit tests for AlpacaClient paper-only safety lock, parsing, and quote math."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -61,3 +61,30 @@ class TestParsingAndQuotes:
         with pytest.raises(ValueError, match="exactly one"):
             c.submit_market_order(symbol="SPY", side="buy", client_order_id="cid-1", notional_usd=10.0, qty=1.0)
         c.close()
+
+    def test_list_dividend_activities_parses_and_paginates(self):
+        c = AlpacaClient("k", "s")
+        calls = []
+
+        def fake_req(host, method, path, *, params=None, json_body=None):
+            calls.append((path, dict(params or {})))
+            if "page_token" not in (params or {}):
+                return [
+                    {"id": "act-1", "symbol": "bil", "date": "2026-12-01", "net_amount": "4.20", "qty": "13.13", "per_share_amount": "0.32"},
+                    {"id": "act-2", "symbol": "SPY", "date": "2026-12-18", "net_amount": "2.15"},
+                ]
+            return []
+
+        c._request = fake_req  # type: ignore[method-assign]
+        divs = c.list_dividend_activities(after_date=date(2026, 11, 23), page_size=2)
+        c.close()
+
+        assert len(divs) == 2
+        assert divs[0].activity_id == "act-1"
+        assert divs[0].symbol == "BIL"
+        assert divs[0].pay_date == date(2026, 12, 1)
+        assert divs[0].net_amount == pytest.approx(4.20)
+        assert divs[1].symbol == "SPY"
+        assert len(calls) == 2
+        assert calls[0][0] == "/v2/account/activities/DIV"
+        assert calls[1][1]["page_token"] == "act-2"

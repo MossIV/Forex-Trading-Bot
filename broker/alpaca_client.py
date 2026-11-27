@@ -22,7 +22,7 @@ import os
 import time
 import urllib.parse
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Mapping
 
 from core.contracts import Candle, Timeframe
@@ -43,6 +43,7 @@ __all__ = [
     "AlpacaPosition",
     "AlpacaQuote",
     "AlpacaOrder",
+    "AlpacaDividend",
     "AlpacaClient",
 ]
 
@@ -132,6 +133,16 @@ class AlpacaOrder:
     filled_avg_price: float | None
     submitted_at: datetime | None
     filled_at: datetime | None
+
+
+@dataclass(frozen=True)
+class AlpacaDividend:
+    activity_id: str
+    symbol: str
+    pay_date: date
+    net_amount: float
+    qty: float | None = None
+    per_share_amount: float | None = None
 
 
 def _parse_ts(raw: str | None) -> datetime | None:
@@ -416,6 +427,57 @@ class AlpacaClient:
 
     def cancel_order(self, order_id: str) -> None:
         self._request(self.trading_host, "DELETE", f"/v2/orders/{order_id}")
+
+    def list_dividend_activities(
+        self,
+        *,
+        after_date: date | None = None,
+        page_size: int = 100,
+    ) -> list[AlpacaDividend]:
+        """Fetch cash dividend account activities (``GET /v2/account/activities/DIV``)."""
+        params: dict[str, str] = {
+            "direction": "asc",
+            "page_size": str(max(1, min(100, int(page_size)))),
+        }
+        if after_date is not None:
+            params["after"] = after_date.isoformat()
+
+        out: list[AlpacaDividend] = []
+        seen_tokens: set[str] = set()
+        while True:
+            rows = self._request(
+                self.trading_host,
+                "GET",
+                "/v2/account/activities/DIV",
+                params=params,
+            )
+            if not rows:
+                break
+            for d in rows:
+                sym = str(d.get("symbol") or "").upper()
+                act_id = str(d.get("id") or "").strip()
+                raw_date = str(d.get("date") or "").strip()[:10]
+                net_amt = _float_or_none(d.get("net_amount"))
+                if not sym or not act_id or not raw_date or net_amt is None:
+                    continue
+                out.append(
+                    AlpacaDividend(
+                        activity_id=act_id,
+                        symbol=sym,
+                        pay_date=date.fromisoformat(raw_date),
+                        net_amount=float(net_amt),
+                        qty=_float_or_none(d.get("qty")),
+                        per_share_amount=_float_or_none(d.get("per_share_amount")),
+                    )
+                )
+            if len(rows) < int(params["page_size"]):
+                break
+            last_id = str(rows[-1].get("id") or "").strip()
+            if not last_id or last_id in seen_tokens:
+                break
+            seen_tokens.add(last_id)
+            params["page_token"] = last_id
+        return out
 
     @staticmethod
     def _parse_order(d: Mapping[str, Any]) -> AlpacaOrder:

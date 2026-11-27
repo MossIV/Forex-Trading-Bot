@@ -15,12 +15,16 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from risk.killswitch import KillDecision, KillSwitch, KillSwitchConfig
+from risk.killswitch import KillDecision, KillState, KillSwitch, KillSwitchConfig
 
 DEFAULT_ALPACA_STATE_PATH = Path("state/alpaca_macro_rp.sqlite")
+# D-010 thresholds (5% caution / 10% soft / 15% hard / 2% recovery margin) with weekly-cadence
+# hard-halt cooldown (4 rebalance periods ~= 1 month instead of 20 intraday FX trades).
+ALPACA_KILLSWITCH_CONFIG = KillSwitchConfig(cooldown_trades=4)
 
 __all__ = [
     "DEFAULT_ALPACA_STATE_PATH",
+    "ALPACA_KILLSWITCH_CONFIG",
     "AlpacaStateStore",
     "rebalance_period_key",
 ]
@@ -116,6 +120,14 @@ class AlpacaStateStore:
                 notional_usd REAL NOT NULL,
                 applied_utc TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS applied_sleeve_dividends (
+                activity_id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                pay_date TEXT NOT NULL,
+                net_amount_usd REAL NOT NULL,
+                applied_utc TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -170,9 +182,73 @@ class AlpacaStateStore:
             if persist:
                 self.set_kv("sleeve_cash_usd", f"{sleeve_cash:.6f}")
                 self.set_kv("sleeve_initial_cap_usd", f"{float(capital_cap_usd):.6f}")
+                if self.get_kv("sleeve_initialized_date") is None:
+                    self.set_kv("sleeve_initialized_date", datetime.now(timezone.utc).date().isoformat())
 
         sleeve_equity = min(float(account_equity), sleeve_cash + float(managed_pos_val))
         return sleeve_equity, sleeve_cash
+
+    def sleeve_start_date(self) -> date | None:
+        """Return the UTC date on which the virtual sleeve cap was first initialized."""
+        raw = self.get_kv("sleeve_initialized_date")
+        if raw:
+            return date.fromisoformat(raw[:10])
+        row = self._conn.execute(
+            "SELECT MIN(rebal_date) AS first_d FROM rebalance_runs WHERE dry_run = 0"
+        ).fetchone()
+        if row is not None and row["first_d"]:
+            return date.fromisoformat(str(row["first_d"])[:10])
+        row2 = self._conn.execute(
+            "SELECT updated_utc FROM kv_state WHERE key = 'sleeve_cash_usd'"
+        ).fetchone()
+        if row2 is not None and row2["updated_utc"]:
+            return date.fromisoformat(str(row2["updated_utc"])[:10])
+        return None
+
+    def apply_sleeve_dividend(
+        self,
+        *,
+        activity_id: str,
+        symbol: str,
+        pay_date: date,
+        net_amount_usd: float,
+    ) -> float | None:
+        """Idempotently credit a cash ETF dividend to the virtual sleeve cash ledger.
+
+        Returns the updated ``sleeve_cash_usd`` when newly credited, or ``None`` if the
+        dividend was already applied, non-positive, or sleeve-cap tracking is inactive.
+        """
+        stored = self.get_kv("sleeve_cash_usd")
+        if stored is None or net_amount_usd <= 0 or not activity_id:
+            return None
+        seen = self._conn.execute(
+            "SELECT 1 FROM applied_sleeve_dividends WHERE activity_id = ?",
+            (activity_id,),
+        ).fetchone()
+        if seen is not None:
+            return None
+        cash = float(stored) + float(net_amount_usd)
+        self._conn.execute(
+            """
+            INSERT INTO applied_sleeve_dividends (activity_id, symbol, pay_date, net_amount_usd, applied_utc)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                activity_id,
+                symbol.upper(),
+                pay_date.isoformat(),
+                float(net_amount_usd),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            ),
+        )
+        self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
+        return cash
+
+    def total_sleeve_dividends_usd(self) -> float:
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(net_amount_usd), 0.0) AS tot FROM applied_sleeve_dividends"
+        ).fetchone()
+        return float(row["tot"]) if row is not None else 0.0
 
     def apply_sleeve_fill(
         self,
@@ -287,6 +363,7 @@ class AlpacaStateStore:
                     """,
                     (str(r["client_order_id"]), str(r["side"]).lower(), notional, now_iso),
                 )
+            cash += self.total_sleeve_dividends_usd()
             recomputed_cash = cash
             self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
 
@@ -301,6 +378,11 @@ class AlpacaStateStore:
         )
         self._conn.commit()
         new_peak = self.peak_equity_usd() or float(current_equity_usd)
+        repaired_dd = (new_peak - float(current_equity_usd)) / new_peak if new_peak > 0 else 0.0
+        if repaired_dd < ALPACA_KILLSWITCH_CONFIG.caution_drawdown:
+            self.set_kv("ks_halted_at_drawdown", "")
+            self.set_kv("ks_reduced_at_drawdown", "")
+            self.set_kv("ks_periods_since_halt", "0")
         return {
             "old_peak": old_peak,
             "new_peak": new_peak,
@@ -318,13 +400,76 @@ class AlpacaStateStore:
         self,
         current_equity_usd: float,
         config: KillSwitchConfig | None = None,
+        *,
+        advance_period: bool = False,
+        persist: bool = False,
     ) -> tuple[KillSwitch, KillDecision, float]:
-        """Reconstruct a D-010 KillSwitch anchored at the persisted all-time high-water mark."""
+        """Reconstruct a D-010 KillSwitch with persisted peak, hysteresis, and cooldown.
+
+        * Hard halt (``>= 15%``): latches ``ks_halted_at_drawdown``; re-arms only when drawdown
+          recovers by ``recovery_margin`` (2%) AND ``cooldown_trades`` weekly rebalance periods
+          (default 4) have elapsed.
+        * Soft halt (``>= 10%`` ``REDUCED``): latches ``ks_reduced_at_drawdown``; stays
+          ``REDUCED`` (100% ``BIL``/``SHY``) until drawdown recovers by ``recovery_margin``
+          (e.g. ``10.1% -> < 8.1%``), eliminating oscillation on the 10% boundary.
+        * Pass ``advance_period=True`` ONLY on scheduled rebalance evaluations (never on 15m
+          heartbeats or ``--status`` reads), and ``persist=True`` on rebalance/EOD snapshots.
+        """
+        cfg = config or ALPACA_KILLSWITCH_CONFIG
         stored_peak = self.peak_equity_usd()
         hwm = max(current_equity_usd, stored_peak) if stored_peak is not None else current_equity_usd
-        ks = KillSwitch(config or KillSwitchConfig(), initial_equity=hwm)
-        decision = ks.evaluate(current_equity_usd)
+        ks = KillSwitch(cfg, initial_equity=hwm)
+
+        raw_halted = (self.get_kv("ks_halted_at_drawdown") or "").strip()
+        raw_reduced = (self.get_kv("ks_reduced_at_drawdown") or "").strip()
+        raw_periods = (self.get_kv("ks_periods_since_halt") or "0").strip()
+
+        halted_at = float(raw_halted) if raw_halted else None
+        reduced_at = float(raw_reduced) if raw_reduced else None
+        periods_since_halt = int(raw_periods) if raw_periods else 0
+
         dd = ks.drawdown(current_equity_usd)
+
+        if halted_at is not None:
+            ks.halted_at_drawdown = halted_at
+            # KillSwitch.evaluate() always increments trades_since_halt by 1 when halted;
+            # subtract 1 when advance_period=False so read-only checks never burn cooldown.
+            ks.trades_since_halt = periods_since_halt if advance_period else (periods_since_halt - 1)
+            decision = ks.evaluate(current_equity_usd)
+            new_halted = ks.halted_at_drawdown
+            new_periods = ks.trades_since_halt if advance_period else periods_since_halt
+            # If hard halt just cleared, still respect soft-halt tier if dd >= reduced_drawdown
+            new_reduced = dd if (new_halted is None and dd >= cfg.reduced_drawdown) else None
+        else:
+            decision = ks.evaluate(current_equity_usd)
+            new_halted = ks.halted_at_drawdown
+            new_periods = 0
+            if new_halted is not None:
+                new_reduced = None
+            elif dd >= cfg.reduced_drawdown:
+                # Latch the initial trigger drawdown (keep existing trigger if already latched)
+                new_reduced = reduced_at if reduced_at is not None else dd
+            elif reduced_at is not None:
+                rearm_level = reduced_at - cfg.recovery_margin
+                if dd < rearm_level:
+                    new_reduced = None
+                else:
+                    new_reduced = reduced_at
+                    decision = KillDecision(
+                        KillState.REDUCED,
+                        cfg.reduced_size_factor,
+                        False,
+                        False,
+                        f"soft-halt hysteresis active: drawdown {dd:.2%} has not recovered below {rearm_level:.2%}",
+                    )
+            else:
+                new_reduced = None
+
+        if persist:
+            self.set_kv("ks_halted_at_drawdown", f"{new_halted:.6f}" if new_halted is not None else "")
+            self.set_kv("ks_reduced_at_drawdown", f"{new_reduced:.6f}" if new_reduced is not None else "")
+            self.set_kv("ks_periods_since_halt", str(int(new_periods)))
+
         return ks, decision, dd
 
     def record_snapshot(
@@ -381,6 +526,50 @@ class AlpacaStateStore:
             (period_key, preset),
         ).fetchone()
         return int(row["n"]) if row is not None else 0
+
+    def next_order_tag(self, period_key: str, preset: str) -> str:
+        """Compute deterministic order_tag for the next rebalance pass in this period.
+
+        Increments past prior ``deferred_spread`` and ``completed*`` runs so two-pass spread
+        retries and ``--force`` re-runs get fresh ``client_order_id``s, while ``partial_failure``
+        timeout retries intentionally keep the same tag so ``_submit_idempotent`` never double-orders.
+        """
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM rebalance_runs
+            WHERE period_key = ? AND preset = ? AND dry_run = 0
+              AND status IN ('deferred_spread', 'completed', 'completed_partial_spread')
+            """,
+            (period_key, preset),
+        ).fetchone()
+        prior = int(row["n"]) if row is not None else 0
+        return f"v{prior + 1}"
+
+    def record_safety_block(self, period_key: str, preset: str) -> int:
+        """Persist a safety-block failure (rc=3) for daemon retry-cap accounting."""
+        key = f"safety_block_count:{period_key}:{preset}"
+        count = int(self.get_kv(key) or "0") + 1
+        self.set_kv(key, str(count))
+        return count
+
+    def failure_retry_count(self, period_key: str, preset: str) -> int:
+        """Total persisted rc=5 (partial_failure) + rc=3 (safety_block) failures for this period."""
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS n FROM rebalance_runs
+            WHERE period_key = ? AND preset = ? AND dry_run = 0 AND status = 'partial_failure'
+            """,
+            (period_key, preset),
+        ).fetchone()
+        partial_n = int(row["n"]) if row is not None else 0
+        safety_n = int(self.get_kv(f"safety_block_count:{period_key}:{preset}") or "0")
+        return partial_n + safety_n
+
+    def period_error_alert_sent(self, period_key: str, preset: str) -> bool:
+        return self.get_kv(f"error_pause_alerted:{period_key}:{preset}") == "1"
+
+    def mark_period_error_alert_sent(self, period_key: str, preset: str) -> None:
+        self.set_kv(f"error_pause_alerted:{period_key}:{preset}", "1")
 
     def start_rebalance_run(
         self,

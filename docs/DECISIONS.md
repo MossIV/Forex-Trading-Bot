@@ -5111,6 +5111,35 @@ Measured what a New Zealand retail investor funding Alpaca with `3,400 NZD` actu
 2. **Bounded spread-guard retry:** When an order is skipped by the `25 bps` live NBBO spread guard, the run finishes as `deferred_spread` (`rc=6`) instead of marking the week complete, and the daemon retries after a 15-minute cooldown (capped at `MAX_SPREAD_RETRIES = 3`, finalizing as `completed_partial_spread`).
 3. **Zero-dependency webhook alerts (`core/alerts.py`):** Optional `ALERT_WEBHOOK_URL` in `.env` (Discord, Slack, or `ntfy.sh` via stdlib `urllib`, zero pip deps, URL/token redacted on errors) notifies on weekly fills + slippage, KillSwitch transitions, and rate-limited daemon errors (`./start_paper_daemon.sh --test-alert`).
 
+---
+
+## D-078 — Post-Audit Paper Runner Remediation (Dividends, KillSwitch Persistence, `order_tag` Retries, Daemon Error Backoff)
+
+**Date:** 2026-11-27
+**Status:** Accepted — All 4 audit bugs fixed, unit-tested (5 new regression tests, 1,062 total passing), live `/v2/account/activities/DIV` endpoint verified, zero third-party runner deps preserved.
+
+### Fixes Implemented
+
+1. **Virtual Sleeve Cash Dividend Reconciliation (Bug 1 — `broker/alpaca_client.py`, `risk/alpaca_state.py`, `scripts/alpaca_macro_runner.py`):**
+   - Added `AlpacaClient.list_dividend_activities(after_date=...)` (`GET /v2/account/activities/DIV`, paginated, verified live against `paper-api.alpaca.markets`).
+   - Added idempotent `applied_sleeve_dividends` table + `apply_sleeve_dividend()` + `sleeve_start_date()` in `AlpacaStateStore` so monthly ETF cash dividends (`BIL`, `SHY`, `SPY`, `TLT`, `DBC`) credit `sleeve_cash_usd` exactly once and survive `--repair-state`, preventing `~3.5–4.5%/yr` phantom understatement and false ex-dividend drawdowns when `--capital-cap-usd` is active.
+   - Reconciled automatically before every rebalance, daily EOD snapshot, `--repair-state`, and hourly in daemon heartbeats.
+2. **Persisted KillSwitch Hysteresis & Weekly Cooldown (Bug 2 — `risk/alpaca_state.py`, `scripts/alpaca_macro_runner.py`):**
+   - Persisted `ks_halted_at_drawdown` (`>= 15%` hard halt), `ks_reduced_at_drawdown` (`>= 10%` soft halt), and `ks_periods_since_halt` in `kv_state`.
+   - Configured `ALPACA_KILLSWITCH_CONFIG = KillSwitchConfig(cooldown_trades=4)` (4 weekly rebalance periods ≈ 1 month cooldown on hard halt; `2%` recovery margin on both soft and hard halts).
+   - `advance_period=True` is passed **only** on scheduled rebalance cycles (never on 15m heartbeats or `--status` reads), eliminating `10.05% -> 9.95%` boundary oscillation across restarts.
+3. **Dynamic `order_tag` Across Two-Pass Spread Retries & Forced Runs (Bug 3 — `risk/alpaca_state.py`, `scripts/alpaca_macro_runner.py`):**
+   - Added `AlpacaStateStore.next_order_tag(period_key, preset)` returning `v{1 + prior_deferred_or_completed}` and passed it into `build_rebalance_plan(order_tag=...)`.
+   - Follow-up legs after a `deferred_spread` pass or `--force` run get fresh `-v2`/`-v3` `client_order_id`s instead of colliding on `-v1`, while `partial_failure` timeout retries intentionally retain the same tag so `_submit_idempotent` still prevents double-ordering.
+4. **Daemon Error Backoff & Persisted Retry Cap for `rc=3` / `rc=5` (Bug 4 — `risk/alpaca_state.py`, `scripts/alpaca_macro_runner.py`):**
+   - Applied 15-minute backoff (`ERROR_RETRY_COOLDOWN_S`) and persisted per-period cap (`MAX_ERROR_RETRIES = 3`, tracking `partial_failure` rows + `safety_block_count`) to `rc in (3, 5)` so failures never tight-loop every 60 seconds during market hours.
+   - Emits a single high-priority webhook alert once the retry cap is exhausted and pauses automatic retries for that period until next week or manual `--force`.
+
+### Open Live-Readiness Items Tracked (Before Any Real Capital)
+- Confirm Alpaca's live policy for NZ non-US accounts holding **PTP ETFs** (`DBC`, `UUP`, IRS Section 1446(f) 10% gross withholding) and benchmark corporate alternatives (`PDBC`) if restricted.
+- Monitor IEX vs. SIP spread-deferral rate on `DBC`/`UUP` and verify T+1 cash-account settlement rules during the 2–3 month paper run.
+
+
 
 
 
