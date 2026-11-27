@@ -9,6 +9,7 @@ from broker.alpaca_client import (
     AlpacaAccount,
     AlpacaAsset,
     AlpacaClock,
+    AlpacaDividend,
     AlpacaOrder,
     AlpacaPosition,
     AlpacaQuote,
@@ -18,10 +19,13 @@ from core.env import load_env
 from risk.alpaca_state import AlpacaStateStore, rebalance_period_key
 from risk.killswitch import KillState
 from scripts.alpaca_macro_runner import (
+    MAX_ERROR_RETRIES,
     MAX_SPREAD_RETRIES,
     execute_rebalance_cycle,
     format_heartbeat,
     last_completed_trading_day,
+    reconcile_sleeve_dividends,
+    run_daemon,
     setup_logging,
 )
 from strategies.macro_risk_parity import PRESETS
@@ -40,6 +44,7 @@ class FakeAlpacaClient:
         positions: dict[str, AlpacaPosition] | None = None,
         is_open: bool = True,
         open_orders: list[AlpacaOrder] | None = None,
+        dividends: list[AlpacaDividend] | None = None,
         slip_bps: float = 1.5,
     ) -> None:
         self.is_paper = True
@@ -49,6 +54,7 @@ class FakeAlpacaClient:
         self._positions = dict(positions or {})
         self._is_open = is_open
         self._open_orders = list(open_orders or [])
+        self._dividends = list(dividends or [])
         self._slip_bps = slip_bps
         self.submitted: list[dict] = []
         self._orders_by_cid: dict[str, AlpacaOrder] = {}
@@ -68,6 +74,9 @@ class FakeAlpacaClient:
 
     def list_open_orders(self) -> list[AlpacaOrder]:
         return list(self._open_orders)
+
+    def list_dividend_activities(self, *, after_date=None, page_size=100) -> list[AlpacaDividend]:
+        return [d for d in self._dividends if after_date is None or d.pay_date >= after_date]
 
     def get_daily_bars(self, symbols, **kwargs):
         return {s: self._bars[s] for s in symbols}
@@ -568,5 +577,156 @@ class TestStateAndRunner:
             _, kd_fixed, dd_fixed = store.build_kill_switch(1861.18)
             assert dd_fixed == pytest.approx(0.0)
             assert kd_fixed.state is KillState.NORMAL
+        finally:
+            store.close()
+
+    def test_virtual_sleeve_dividend_credits_once_and_prevents_ex_div_phantom_dd(self, tmp_path):
+        """Bug 1 regression: BIL cash dividends must credit sleeve_cash_usd idempotently."""
+        bars, as_of = _fixture_universe()
+        bil_px = bars["BIL"][-1].close
+        div_amt = 4.20
+        pos_before = {"BIL": AlpacaPosition("BIL", 1200.0 / bil_px, 1200.0, bil_px, bil_px, 0.0)}
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=98_800.0, positions=pos_before, is_open=True)
+        store = AlpacaStateStore(tmp_path / "div.sqlite")
+        try:
+            # Initialize $1,860 sleeve: $1,200 BIL + $660 virtual cash
+            eq0, cash0 = store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=1200.0, capital_cap_usd=1860.0, persist=True
+            )
+            assert eq0 == pytest.approx(1860.0)
+            assert cash0 == pytest.approx(660.0)
+            start_d = store.sleeve_start_date()
+            assert start_d is not None
+
+            # Ex-dividend day: BIL drops -$4.20, Alpaca posts DIV +$4.20 (+ unrelated AAPL dividend ignored)
+            client._dividends = [
+                AlpacaDividend("div-bil-01", "BIL", start_d, div_amt),
+                AlpacaDividend("div-aapl-01", "AAPL", start_d, 15.00),
+            ]
+            credited1 = reconcile_sleeve_dividends(client, store, PRESETS["m3"], 1860.0)
+            assert credited1 == pytest.approx(div_amt)
+            # Duplicate reconciliation is strictly idempotent (zero double-credit)
+            credited2 = reconcile_sleeve_dividends(client, store, PRESETS["m3"], 1860.0)
+            assert credited2 == 0.0
+
+            eq1, cash1 = store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=1200.0 - div_amt, capital_cap_usd=1860.0, persist=False
+            )
+            assert cash1 == pytest.approx(660.0 + div_amt)
+            assert eq1 == pytest.approx(1860.0)  # zero phantom ex-div drawdown!
+
+            # repair_state preserves credited dividends
+            rep = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
+            assert rep["sleeve_cash_usd"] == pytest.approx(1860.0 + div_amt)
+        finally:
+            store.close()
+
+    def test_killswitch_soft_and_hard_halt_hysteresis_persists_across_restarts(self, tmp_path):
+        """Bug 2 regression: REDUCED (10%) and HALTED (15%) hysteresis/cooldown must survive restarts."""
+        db = tmp_path / "ks_persist.sqlite"
+        # 1. Seed $2,000 peak and trigger 10.1% soft halt (REDUCED)
+        with AlpacaStateStore(db) as s1:
+            _, kd0, dd0 = s1.build_kill_switch(2000.0, persist=True)
+            s1.record_snapshot(
+                ny_date=date(2026, 11, 20), equity_usd=2000.0, cash_usd=2000.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            _, kd_red, dd_red = s1.build_kill_switch(1798.0, advance_period=True, persist=True)  # 10.1% DD
+            assert dd_red == pytest.approx(0.101, abs=1e-4)
+            assert kd_red.state is KillState.REDUCED
+
+        # 2. Fresh store instance (simulated restart): tick up to 9.9% DD -> MUST stay REDUCED!
+        with AlpacaStateStore(db) as s2:
+            _, kd_still, _ = s2.build_kill_switch(1802.0, advance_period=False, persist=False)  # 9.9% DD
+            assert kd_still.state is KillState.REDUCED
+            # Recover below 10.1% - 2.0% = 8.1% (e.g. 7.9% DD = $1,842) -> re-arms to CAUTION
+            _, kd_rec, _ = s2.build_kill_switch(1842.0, advance_period=True, persist=True)
+            assert kd_rec.state is KillState.CAUTION
+
+            # 3. Now hit 15.5% hard halt ($1,690)
+            _, kd_halt, _ = s2.build_kill_switch(1690.0, advance_period=True, persist=True)
+            assert kd_halt.state is KillState.HALTED
+
+        # 4. Fresh store instance: heartbeats (advance_period=False) must NOT burn cooldown
+        with AlpacaStateStore(db) as s3:
+            for _ in range(10):
+                _, kd_hb, _ = s3.build_kill_switch(1760.0, advance_period=False, persist=False)  # 12% DD (< 13.5%)
+                assert kd_hb.state is KillState.HALTED
+            # First 3 weekly rebalance periods stay HALTED; 4th period un-halts cleanly
+            for _ in range(3):
+                _, kd_wait, _ = s3.build_kill_switch(1760.0, advance_period=True, persist=True)
+                assert kd_wait.state is KillState.HALTED
+            _, kd_unhalt, _ = s3.build_kill_switch(1760.0, advance_period=True, persist=True)
+            assert kd_unhalt.state is KillState.REDUCED  # 12% DD -> still in soft-halt tier, no longer HALTED!
+
+    def test_two_pass_spread_retry_uses_v2_tag_for_followup_orders(self, tmp_path):
+        """Bug 3 regression: pass 2 after deferred_spread must use v2 client_order_id so follow-up legs submit."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+
+        class SelectiveSpreadClient(FakeAlpacaClient):
+            def __init__(self, *args, wide_syms: set[str], **kwargs):
+                super().__init__(*args, **kwargs)
+                self.wide_syms = set(wide_syms)
+
+            def get_latest_quotes(self, symbols, **kwargs):
+                now = datetime(2026, 8, 17, 13, 35, tzinfo=timezone.utc)
+                out = {}
+                for s in symbols:
+                    half = 0.0020 if s in self.wide_syms else 0.0001
+                    px = self._bars[s][-1].close
+                    out[s] = AlpacaQuote(s, bid=px * (1 - half), ask=px * (1 + half), timestamp=now)
+                return out
+
+        # Fixture targets: SPY ~32.7%, GLD 35.0%, BIL ~32.3%.
+        # Pass 1: SPY spread is 40 bps (deferred!), while BIL & GLD fill on -v1.
+        client = SelectiveSpreadClient(bars=bars, equity=1860.0, cash=1860.0, is_open=True, wide_syms={"SPY"})
+        store = AlpacaStateStore(tmp_path / "v2.sqlite")
+        try:
+            rc1, _ = execute_rebalance_cycle(client, store, PRESETS["m3"], dry_run=False, now_utc=now_mon)
+            assert rc1 == 6
+            pass1_cids = [o["cid"] for o in client.submitted]
+            assert all(c.endswith("-v1") for c in pass1_cids)
+            assert not any("SPY" in c for c in pass1_cids)
+
+            # Pass 2: SPY spread normalizes -> next_order_tag MUST be v2 and SPY actually submits!
+            client.wide_syms.clear()
+            before = len(client.submitted)
+            rc2, _ = execute_rebalance_cycle(client, store, PRESETS["m3"], dry_run=False, now_utc=now_mon)
+            assert rc2 == 0
+            pass2_cids = [o["cid"] for o in client.submitted[before:]]
+            assert any(c.endswith("-SPY-buy-v2") for c in pass2_cids)
+            assert all(c.endswith("-v2") for c in pass2_cids)
+        finally:
+            store.close()
+
+    def test_daemon_backs_off_and_pauses_after_max_error_retries(self, tmp_path):
+        """Bug 4 regression: daemon must respect backoff cooldown and stop after MAX_ERROR_RETRIES on rc=3/5."""
+        bars, as_of = _fixture_universe()
+        # Monday 10:00 EST (inside 09:35..15:45 NY rebalance window)
+        mon_open_utc = datetime(2026, 8, 17, 14, 0, tzinfo=timezone.utc)
+        pending = AlpacaOrder("o1", "cid", "SPY", "buy", "new", 100.0, None, 0.0, None, mon_open_utc, None)
+        client = FakeAlpacaClient(bars=bars, is_open=True, open_orders=[pending])
+        store = AlpacaStateStore(tmp_path / "daemon_err.sqlite")
+        try:
+            # 1. With large error_cooldown_s, 4 ticks must only attempt ONCE (no 60s tight-loop!)
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                error_cooldown_s=9999.0, max_ticks=4, now_fn=lambda: mon_open_utc,
+            )
+            pkey = rebalance_period_key(mon_open_utc.date(), "weekly")
+            assert store.failure_retry_count(pkey, "m3") == 1
+
+            # 2. With 0s cooldown across 6 ticks, must cap strictly at MAX_ERROR_RETRIES (3) and pause!
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                error_cooldown_s=0.0, max_ticks=6, now_fn=lambda: mon_open_utc,
+            )
+            assert store.failure_retry_count(pkey, "m3") == MAX_ERROR_RETRIES
+            assert store.period_error_alert_sent(pkey, "m3") is True
         finally:
             store.close()

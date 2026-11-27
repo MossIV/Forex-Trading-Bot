@@ -68,6 +68,9 @@ TERMINAL_ORDER_STATUSES = frozenset({"filled", "canceled", "expired", "rejected"
 DEFAULT_LOG_PATH = Path("logs/alpaca_macro_rp.log")
 MAX_SPREAD_RETRIES = 3
 SPREAD_RETRY_COOLDOWN_S = 15.0 * 60.0
+MAX_ERROR_RETRIES = 3
+ERROR_RETRY_COOLDOWN_S = 15.0 * 60.0
+DIVIDEND_SYNC_COOLDOWN_S = 60.0 * 60.0
 
 logger = logging.getLogger("alpaca_macro_rp")
 
@@ -255,6 +258,45 @@ def reconcile_pending_orders(
     return reconciled
 
 
+def reconcile_sleeve_dividends(
+    client: AlpacaClient,
+    store: AlpacaStateStore,
+    cfg: MacroRiskParityConfig,
+    capital_cap_usd: float | None,
+) -> float:
+    """Credit Alpaca cash ETF dividends (``DIV``) idempotently to the virtual sleeve cash ledger.
+
+    When ``--capital-cap-usd`` is active (e.g. $1,860 inside a $100k paper account), monthly ETF
+    dividends (especially ``BIL``/``SHY``) land in Alpaca's main ``account.cash``. Reconciling
+    ``GET /v2/account/activities/DIV`` keeps ``sleeve_cash_usd`` and tracked MTM equity accurate
+    across ex-dividend price drops so the virtual sleeve never suffers phantom drawdowns.
+    """
+    if capital_cap_usd is None:
+        return 0.0
+    start_date = store.sleeve_start_date()
+    if start_date is None:
+        return 0.0
+
+    managed = set(cfg.all_symbols)
+    credited = 0.0
+    for div in client.list_dividend_activities(after_date=start_date):
+        if div.symbol not in managed or div.pay_date < start_date or div.net_amount <= 0:
+            continue
+        new_cash = store.apply_sleeve_dividend(
+            activity_id=div.activity_id,
+            symbol=div.symbol,
+            pay_date=div.pay_date,
+            net_amount_usd=div.net_amount,
+        )
+        if new_cash is not None:
+            credited += div.net_amount
+            _emit(
+                f"  DIVIDEND   {div.symbol:<4} id={div.activity_id} date={div.pay_date.isoformat()} "
+                f"+${div.net_amount:.2f} -> sleeve_cash=${new_cash:,.2f}"
+            )
+    return credited
+
+
 def format_blotter(
     *,
     mode_label: str,
@@ -377,9 +419,10 @@ def execute_rebalance_cycle(
         )
         return 3, None
 
-    # Settle any previously timed-out orders into the sleeve cash ledger BEFORE computing equity
+    # Settle any previously timed-out orders & cash dividends into the sleeve ledger BEFORE equity calc
     if not dry_run:
         reconcile_pending_orders(client, store, capital_cap_usd)
+        reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
 
     # Budget & KillSwitch equity calculation (uses persistent virtual sleeve ledger when capped)
     managed_pos_val = sum(
@@ -393,7 +436,11 @@ def execute_rebalance_cycle(
     )
     budget_usd = tracked_equity
 
-    _, ks_decision, ks_dd = store.build_kill_switch(tracked_equity)
+    _, ks_decision, ks_dd = store.build_kill_switch(
+        tracked_equity,
+        advance_period=not dry_run,
+        persist=not dry_run,
+    )
     peak_usd = store.record_snapshot(
         ny_date=rebal_date,
         equity_usd=tracked_equity,
@@ -430,6 +477,7 @@ def execute_rebalance_cycle(
     # already requires clock.is_open). On weekend/after-hours --dry-run, skip stale IEX quote
     # filtering so the blotter previews the exact Monday target orders.
     active_quotes_for_plan = quotes if (clock.is_open or not dry_run) else None
+    order_tag = store.next_order_tag(period_key, cfg.preset)
     plan = build_rebalance_plan(
         rebal_date=rebal_date,
         budget_usd=budget_usd,
@@ -439,6 +487,7 @@ def execute_rebalance_cycle(
         cfg=cfg,
         quotes=active_quotes_for_plan,
         assets=assets,
+        order_tag=order_tag,
     )
 
     mode_label = "DRY RUN (NO ORDERS)" if dry_run else ("LIVE" if not client.is_paper else "PAPER EXECUTE")
@@ -653,8 +702,10 @@ def print_status(
     print(f"ALPACA 5-MACRO RISK-PARITY STATUS ({'PAPER' if client.is_paper else 'LIVE'}, preset={cfg.preset.upper()})")
     print(f"  market_open={clock.is_open}  next_open={clock.next_open.astimezone(NY):%Y-%m-%d %H:%M %Z}")
     if sleeve_cash is not None:
+        div_tot = store.total_sleeve_dividends_usd()
+        div_s = f"  div=+${div_tot:,.2f}" if div_tot > 0 else ""
         print(
-            f"  sleeve_eq=${tracked_eq:,.2f}  sleeve_cash=${sleeve_cash:,.2f}  "
+            f"  sleeve_eq=${tracked_eq:,.2f}  sleeve_cash=${sleeve_cash:,.2f}{div_s}  "
             f"(acct_eq=${account.equity:,.2f})  peak=${pk:,.2f}  DD={ks_dd:.2%}  KillSwitch={kd.state.value}"
         )
     else:
@@ -691,6 +742,7 @@ def print_status(
 
 def run_snapshot(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskParityConfig, capital_cap_usd: float | None) -> int:
     reconcile_pending_orders(client, store, capital_cap_usd)
+    reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
     account = client.get_account()
     positions = client.list_positions()
     managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
@@ -700,7 +752,7 @@ def run_snapshot(client: AlpacaClient, store: AlpacaStateStore, cfg: MacroRiskPa
         capital_cap_usd=capital_cap_usd,
         persist=True,
     )
-    _, kd, ks_dd = store.build_kill_switch(tracked_eq)
+    _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=True)
     ny_today = datetime.now(NY).date()
     pk = store.record_snapshot(
         ny_date=ny_today,
@@ -720,13 +772,14 @@ def run_repair_state(
     cfg: MacroRiskParityConfig,
     capital_cap_usd: float | None,
 ) -> int:
-    """Reconcile any pending orders, recompute sleeve cash from unique fills, and repair inflated peak."""
+    """Reconcile any pending orders & dividends, recompute sleeve cash, and repair inflated peak."""
     reconcile_pending_orders(client, store, capital_cap_usd)
+    reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
     account = client.get_account()
     positions = client.list_positions()
     managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
 
-    # First recompute sleeve cash from unique fills so current_equity is exact before clamping peak
+    # First recompute sleeve cash from unique fills + dividends so current_equity is exact before clamping peak
     if capital_cap_usd is not None:
         store.repair_state(current_equity_usd=account.equity, capital_cap_usd=capital_cap_usd)
     tracked_eq, sleeve_cash = store.compute_tracked_equity(
@@ -756,6 +809,10 @@ def run_daemon(
     heartbeat_minutes: float = 15.0,
     verbose: bool = False,
     poll_seconds: float = 60.0,
+    spread_cooldown_s: float = SPREAD_RETRY_COOLDOWN_S,
+    error_cooldown_s: float = ERROR_RETRY_COOLDOWN_S,
+    max_ticks: int | None = None,
+    now_fn: Any = None,
 ) -> int:
     """24/7 Linux-friendly scheduler loop: daily 16:05 NY snapshot + weekly/biweekly 09:35 NY rebalance.
 
@@ -791,28 +848,34 @@ def run_daemon(
 
     started_mono = time.monotonic()
     last_hb_mono = -1e9  # emit first heartbeat immediately on startup
-    last_spread_retry_mono = -1e9
+    last_div_sync_mono = -1e9
+    next_rebalance_retry_mono = -1e9
     last_err_alert_mono = -1e9
     hb_interval_s = max(0.0, float(heartbeat_minutes) * 60.0)
     last_snapshot_date: date | None = None
     last_kill_state: str | None = None
+    ticks = 0
 
     while not stop_requested:
         try:
-            now_utc = datetime.now(timezone.utc)
+            now_utc = now_fn() if now_fn is not None else datetime.now(timezone.utc)
             ny_now = now_utc.astimezone(NY)
             now_mono = time.monotonic()
             clock = client.get_clock()
             pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
             period_done = store.has_completed_period(pkey, cfg.preset)
+            error_retries = store.failure_retry_count(pkey, cfg.preset)
+            error_paused = error_retries >= MAX_ERROR_RETRIES
 
             # 1. Rebalance window: first open market day of the period, >= 09:35 NY (5m auction settle)
-            #    Respects 15-minute cooldown if a prior attempt was deferred by the NBBO spread guard.
+            #    Respects backoff cooldown on spread deferrals (rc=6) AND failures (rc=3/5), and pauses
+            #    automatic retries once MAX_ERROR_RETRIES is reached for the period.
             if (
                 clock.is_open
                 and (9, 35) <= (ny_now.hour, ny_now.minute) < (15, 45)
                 and not period_done
-                and (now_mono - last_spread_retry_mono) >= SPREAD_RETRY_COOLDOWN_S
+                and not error_paused
+                and now_mono >= next_rebalance_retry_mono
             ):
                 logger.info("REBALANCE TRIGGER | ny=%s period=%s preset=%s", ny_now.strftime("%Y-%m-%d %H:%M %Z"), pkey, cfg.preset)
                 rc, _ = execute_rebalance_cycle(
@@ -820,10 +883,28 @@ def run_daemon(
                     dry_run=not execute,
                     capital_cap_usd=capital_cap_usd,
                     feed=feed,
+                    now_utc=now_utc,
                 )
                 logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
                 if rc == 6:
-                    last_spread_retry_mono = time.monotonic()
+                    next_rebalance_retry_mono = time.monotonic() + spread_cooldown_s
+                elif rc in (3, 5):
+                    if rc == 3:
+                        store.record_safety_block(pkey, cfg.preset)
+                    next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
+                    new_err_count = store.failure_retry_count(pkey, cfg.preset)
+                    if new_err_count >= MAX_ERROR_RETRIES and not store.period_error_alert_sent(pkey, cfg.preset):
+                        logger.error(
+                            "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
+                            pkey, cfg.preset, MAX_ERROR_RETRIES,
+                        )
+                        send_alert(
+                            f"[{mode_str}] Rebalance PAUSED ({pkey})",
+                            f"Reached {new_err_count}/{MAX_ERROR_RETRIES} failures (last rc={rc}) for {pkey} ({cfg.preset}).\n"
+                            "Automatic retries paused for this period; inspect logs and run --force if appropriate.",
+                            level="error",
+                        )
+                        store.mark_period_error_alert_sent(pkey, cfg.preset)
                 period_done = store.has_completed_period(pkey, cfg.preset)
 
             # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays
@@ -836,6 +917,9 @@ def run_daemon(
             now_mono = time.monotonic()
             if hb_interval_s > 0.0 and (now_mono - last_hb_mono) >= hb_interval_s:
                 reconcile_pending_orders(client, store, capital_cap_usd)
+                if (now_mono - last_div_sync_mono) >= DIVIDEND_SYNC_COOLDOWN_S:
+                    reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
+                    last_div_sync_mono = now_mono
                 account = client.get_account()
                 positions = client.list_positions()
                 managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
@@ -845,7 +929,7 @@ def run_daemon(
                     capital_cap_usd=capital_cap_usd,
                     persist=False,
                 )
-                _, kd, ks_dd = store.build_kill_switch(tracked_eq)
+                _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
                 peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
                 if last_kill_state is not None and kd.state.value != last_kill_state:
                     send_alert(
@@ -880,6 +964,10 @@ def run_daemon(
                     level="error",
                 )
                 last_err_alert_mono = time.monotonic()
+
+        ticks += 1
+        if max_ticks is not None and ticks >= max_ticks:
+            break
 
         # Interruptible sleep so SIGTERM exits within 1 second
         sleep_end = time.monotonic() + poll_seconds
