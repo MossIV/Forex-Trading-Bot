@@ -318,7 +318,7 @@ class TestStateAndRunner:
         import sys
 
         root = Path(__file__).resolve().parents[1]
-        local_roots = {"core", "broker", "strategies", "risk", "execution", "scripts"}
+        local_roots = {"core", "broker", "costs", "strategies", "risk", "execution", "scripts", "backtest", "data", "validation"}
         visited: set[Path] = set()
         third_party: list[tuple[str, str]] = []
 
@@ -336,7 +336,12 @@ class TestStateAndRunner:
                 for name in names:
                     top = name.split(".")[0]
                     if top in local_roots:
-                        mod_path = root.joinpath(*name.split("."))
+                        parts = name.split(".")
+                        for depth in range(1, len(parts)):
+                            pkg_init = root.joinpath(*parts[:depth]) / "__init__.py"
+                            if pkg_init.exists():
+                                walk(pkg_init)
+                        mod_path = root.joinpath(*parts)
                         target = mod_path.with_suffix(".py")
                         if not target.exists():
                             target = mod_path / "__init__.py"
@@ -620,9 +625,9 @@ class TestStateAndRunner:
             assert cash1 == pytest.approx(660.0 + div_amt)
             assert eq1 == pytest.approx(1860.0)  # zero phantom ex-div drawdown!
 
-            # repair_state preserves credited dividends
+            # repair_state preserves sleeve_initial_cash_usd ($660) + credited dividends ($4.20) = $664.20
             rep = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
-            assert rep["sleeve_cash_usd"] == pytest.approx(1860.0 + div_amt)
+            assert rep["sleeve_cash_usd"] == pytest.approx(660.0 + div_amt)
         finally:
             store.close()
 
@@ -1046,5 +1051,124 @@ class TestStateAndRunner:
             assert rc_ok == 0
             row1 = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
             assert int(row1["n"]) == 1
+        finally:
+            store.close()
+
+    def test_dry_run_daemon_failures_do_not_consume_execution_retries(self, tmp_path, monkeypatch):
+        """Dry-run rebalance exceptions / rc=3 must NEVER burn persisted execution retry budget."""
+        bars, _ = _fixture_universe()
+        mon_open_utc = datetime(2026, 8, 17, 14, 0, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, is_open=True)
+        store = AlpacaStateStore(tmp_path / "dry_retries.sqlite")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("dry-run data outage")
+
+        monkeypatch.setattr("execution.daemon.execute_rebalance_cycle", boom)
+        try:
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                error_cooldown_s=0.0, max_ticks=5, now_fn=lambda: mon_open_utc,
+            )
+            pkey = rebalance_period_key(mon_open_utc.date(), "weekly")
+            assert store.failure_retry_count(pkey, "m3") == 0
+        finally:
+            store.close()
+
+    def test_heartbeat_defers_on_open_orders_and_sleeve_cash_change(self, tmp_path, monkeypatch):
+        """Heartbeat must defer valuation when managed open orders exist OR sleeve_cash changes mid-read."""
+        bars, _ = _fixture_universe()
+        closed_utc = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+        pending = AlpacaOrder("o1", "cid-hb", "BIL", "buy", "new", 100.0, None, 0.0, None, closed_utc, None)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=False, open_orders=[pending])
+        store = AlpacaStateStore(tmp_path / "hb_gate.sqlite")
+        hb_calls = 0
+
+        def count_hb(*args, **kwargs):
+            nonlocal hb_calls
+            hb_calls += 1
+            return "HEARTBEAT"
+
+        monkeypatch.setattr("execution.daemon.format_heartbeat", count_hb)
+        try:
+            # 1. Open managed broker order -> heartbeat valuation MUST be deferred
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=15.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: closed_utc,
+            )
+            assert hb_calls == 0
+
+            # 2. Clear open orders, but mutate sleeve_cash_usd while list_positions() executes -> skip valuation
+            client._open_orders.clear()
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            orig_list_pos = client.list_positions
+
+            def racing_list_positions():
+                store.set_kv("sleeve_cash_usd", "900.000000")
+                return orig_list_pos()
+
+            client.list_positions = racing_list_positions  # type: ignore[method-assign]
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=15.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: closed_utc,
+            )
+            assert hb_calls == 0
+
+            # 3. Clean read -> heartbeat valuation runs normally
+            client.list_positions = orig_list_pos  # type: ignore[method-assign]
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=15.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: closed_utc,
+            )
+            assert hb_calls == 1
+        finally:
+            store.close()
+
+    def test_uncapped_live_rebalance_rejected_against_capped_state_file(self, tmp_path):
+        """Uncapped live execution / snapshot must fail fast (rc=3) on a capped virtual-sleeve state DB."""
+        from execution.rebalancer import run_snapshot
+
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=True)
+        store = AlpacaStateStore(tmp_path / "capped_guard.sqlite")
+        try:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            rc_exec, _ = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=False, capital_cap_usd=None, now_utc=now_mon
+            )
+            assert rc_exec == 3
+            assert len(client.submitted) == 0
+            assert run_snapshot(client, store, PRESETS["m3"], capital_cap_usd=None) == 3
+        finally:
+            store.close()
+
+    def test_killswitch_cooldown_tracks_distinct_period_keys_without_double_counting(self, tmp_path):
+        """Alternating period keys (e.g. W49 -> BW25 -> W49) must not double-count W49 during one hard halt."""
+        store = AlpacaStateStore(tmp_path / "ks_distinct.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(2000.0, persist=True)
+            store.record_snapshot(
+                ny_date=date(2026, 11, 20), equity_usd=2000.0, cash_usd=2000.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            store.build_kill_switch(1690.0, advance_period=True, persist=True, period_key="2026-W48")
+            store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W49")
+            store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-BW25")
+            # Re-visiting 2026-W49 must NOT increment again (still 2, not 3!)
+            store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W49")
+            assert store.get_kv("ks_periods_since_halt") == "2"
         finally:
             store.close()

@@ -86,6 +86,7 @@ def run_daemon(
     hb_interval_s = max(0.0, float(heartbeat_minutes) * 60.0)
     last_snapshot_date: date | None = None
     last_kill_state: str | None = None
+    dry_run_failures: dict[str, int] = {}
     ticks = 0
 
     def _notify_paused(pkey: str, err_count: int, detail: str) -> None:
@@ -114,10 +115,14 @@ def run_daemon(
                 clock = client.get_clock()
                 pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
                 period_done = store.has_completed_period(pkey, cfg.preset)
-                error_retries = store.failure_retry_count(pkey, cfg.preset)
+                error_retries = (
+                    store.failure_retry_count(pkey, cfg.preset)
+                    if execute
+                    else dry_run_failures.get(pkey, 0)
+                )
                 error_paused = error_retries >= MAX_ERROR_RETRIES
 
-                if error_paused and not period_done:
+                if execute and error_paused and not period_done:
                     _notify_paused(pkey, error_retries, "previously paused")
 
                 # 1. Rebalance window: first open market day of the period, >= 09:35 NY (5m auction settle)
@@ -139,30 +144,36 @@ def run_daemon(
                         )
                     except Exception as exc:  # noqa: BLE001 - route rebalance exceptions through backoff & retry cap
                         logger.error("REBALANCE EXCEPTION | period=%s %s: %s", pkey, type(exc).__name__, exc)
-                        store.record_safety_block(pkey, cfg.preset)
                         next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
-                        new_err_count = store.failure_retry_count(pkey, cfg.preset)
-                        if new_err_count >= MAX_ERROR_RETRIES:
-                            logger.error(
-                                "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
-                                pkey, cfg.preset, MAX_ERROR_RETRIES,
-                            )
-                            _notify_paused(pkey, new_err_count, f"last={type(exc).__name__}")
-                    else:
-                        logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
-                        if rc == 6:
-                            next_rebalance_retry_mono = time.monotonic() + spread_cooldown_s
-                        elif rc in (3, 5):
-                            if rc == 3:
-                                store.record_safety_block(pkey, cfg.preset)
-                            next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
+                        if execute:
+                            store.record_safety_block(pkey, cfg.preset)
                             new_err_count = store.failure_retry_count(pkey, cfg.preset)
                             if new_err_count >= MAX_ERROR_RETRIES:
                                 logger.error(
                                     "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
                                     pkey, cfg.preset, MAX_ERROR_RETRIES,
                                 )
-                                _notify_paused(pkey, new_err_count, f"last rc={rc}")
+                                _notify_paused(pkey, new_err_count, f"last={type(exc).__name__}")
+                        else:
+                            dry_run_failures[pkey] = dry_run_failures.get(pkey, 0) + 1
+                    else:
+                        logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
+                        if rc == 6:
+                            next_rebalance_retry_mono = time.monotonic() + spread_cooldown_s
+                        elif rc in (3, 5):
+                            next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
+                            if execute:
+                                if rc == 3:
+                                    store.record_safety_block(pkey, cfg.preset)
+                                new_err_count = store.failure_retry_count(pkey, cfg.preset)
+                                if new_err_count >= MAX_ERROR_RETRIES:
+                                    logger.error(
+                                        "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
+                                        pkey, cfg.preset, MAX_ERROR_RETRIES,
+                                    )
+                                    _notify_paused(pkey, new_err_count, f"last rc={rc}")
+                            else:
+                                dry_run_failures[pkey] = dry_run_failures.get(pkey, 0) + 1
                     period_done = store.has_completed_period(pkey, cfg.preset)
 
                 # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays (execution mode only)
@@ -182,51 +193,64 @@ def run_daemon(
                 # 3. Lightweight verbose heartbeat
                 now_mono = time.monotonic()
                 if hb_interval_s > 0.0 and (now_mono - last_hb_mono) >= hb_interval_s:
-                    reconcile_pending_orders(client, store, capital_cap_usd)
-                    if (now_mono - last_div_sync_mono) >= DIVIDEND_SYNC_COOLDOWN_S:
-                        reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
-                        last_div_sync_mono = now_mono
-                    still_pending = store.unreconciled_orders()
-                    if still_pending:
+                    if execute:
+                        reconcile_pending_orders(client, store, capital_cap_usd, symbols=cfg.all_symbols)
+                        if (now_mono - last_div_sync_mono) >= DIVIDEND_SYNC_COOLDOWN_S:
+                            reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
+                            last_div_sync_mono = now_mono
+                    open_orders = [o for o in client.list_open_orders() if o.symbol in cfg.all_symbols]
+                    still_pending = store.unreconciled_orders(
+                        include_sleeve=(capital_cap_usd is not None),
+                        symbols=cfg.all_symbols,
+                    )
+                    if open_orders or still_pending:
                         logger.info(
-                            "HEARTBEAT | mode=%s period=%s | reconciliation pending: %d unresolved managed order(s)",
-                            mode_str, pkey, len(still_pending),
+                            "HEARTBEAT | mode=%s period=%s | reconciliation pending: %d unresolved managed order(s) (%d open broker)",
+                            mode_str, pkey, len(still_pending), len(open_orders),
                         )
                     else:
+                        sleeve_cash_before = store.get_kv("sleeve_cash_usd") if capital_cap_usd is not None else None
                         account = client.get_account()
                         positions = client.list_positions()
-                        managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
-                        tracked_eq, _ = store.compute_tracked_equity(
-                            account_equity=account.equity,
-                            managed_pos_val=managed_val,
-                            capital_cap_usd=capital_cap_usd,
-                            persist=False,
-                        )
-                        _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
-                        peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
-                        if last_kill_state is not None and kd.state.value != last_kill_state:
-                            send_alert(
-                                f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
-                                f"Transition: {last_kill_state} -> {kd.state.value}\n"
-                                f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
-                                level="error" if kd.state.value != "normal" else "info",
+                        sleeve_cash_after = store.get_kv("sleeve_cash_usd") if capital_cap_usd is not None else None
+                        if capital_cap_usd is not None and sleeve_cash_before != sleeve_cash_after:
+                            logger.info(
+                                "HEARTBEAT | mode=%s period=%s | deferred: sleeve cash changed during position read",
+                                mode_str, pkey,
                             )
-                        last_kill_state = kd.state.value
-                        hb = format_heartbeat(
-                            mode=mode_str,
-                            cfg=cfg,
-                            clock=clock,
-                            equity_usd=tracked_eq,
-                            peak_usd=peak,
-                            drawdown_pct=ks_dd,
-                            kill_state=kd.state.value,
-                            period_key=pkey,
-                            period_done=period_done,
-                            positions=positions,
-                            uptime_seconds=now_mono - started_mono,
-                            verbose=verbose,
-                        )
-                        logger.info("%s", hb)
+                        else:
+                            managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
+                            tracked_eq, _ = store.compute_tracked_equity(
+                                account_equity=account.equity,
+                                managed_pos_val=managed_val,
+                                capital_cap_usd=capital_cap_usd,
+                                persist=False,
+                            )
+                            _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
+                            peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
+                            if last_kill_state is not None and kd.state.value != last_kill_state:
+                                send_alert(
+                                    f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
+                                    f"Transition: {last_kill_state} -> {kd.state.value}\n"
+                                    f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
+                                    level="error" if kd.state.value != "normal" else "info",
+                                )
+                            last_kill_state = kd.state.value
+                            hb = format_heartbeat(
+                                mode=mode_str,
+                                cfg=cfg,
+                                clock=clock,
+                                equity_usd=tracked_eq,
+                                peak_usd=peak,
+                                drawdown_pct=ks_dd,
+                                kill_state=kd.state.value,
+                                period_key=pkey,
+                                period_done=period_done,
+                                positions=positions,
+                                uptime_seconds=now_mono - started_mono,
+                                verbose=verbose,
+                            )
+                            logger.info("%s", hb)
                     last_hb_mono = now_mono
             except Exception as exc:  # noqa: BLE001 - daemon logs loud error and retries next tick
                 logger.error("DAEMON TICK ERROR: %s", exc)

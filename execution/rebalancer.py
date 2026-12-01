@@ -5,7 +5,7 @@ import math
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from broker.alpaca_client import (
     AlpacaApiError,
@@ -148,13 +148,18 @@ def reconcile_pending_orders(
     client: AlpacaClient,
     store: AlpacaStateStore,
     capital_cap_usd: float | None,
+    *,
+    symbols: Iterable[str] | None = None,
 ) -> int:
     """Reconcile any previously timed-out non-terminal orders with Alpaca BEFORE computing equity.
 
     Prevents virtual sleeve cash + filled positions from ever being double-counted if an order
     timed out during polling and filled asynchronously between daemon ticks.
     """
-    pending = store.unreconciled_orders()
+    pending = store.unreconciled_orders(
+        include_sleeve=(capital_cap_usd is not None),
+        symbols=symbols,
+    )
     reconciled = 0
     for row in pending:
         cid = str(row["client_order_id"])
@@ -268,6 +273,14 @@ def execute_rebalance_cycle(
         print(f"ERROR: Broker reports untradable ETFs: {untradable}", file=sys.stderr)
         return 3, None
 
+    if not dry_run and capital_cap_usd is None and store.get_kv("sleeve_cash_usd") is not None:
+        print(
+            "ERROR: State file is initialized for a capped virtual sleeve (--capital-cap-usd), "
+            "refusing uncapped live execution against it. Pass --capital-cap-usd or use a separate --state file.",
+            file=sys.stderr,
+        )
+        return 3, None
+
     open_orders = [o for o in client.list_open_orders() if o.symbol in cfg.all_symbols]
     if not dry_run and open_orders:
         print(
@@ -278,9 +291,12 @@ def execute_rebalance_cycle(
         return 3, None
 
     if not dry_run:
-        reconcile_pending_orders(client, store, capital_cap_usd)
+        reconcile_pending_orders(client, store, capital_cap_usd, symbols=cfg.all_symbols)
         reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
-        still_pending = store.unreconciled_orders()
+        still_pending = store.unreconciled_orders(
+            include_sleeve=(capital_cap_usd is not None),
+            symbols=cfg.all_symbols,
+        )
         if still_pending:
             print(
                 f"ERROR: {len(still_pending)} managed order(s) still unresolved in state store; "
@@ -550,10 +566,20 @@ def run_snapshot(
     cfg: MacroRiskParityConfig,
     capital_cap_usd: float | None,
 ) -> int:
-    reconcile_pending_orders(client, store, capital_cap_usd)
+    if capital_cap_usd is None and store.get_kv("sleeve_cash_usd") is not None:
+        emit(
+            "ERROR: State file is initialized for a capped virtual sleeve (--capital-cap-usd); "
+            "refusing uncapped snapshot against it.",
+            error=True,
+        )
+        return 3
+    reconcile_pending_orders(client, store, capital_cap_usd, symbols=cfg.all_symbols)
     reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
     open_orders = [o for o in client.list_open_orders() if o.symbol in cfg.all_symbols]
-    still_pending = store.unreconciled_orders()
+    still_pending = store.unreconciled_orders(
+        include_sleeve=(capital_cap_usd is not None),
+        symbols=cfg.all_symbols,
+    )
     if open_orders or still_pending:
         emit(
             f"Snapshot deferred: {len(open_orders)} open broker order(s), "
@@ -591,7 +617,7 @@ def run_repair_state(
     capital_cap_usd: float | None,
 ) -> int:
     """Reconcile any pending orders & dividends, recompute sleeve cash, and repair inflated peak."""
-    reconcile_pending_orders(client, store, capital_cap_usd)
+    reconcile_pending_orders(client, store, capital_cap_usd, symbols=cfg.all_symbols)
     reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
     account = client.get_account()
     positions = client.list_positions()
