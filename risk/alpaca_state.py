@@ -121,6 +121,10 @@ class AlpacaStateStore:
                 applied_utc TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sleeve_baseline_fills (
+                client_order_id TEXT PRIMARY KEY
+            );
+
             CREATE TABLE IF NOT EXISTS applied_sleeve_dividends (
                 activity_id TEXT PRIMARY KEY,
                 symbol TEXT NOT NULL,
@@ -181,10 +185,26 @@ class AlpacaStateStore:
         else:
             sleeve_cash = max(0.0, float(capital_cap_usd) - float(managed_pos_val))
             if persist:
-                self.set_kv("sleeve_cash_usd", f"{sleeve_cash:.6f}")
-                self.set_kv("sleeve_initial_cap_usd", f"{float(capital_cap_usd):.6f}")
-                if self.get_kv("sleeve_initialized_date") is None:
-                    self.set_kv("sleeve_initialized_date", datetime.now(timezone.utc).date().isoformat())
+                with self._conn:
+                    # The position valuation already reflects terminal executions before the sleeve existed.
+                    baseline_fills = self._conn.execute(
+                        """
+                        INSERT INTO sleeve_baseline_fills (client_order_id)
+                        SELECT client_order_id FROM order_fills
+                        WHERE id IN (SELECT MAX(id) FROM order_fills GROUP BY client_order_id)
+                          AND status IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                          AND filled_qty > 0
+                        """
+                    )
+                    self.set_kv("sleeve_cash_usd", f"{sleeve_cash:.6f}", commit=False)
+                    if baseline_fills.rowcount > 0:
+                        # Replay starts from the baseline cash when it skips baseline executions.
+                        self.set_kv("sleeve_initial_cash_usd", f"{sleeve_cash:.6f}", commit=False)
+                    self.set_kv("sleeve_initial_cap_usd", f"{float(capital_cap_usd):.6f}", commit=False)
+                    if self.get_kv("sleeve_initialized_date") is None:
+                        self.set_kv(
+                            "sleeve_initialized_date", datetime.now(timezone.utc).date().isoformat(), commit=False,
+                        )
 
         sleeve_equity = min(float(account_equity), sleeve_cash + float(managed_pos_val))
         return sleeve_equity, sleeve_cash
@@ -267,8 +287,12 @@ class AlpacaStateStore:
             return float(stored) if stored is not None else None
         if client_order_id:
             seen = self._conn.execute(
-                "SELECT 1 FROM applied_sleeve_fills WHERE client_order_id = ?",
-                (client_order_id,),
+                """
+                SELECT 1 FROM applied_sleeve_fills WHERE client_order_id = ?
+                UNION ALL
+                SELECT 1 FROM sleeve_baseline_fills WHERE client_order_id = ?
+                """,
+                (client_order_id, client_order_id),
             ).fetchone()
             if seen is not None:
                 return float(stored)
@@ -315,6 +339,7 @@ class AlpacaStateStore:
                         f.filled_qty > 0
                         AND f.filled_avg_price IS NOT NULL
                         AND f.client_order_id NOT IN (SELECT client_order_id FROM applied_sleeve_fills)
+                        AND f.client_order_id NOT IN (SELECT client_order_id FROM sleeve_baseline_fills)
                    )
                 ORDER BY f.id ASC
                 """
@@ -407,17 +432,20 @@ class AlpacaStateStore:
         old_peak = self.peak_equity_usd()
         recomputed_cash: float | None = None
         if capital_cap_usd is not None:
-            init_cap = float(self.get_kv("sleeve_initial_cap_usd") or capital_cap_usd)
+            initial_cash = float(
+                self.get_kv("sleeve_initial_cash_usd") or self.get_kv("sleeve_initial_cap_usd") or capital_cap_usd
+            )
             rows = self._conn.execute(
                 """
                 SELECT client_order_id, side, MAX(filled_qty) AS fq, MAX(filled_avg_price) AS fp
                 FROM order_fills
                 WHERE status IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
                   AND filled_qty > 0 AND filled_avg_price IS NOT NULL
+                  AND client_order_id NOT IN (SELECT client_order_id FROM sleeve_baseline_fills)
                 GROUP BY client_order_id, side
                 """
             ).fetchall()
-            cash = init_cap
+            cash = initial_cash
             now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for r in rows:
                 notional = float(r["fq"]) * float(r["fp"])

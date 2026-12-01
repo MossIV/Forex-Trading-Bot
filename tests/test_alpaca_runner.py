@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -924,6 +925,105 @@ class TestStateAndRunner:
             assert store.unreconciled_orders() == []
         finally:
             store.close()
+
+    def test_sleeve_baseline_excludes_uncapped_fills_from_reconciliation_and_repair(self, tmp_path):
+        path = tmp_path / "sleeve_baseline.sqlite"
+        as_of = date(2026, 11, 20)
+        with AlpacaStateStore(path) as store:
+            _, kd, dd = store.build_kill_switch(100_000.0, persist=False)
+            run_id = store.start_rebalance_run(
+                period_key="2026-W48", rebal_date=as_of, as_of_date=as_of,
+                preset="m3", dry_run=False, equity_usd=100_000.0, peak_equity_usd=100_000.0,
+                drawdown_pct=dd, decision=kd, target_weights={"BIL": 1.0},
+            )
+            store.record_order_fill(
+                run_id=run_id, client_order_id="uncapped-buy", broker_order_id="b1",
+                symbol="BIL", side="buy", requested_usd=900.0, requested_qty=None,
+                status="filled", filled_qty=10.0, filled_avg_price=90.0, quote_mid=90.0,
+            )
+            # The existing holding has appreciated to $1,000 when the cap is first enabled.
+            assert store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=1000.0, capital_cap_usd=1860.0,
+            ) == pytest.approx((1860.0, 860.0))
+
+        with AlpacaStateStore(path) as store:
+            assert store.unreconciled_orders() == []
+            assert store.apply_sleeve_fill(
+                side="buy", filled_qty=10.0, filled_avg_price=90.0, client_order_id="uncapped-buy",
+            ) == pytest.approx(860.0)
+            assert store._conn.execute("SELECT COUNT(*) FROM applied_sleeve_fills").fetchone()[0] == 0
+            store.record_order_fill(
+                run_id=run_id, client_order_id="later-sell", broker_order_id="b2",
+                symbol="BIL", side="sell", requested_usd=None, requested_qty=2.0,
+                status="filled", filled_qty=2.0, filled_avg_price=100.0, quote_mid=100.0,
+            )
+            assert [row["client_order_id"] for row in store.unreconciled_orders()] == ["later-sell"]
+            repaired = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
+            assert repaired["sleeve_cash_usd"] == pytest.approx(1060.0)
+            assert store.unreconciled_orders() == []
+
+    def test_daemon_heartbeat_resumes_risk_after_partial_fill_reconciles(self, tmp_path, monkeypatch, caplog):
+        now = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars={}, equity=100_000.0, is_open=False)
+        alerts = []
+        tick = 0
+        monkeypatch.setattr("execution.daemon.time", SimpleNamespace(monotonic=lambda: tick * 60.0))
+        monkeypatch.setattr("execution.daemon.send_alert", lambda title, *a, **kw: alerts.append((tick, title)))
+        caplog.set_level("INFO")
+
+        with AlpacaStateStore(tmp_path / "heartbeat.sqlite") as store:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=900.0, capital_cap_usd=1860.0,
+            )
+            _, kd, dd = store.build_kill_switch(1860.0, persist=False)
+            store.record_snapshot(
+                ny_date=now.date(), equity_usd=1860.0, cash_usd=960.0,
+                drawdown_pct=dd, decision=kd, positions={"BIL": 900.0},
+            )
+            run_id = store.start_rebalance_run(
+                period_key="2026-W34", rebal_date=now.date(), as_of_date=now.date(),
+                preset="m3", dry_run=False, equity_usd=1860.0, peak_equity_usd=1860.0,
+                drawdown_pct=dd, decision=kd, target_weights={"BIL": 1.0},
+            )
+            build_kill_switch = store.build_kill_switch
+            valuations = []
+
+            def record_valuation(equity, **kwargs):
+                valuations.append((tick, equity))
+                return build_kill_switch(equity, **kwargs)
+
+            monkeypatch.setattr(store, "build_kill_switch", record_valuation)
+
+            def next_tick():
+                nonlocal tick
+                tick += 1
+                if tick == 1:
+                    client._positions["BIL"] = AlpacaPosition("BIL", 10.0, 900.0, 90.0, 90.0, 0.0)
+                elif tick == 2:
+                    store.record_order_submitted(
+                        run_id=run_id, client_order_id="pending-sell", broker_order_id="b1",
+                        symbol="BIL", side="sell", requested_usd=None, requested_qty=10.0,
+                        status="new", filled_qty=0.0, filled_avg_price=None, quote_mid=90.0,
+                    )
+                    client._positions["BIL"] = AlpacaPosition("BIL", 5.0, 450.0, 90.0, 90.0, 0.0)
+                    client._orders_by_cid["pending-sell"] = AlpacaOrder(
+                        "b1", "pending-sell", "BIL", "sell", "partially_filled", None, 10.0, 5.0, 90.0, now, None,
+                    )
+                else:
+                    client._positions.clear()
+                    client._orders_by_cid["pending-sell"] = AlpacaOrder(
+                        "b1", "pending-sell", "BIL", "sell", "filled", None, 10.0, 10.0, 60.0, now, now,
+                    )
+                return now
+
+            assert run_daemon(
+                client, store, PRESETS["m3"], execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=1.0, poll_seconds=0.0, max_ticks=3, now_fn=next_tick,
+            ) == 0
+            assert valuations == [(1, 1860.0), (3, 1560.0)]
+            assert alerts == [(3, "[PAPER_EXEC] KillSwitch -> HALTED")]
+            assert "reconciliation pending: 1 unresolved managed order(s)" in caplog.text
+            assert store.unreconciled_orders() == []
 
     def test_run_snapshot_defers_while_managed_orders_unresolved(self, tmp_path):
         """run_snapshot() must defer valuation/persistence while unresolved managed orders exist."""

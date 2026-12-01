@@ -186,40 +186,47 @@ def run_daemon(
                     if (now_mono - last_div_sync_mono) >= DIVIDEND_SYNC_COOLDOWN_S:
                         reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
                         last_div_sync_mono = now_mono
-                    account = client.get_account()
-                    positions = client.list_positions()
-                    managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
-                    tracked_eq, _ = store.compute_tracked_equity(
-                        account_equity=account.equity,
-                        managed_pos_val=managed_val,
-                        capital_cap_usd=capital_cap_usd,
-                        persist=False,
-                    )
-                    _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
-                    peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
-                    if last_kill_state is not None and kd.state.value != last_kill_state:
-                        send_alert(
-                            f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
-                            f"Transition: {last_kill_state} -> {kd.state.value}\n"
-                            f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
-                            level="error" if kd.state.value != "normal" else "info",
+                    still_pending = store.unreconciled_orders()
+                    if still_pending:
+                        logger.info(
+                            "HEARTBEAT | mode=%s period=%s | reconciliation pending: %d unresolved managed order(s)",
+                            mode_str, pkey, len(still_pending),
                         )
-                    last_kill_state = kd.state.value
-                    hb = format_heartbeat(
-                        mode=mode_str,
-                        cfg=cfg,
-                        clock=clock,
-                        equity_usd=tracked_eq,
-                        peak_usd=peak,
-                        drawdown_pct=ks_dd,
-                        kill_state=kd.state.value,
-                        period_key=pkey,
-                        period_done=period_done,
-                        positions=positions,
-                        uptime_seconds=now_mono - started_mono,
-                        verbose=verbose,
-                    )
-                    logger.info("%s", hb)
+                    else:
+                        account = client.get_account()
+                        positions = client.list_positions()
+                        managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
+                        tracked_eq, _ = store.compute_tracked_equity(
+                            account_equity=account.equity,
+                            managed_pos_val=managed_val,
+                            capital_cap_usd=capital_cap_usd,
+                            persist=False,
+                        )
+                        _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
+                        peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
+                        if last_kill_state is not None and kd.state.value != last_kill_state:
+                            send_alert(
+                                f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
+                                f"Transition: {last_kill_state} -> {kd.state.value}\n"
+                                f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
+                                level="error" if kd.state.value != "normal" else "info",
+                            )
+                        last_kill_state = kd.state.value
+                        hb = format_heartbeat(
+                            mode=mode_str,
+                            cfg=cfg,
+                            clock=clock,
+                            equity_usd=tracked_eq,
+                            peak_usd=peak,
+                            drawdown_pct=ks_dd,
+                            kill_state=kd.state.value,
+                            period_key=pkey,
+                            period_done=period_done,
+                            positions=positions,
+                            uptime_seconds=now_mono - started_mono,
+                            verbose=verbose,
+                        )
+                        logger.info("%s", hb)
                     last_hb_mono = now_mono
             except Exception as exc:  # noqa: BLE001 - daemon logs loud error and retries next tick
                 logger.error("DAEMON TICK ERROR: %s", exc)
