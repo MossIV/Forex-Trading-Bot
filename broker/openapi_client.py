@@ -31,17 +31,16 @@ import ssl
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any
 
 from broker.openapi_protocol import (
     Framing,
     MessageFramer,
-    OpenApiProtocolError,
+    OpenApiProtocolError as OpenApiProtocolError,
     PayloadType,
     encode_message,
     frame,
     payload_name,
-    redact,
 )
 from core.contracts import Candle, Timeframe
 

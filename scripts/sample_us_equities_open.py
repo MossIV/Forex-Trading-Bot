@@ -1,4 +1,4 @@
-"""Gate A (D-071): Read-only live opening-bell spread sampler for BlackBull US Equity CFDs.
+﻿"""Gate A (D-071): Read-only live opening-bell spread sampler for BlackBull US Equity CFDs.
 
 Why this exists (D-071):
   Our D-071 5-minute Stocks-in-Play ORB study used Friday-close spot spread snapshots
@@ -7,13 +7,13 @@ Why this exists (D-071):
   (at 0.35% risk, V2 clears the D-070 5.07%/yr hurdle up to +$0.06/sh RT and drops below
   it at +$0.08/sh RT).
 
-  Opening-bell spreads (09:30–09:45 America/New_York) are wider than afternoon/close
+  Opening-bell spreads (09:30â€“09:45 America/New_York) are wider than afternoon/close
   spreads. This script subscribes read-only to BlackBull's live Open API spot feed across
-  the US market open (default 09:29–09:45 NY), records every valid bid/ask tick to an
+  the US market open (default 09:29â€“09:45 NY), records every valid bid/ask tick to an
   append-only JSONL file (`reports/us_equities_open_spreads.jsonl`, gitignored), and
-  scores the exact **09:35–09:45 NY entry window** against the D-071 +$0.06/sh RT budget.
+  scores the exact **09:35â€“09:45 NY entry window** against the D-071 +$0.06/sh RT budget.
 
-Strictly read-only — NO orders. Never echoes credentials or account IDs.
+Strictly read-only â€” NO orders. Never echoes credentials or account IDs.
 
 Usage:
   # Wait until 09:29 NY (if started early) and sample through 09:45 NY:
@@ -50,7 +50,7 @@ from broker.openapi_client import (  # noqa: E402
     OpenApiProtocolError,
 )
 from scripts.fetch_us_equities_m5 import US_BASKET, US_RECORDS_PATH  # noqa: E402
-from scripts.fix_probe import load_env  # noqa: E402
+from core.env import load_env  # noqa: E402
 
 NY = ZoneInfo("America/New_York")
 
@@ -228,7 +228,7 @@ def summarize_ticks(
 def format_report(report: GateAReport) -> str:
     lines = [
         "=" * 94,
-        f"GATE A — BLACKBULL US EQUITIES LIVE SPREAD REPORT ({report.window})",
+        f"GATE A â€” BLACKBULL US EQUITIES LIVE SPREAD REPORT ({report.window})",
         f"  sessions={report.sessions}  symbols_quoted={report.symbols_quoted}  "
         f"total_quotes={report.total_quotes:,}  budget<=+${report.budget_usd:.2f}/sh vs Friday snapshot",
         "=" * 94,

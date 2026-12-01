@@ -1,22 +1,22 @@
-"""Strategy search: structural hypotheses against a measured cost problem.
+﻿"""Strategy search: structural hypotheses against a measured cost problem.
 
 **Why this is not a parameter sweep.** Every configuration tried raises the deflated-Sharpe
-bar for every other one. A sweep cannot manufacture a pass — it can only make one harder.
+bar for every other one. A sweep cannot manufacture a pass â€” it can only make one harder.
 So each configuration here is a *stated hypothesis* about the measured problem, and there
 are six of them rather than six hundred.
 
-The measured problem (Phase 3): costs are 115–132% of gross P&L, swap is 40–46% of costs,
+The measured problem (Phase 3): costs are 115â€“132% of gross P&L, swap is 40â€“46% of costs,
 turnover is 4,742 trades. The strategies have a real positive gross and still lose.
 
 Hypotheses, each attacking one of those numbers:
 
-  H0  baseline, unfiltered                          — the reference point
-  H1  + carry filter                                — remove the largest cost (40–46%)
-  H2  + minimum-opportunity filter                  — reject trades too small to pay for themselves
-  H3  + both                                        — the two cost levers together
-  H4  + carry, opportunity AND a time stop           — cap the swap bill directly
-  H5  bollinger baseline                            — does the other family behave differently?
-  H6  bollinger + all three                         — the same treatment on the mean-reversion side
+  H0  baseline, unfiltered                          â€” the reference point
+  H1  + carry filter                                â€” remove the largest cost (40â€“46%)
+  H2  + minimum-opportunity filter                  â€” reject trades too small to pay for themselves
+  H3  + both                                        â€” the two cost levers together
+  H4  + carry, opportunity AND a time stop           â€” cap the swap bill directly
+  H5  bollinger baseline                            â€” does the other family behave differently?
+  H6  bollinger + all three                         â€” the same treatment on the mean-reversion side
 
     .venv/Scripts/python.exe scripts/search_strategies.py
 """
@@ -115,13 +115,13 @@ def main() -> int:
     parser.add_argument("--ledger", default="reports/trial_ledger.json")
     args = parser.parse_args()
 
-    from scripts.fix_probe import load_env
+    from core.env import load_env
     if not load_env():
         return 2
     from broker.openapi_adapter import OpenApiAdapter
 
     print("=" * 90)
-    print("STRATEGY SEARCH — structural hypotheses against a measured cost problem")
+    print("STRATEGY SEARCH â€” structural hypotheses against a measured cost problem")
     print("=" * 90)
     print(f"  costs are 115-132% of gross; swap is 40-46% of costs; turnover was 4,742 trades")
     print(f"  declared up front: selection on the first {SELECTION_FRACTION:.0%}; "
@@ -174,7 +174,7 @@ def main() -> int:
     ledger = TrialLedger(args.ledger)
 
     print(f"\n{'=' * 90}")
-    print("RESULTS — full period, gross vs costs")
+    print("RESULTS â€” full period, gross vs costs")
     print("=" * 90)
     print(f"{'config':<22} {'trades':>7} {'gross':>10} {'spread':>8} {'comm':>7} "
           f"{'swap':>9} {'net':>10} {'SR':>7}")
@@ -226,7 +226,7 @@ def main() -> int:
         print("")
         print("  DUPLICATE CONFIGURATIONS (excluded from the validation matrix):")
         for dup, original in duplicates.items():
-            print(f"    {dup} is identical to {original} — that lever changed nothing")
+            print(f"    {dup} is identical to {original} â€” that lever changed nothing")
 
     # ------------------------------------------------------------------ #
     # Validation, per family so each matrix shares a timeline
@@ -240,7 +240,7 @@ def main() -> int:
             continue
 
         print(f"\n{'=' * 90}")
-        print(f"VALIDATION — {family} family ({len(usable)} distinct variants)")
+        print(f"VALIDATION â€” {family} family ({len(usable)} distinct variants)")
         print("=" * 90)
 
         best = max(usable, key=lambda n: sharpe_ratio([t.net for t in usable[n]]) or -9e9)

@@ -31,12 +31,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.contracts import Candle, Direction, Signal, Timeframe
+from core.contracts import Candle, Direction, Signal
 from strategies.base import Strategy
 from strategies.indicators import (
     atr,
     efficiency_ratio,
-    range_ratio,
     rolling_high,
     rolling_low,
     volume_ratio,

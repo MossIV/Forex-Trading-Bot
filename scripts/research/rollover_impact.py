@@ -1,17 +1,17 @@
-"""Does refusing the rollover window actually change the result?
+﻿"""Does refusing the rollover window actually change the result?
 
-D-046 measured the spread at 21:00 UTC as ~9× wider than calm hours. This asks the next
+D-046 measured the spread at 21:00 UTC as ~9Ã— wider than calm hours. This asks the next
 question: **does acting on it move the net?**
 
-Runs the one configuration that Phase 4 liked best — `ma_crossover` with the carry filter,
-which flipped swap from a cost into a credit (D-043) — under three window policies:
+Runs the one configuration that Phase 4 liked best â€” `ma_crossover` with the carry filter,
+which flipped swap from a cost into a credit (D-043) â€” under three window policies:
 
   none             the current default, so Phase 3/4 results stay comparable
   rollover 10min   R-4.4 as written: no entries around the broker's swap time
   rollover 240min  also refuses the 17:00 bar, testing how much is the window vs the setup
 
 The third matters because on an H4 grid the 21:00 bar is the ONLY bar inside a 10-minute
-window. A 10-minute filter is therefore almost free and almost certainly does nothing — if
+window. A 10-minute filter is therefore almost free and almost certainly does nothing â€” if
 the answer only moves when the window is 4 hours wide, then the effect is trailing-session
 liquidity, not the rollover itself.
 
@@ -67,7 +67,7 @@ def main() -> int:
         help="spread profile store; omit or point at nothing to stay flat")
     args = parser.parse_args()
 
-    from scripts.fix_probe import load_env
+    from core.env import load_env
     if not load_env():
         return 2
     from broker.openapi_adapter import OpenApiAdapter
@@ -126,7 +126,7 @@ def main() -> int:
         return 1
 
     print("=" * 96)
-    print("ROLLOVER COST — ma_crossover + carry filter (the Phase 4 best)")
+    print("ROLLOVER COST â€” ma_crossover + carry filter (the Phase 4 best)")
     print("=" * 96)
     print(f"  {args.preset}, {args.lots} lots, {args.bars} H4 bars per pair, {len(UNIVERSE)} pairs")
     print("  the rollover is 21:00 UTC; on an H4 grid that is ONE bar per day")

@@ -11,7 +11,6 @@ from core.contracts import Candle, Timeframe
 from risk.killswitch import KillDecision, KillState
 from strategies.macro_risk_parity import (
     PRESETS,
-    MacroRiskParityConfig,
     build_rebalance_plan,
     compute_target_allocation,
 )

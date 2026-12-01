@@ -43,7 +43,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.contracts import Candle, Direction, Signal, Timeframe
+from core.contracts import Candle, Direction, Signal
 from costs.model import CostModel
 from strategies.base import Strategy
 from strategies.indicators import atr

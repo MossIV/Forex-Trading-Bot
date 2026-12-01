@@ -1,4 +1,4 @@
-"""Bar-grid parity check — the V27 / D-034 guard.
+﻿"""Bar-grid parity check â€” the V27 / D-034 guard.
 
 A backtest on a grid the broker does not use is measuring a different market, and it
 will not look broken: it produces plausible equity curves from bars that never
@@ -6,19 +6,19 @@ existed. This script is the check that catches that, and it is cheap enough to r
 whenever the data layer changes.
 
 **The verdict is one binary fact: how many of the broker's OWN bars fall off our grid.**
-That number is printed per series in section 1 and asserted there — a non-zero count is a
+That number is printed per series in section 1 and asserted there â€” a non-zero count is a
 FAILURE and exits non-zero. It is the check the backtester depends on, because the backtest
 replays those bars; if they sit on boundaries `core.bar_grid` does not produce, every result
 is measured against a market the broker never opened.
 
 Two things this script reports but **does not** vote on, and the reason matters:
 
-  1. **The Yahoo-resampled grid comparison — informational.** It compares a 6-month
+  1. **The Yahoo-resampled grid comparison â€” informational.** It compares a 6-month
      third-party hourly feed against the broker's bars, so its overlap is a property of
      *Yahoo's* sparse H1 history as much as of our grid. Measured: 79.5% while the binary
      off-grid count on the same series was **0**. A gate at that level would tolerate 40% of
-     bars landing anywhere — which is why it is a number to read, not a verdict.
-  2. **OHLC parity — informational.** Yahoo and the broker are different feeds with different
+     bars landing anywhere â€” which is why it is a number to read, not a verdict.
+  2. **OHLC parity â€” informational.** Yahoo and the broker are different feeds with different
      liquidity, so a non-zero close difference is expected and is **not** evidence of a grid
      problem. Only the broker's own bars can settle whether a price difference matters.
 
@@ -59,7 +59,7 @@ MIN_GRID_OVERLAP = 0.60
 def series_failures(label: str, bars, timeframe: Timeframe) -> list[str]:
     """Reasons this broker series cannot be called grid-aligned. Empty means it is.
 
-    ``bars`` must be the broker's **own** bars — this is the check that guards the data the
+    ``bars`` must be the broker's **own** bars â€” this is the check that guards the data the
     backtester replays, so it may not be softened by a third-party comparison.
 
     Three ways to fail, and the empty one is deliberately included: a fetch that returns
@@ -67,7 +67,7 @@ def series_failures(label: str, bars, timeframe: Timeframe) -> list[str]:
     is the same shape as a swallowed exception reporting success.
     """
     if not bars:
-        return [f"{label}: no bars returned — grid parity cannot be claimed"]
+        return [f"{label}: no bars returned â€” grid parity cannot be claimed"]
     off = [c for c in bars if not is_on_grid(c.timestamp, timeframe)]
     if off:
         first = off[0].timestamp.astimezone(timezone.utc)
@@ -108,7 +108,7 @@ def describe_grid(label: str, candles, timeframe: Timeframe) -> int:
 
 
 def main() -> int:
-    from scripts.fix_probe import load_env
+    from core.env import load_env
 
     if not load_env():
         return 2
@@ -116,7 +116,7 @@ def main() -> int:
     from broker.openapi_adapter import OpenApiAdapter
 
     print("=" * 74)
-    print(f"BAR GRID PARITY — anchor {BROKER_GRID_ANCHOR_HOUR}:00 {BROKER_GRID_TZ}")
+    print(f"BAR GRID PARITY â€” anchor {BROKER_GRID_ANCHOR_HOUR}:00 {BROKER_GRID_TZ}")
     print("=" * 74)
 
     adapter = OpenApiAdapter(
@@ -165,10 +165,10 @@ def main() -> int:
         adapter.disconnect()
 
     # ------------------------------------------------------------------ #
-    # Third-party cross-check — INFORMATIONAL, and deliberately not a vote
+    # Third-party cross-check â€” INFORMATIONAL, and deliberately not a vote
     # ------------------------------------------------------------------ #
     print(f"\n{'=' * 74}")
-    print("CROSS-CHECK (informational) — Yahoo-resampled grid vs the broker's own bars")
+    print("CROSS-CHECK (informational) â€” Yahoo-resampled grid vs the broker's own bars")
     print("=" * 74)
     print("  Not a verdict: this overlap is dominated by Yahoo's own missing hours.")
     print(f"  The verdict is the off-grid count above; a row below {MIN_GRID_OVERLAP:.0%} is")
@@ -219,10 +219,10 @@ def main() -> int:
                 diffs = sorted(abs(ours_close[s] - broker_close[s]) for s in overlap)
                 print(f"        close diff on aligned bars: median {diffs[len(diffs) // 2]:.5f}  "
                       f"max {diffs[-1]:.5f}")
-                print("        (different feeds — informational, not a grid error)")
+                print("        (different feeds â€” informational, not a grid error)")
 
     print(f"\n{'=' * 74}")
-    print(f"VERDICT — {checked_series} broker series, {checked_bars:,} bars checked, "
+    print(f"VERDICT â€” {checked_series} broker series, {checked_bars:,} bars checked, "
           f"{len(failures)} problem(s)")
     if failures:
         print("RESULT: FAIL")
@@ -232,7 +232,7 @@ def main() -> int:
         print("opened. Do not trust any backtest result until this passes.")
         return 1
 
-    print("RESULT: PASS — every broker bar fetched sits on our grid (off-grid 0).")
+    print("RESULT: PASS â€” every broker bar fetched sits on our grid (off-grid 0).")
     print("The legacy UTC-floor row above shows the 0-of-999 bug this check exists to catch.")
     print(f"checked at {utcnow():%Y-%m-%d %H:%M:%S} UTC")
     return 0

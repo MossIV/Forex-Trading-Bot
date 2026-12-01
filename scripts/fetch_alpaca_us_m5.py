@@ -1,8 +1,8 @@
-"""Gate B2 (D-071): Fetch 5+ years of US equity M5 & D1 bars via Alpaca Market Data REST API.
+﻿"""Gate B2 (D-071): Fetch 5+ years of US equity M5 & D1 bars via Alpaca Market Data REST API.
 
 Why this exists (D-071):
   BlackBull's cTrader M5 history cap gives ~10.5 months (11 calendar months) of broad
-  cross-sector coverage — too short for monthly Deflated Sharpe (DSR >= 0.95) to have
+  cross-sector coverage â€” too short for monthly Deflated Sharpe (DSR >= 0.95) to have
   statistical power, and blind to the 2022 bear market. Alpaca's free Market Data API
   provides 5+ years of split-adjusted 5-minute (`5Min`) and daily (`1Day`) US equity bars
   (IEX feed, free developer account, no paid subscription).
@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.contracts import Candle, Timeframe, utcnow  # noqa: E402
 from data.cache import OHLCVCache  # noqa: E402
 from scripts.fetch_us_equities_m5 import US_BASKET, US_BASKET_BROAD  # noqa: E402
-from scripts.fix_probe import load_env  # noqa: E402
+from core.env import load_env  # noqa: E402
 
 ALPACA_DATA_BASE = "https://data.alpaca.markets/v2/stocks/bars"
 ALPACA_CACHE_PATH = Path("data/cache/us_equities_alpaca.sqlite")

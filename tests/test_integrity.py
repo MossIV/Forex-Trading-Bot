@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-import pytest
 
 from core.contracts import Candle, Timeframe
 from data.integrity import check_series, covers_a_saturday

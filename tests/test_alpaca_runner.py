@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -317,7 +318,7 @@ class TestStateAndRunner:
         import sys
 
         root = Path(__file__).resolve().parents[1]
-        local_roots = {"core", "broker", "strategies", "risk", "scripts"}
+        local_roots = {"core", "broker", "costs", "strategies", "risk", "execution", "scripts", "backtest", "data", "validation"}
         visited: set[Path] = set()
         third_party: list[tuple[str, str]] = []
 
@@ -335,7 +336,16 @@ class TestStateAndRunner:
                 for name in names:
                     top = name.split(".")[0]
                     if top in local_roots:
-                        walk(root.joinpath(*name.split(".")).with_suffix(".py"))
+                        parts = name.split(".")
+                        for depth in range(1, len(parts)):
+                            pkg_init = root.joinpath(*parts[:depth]) / "__init__.py"
+                            if pkg_init.exists():
+                                walk(pkg_init)
+                        mod_path = root.joinpath(*parts)
+                        target = mod_path.with_suffix(".py")
+                        if not target.exists():
+                            target = mod_path / "__init__.py"
+                        walk(target)
                     elif top not in sys.stdlib_module_names:
                         third_party.append((str(fp.relative_to(root)), name))
 
@@ -615,9 +625,9 @@ class TestStateAndRunner:
             assert cash1 == pytest.approx(660.0 + div_amt)
             assert eq1 == pytest.approx(1860.0)  # zero phantom ex-div drawdown!
 
-            # repair_state preserves credited dividends
+            # repair_state preserves sleeve_initial_cash_usd ($660) + credited dividends ($4.20) = $664.20
             rep = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
-            assert rep["sleeve_cash_usd"] == pytest.approx(1860.0 + div_amt)
+            assert rep["sleeve_cash_usd"] == pytest.approx(660.0 + div_amt)
         finally:
             store.close()
 
@@ -700,7 +710,7 @@ class TestStateAndRunner:
         finally:
             store.close()
 
-    def test_daemon_backs_off_and_pauses_after_max_error_retries(self, tmp_path):
+    def test_daemon_backs_off_and_pauses_after_max_error_retries(self, tmp_path, monkeypatch):
         """Bug 4 regression: daemon must respect backoff cooldown and stop after MAX_ERROR_RETRIES on rc=3/5."""
         bars, as_of = _fixture_universe()
         # Monday 10:00 EST (inside 09:35..15:45 NY rebalance window)
@@ -708,6 +718,7 @@ class TestStateAndRunner:
         pending = AlpacaOrder("o1", "cid", "SPY", "buy", "new", 100.0, None, 0.0, None, mon_open_utc, None)
         client = FakeAlpacaClient(bars=bars, is_open=True, open_orders=[pending])
         store = AlpacaStateStore(tmp_path / "daemon_err.sqlite")
+        monkeypatch.setattr("execution.daemon.send_alert", lambda *a, **kw: True)
         try:
             # 1. With large error_cooldown_s, 4 ticks must only attempt ONCE (no 60s tight-loop!)
             run_daemon(
@@ -728,5 +739,436 @@ class TestStateAndRunner:
             )
             assert store.failure_retry_count(pkey, "m3") == MAX_ERROR_RETRIES
             assert store.period_error_alert_sent(pkey, "m3") is True
+        finally:
+            store.close()
+
+    def test_dry_run_does_not_pollute_live_peak_equity(self, tmp_path):
+        """Uncapped --dry-run on a $100k account must NEVER inflate the stored $1,860 sleeve peak."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=True)
+        store = AlpacaStateStore(tmp_path / "dry_peak.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            store.record_snapshot(
+                ny_date=as_of, equity_usd=1860.0, cash_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+
+            rc, _ = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=True, capital_cap_usd=None, now_utc=now_mon
+            )
+            assert rc == 0
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+        finally:
+            store.close()
+
+    def test_killswitch_cooldown_advances_at_most_once_per_period_key(self, tmp_path):
+        """Multiple retries in the same ISO week must advance hard-halt cooldown only once."""
+        store = AlpacaStateStore(tmp_path / "ks_period.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(2000.0, persist=True)
+            store.record_snapshot(
+                ny_date=date(2026, 11, 20), equity_usd=2000.0, cash_usd=2000.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            # Trigger 15.5% hard halt in 2026-W48
+            _, kd_h, _ = store.build_kill_switch(1690.0, advance_period=True, persist=True, period_key="2026-W48")
+            assert kd_h.state is KillState.HALTED
+
+            # Four retries inside 2026-W49 at 12% DD (< 13.5% recovery) must only advance ONCE
+            for _ in range(4):
+                _, kd_r, _ = store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W49")
+                assert kd_r.state is KillState.HALTED
+            assert store.get_kv("ks_periods_since_halt") == "1"
+
+            # Advancing across W50, W51 stays HALTED; W52 (4th distinct week) un-halts!
+            for wk in ("2026-W50", "2026-W51"):
+                _, kd_w, _ = store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key=wk)
+                assert kd_w.state is KillState.HALTED
+            _, kd_done, _ = store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W52")
+            assert kd_done.state is KillState.REDUCED
+        finally:
+            store.close()
+
+    def test_terminal_partial_fill_updates_sleeve_cash_and_survives_repair(self, tmp_path):
+        """A canceled order with filled_qty > 0 must still debit sleeve_cash_usd and survive repair_state."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        store = AlpacaStateStore(tmp_path / "partial_term.sqlite")
+        try:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            run_id = store.start_rebalance_run(
+                period_key="2026-W49", rebal_date=as_of, as_of_date=as_of,
+                preset="m3", dry_run=False, equity_usd=1860.0, peak_equity_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, target_weights={"BIL": 1.0},
+            )
+            store.record_order_submitted(
+                run_id=run_id, client_order_id="cid-part-1", broker_order_id="b-1",
+                symbol="BIL", side="buy", requested_usd=1000.0, requested_qty=None,
+                status="new", filled_qty=0.0, filled_avg_price=None, quote_mid=90.0,
+            )
+            client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=99_550.0, is_open=True)
+            client._orders_by_cid["cid-part-1"] = AlpacaOrder(
+                "b-1", "cid-part-1", "BIL", "buy", "canceled", 1000.0, None, 5.0, 90.0, now_mon, now_mon
+            )
+            from execution.rebalancer import reconcile_pending_orders
+
+            assert reconcile_pending_orders(client, store, 1860.0) == 1
+            assert float(store.get_kv("sleeve_cash_usd") or "0") == pytest.approx(1860.0 - 450.0)
+            rep = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
+            assert rep["sleeve_cash_usd"] == pytest.approx(1860.0 - 450.0)
+        finally:
+            store.close()
+
+    def test_send_alert_rejects_http_scheme(self):
+        assert send_alert("Title", "Body", webhook_url="http://example.com/hook") is False
+
+    def test_daemon_rebalance_exception_uses_backoff_and_restores_signals(self, tmp_path, monkeypatch):
+        """Rebalance exceptions must hit backoff + MAX_ERROR_RETRIES, and signal handlers must restore on exit."""
+        import signal
+
+        bars, _ = _fixture_universe()
+        mon_open_utc = datetime(2026, 8, 17, 14, 0, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, is_open=True)
+        store = AlpacaStateStore(tmp_path / "daemon_exc.sqlite")
+        monkeypatch.setattr("execution.daemon.send_alert", lambda *a, **kw: True)
+        calls = 0
+
+        def boom(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("transient data outage")
+
+        monkeypatch.setattr("execution.daemon.execute_rebalance_cycle", boom)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        try:
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                error_cooldown_s=0.0, max_ticks=6, now_fn=lambda: mon_open_utc,
+            )
+            assert calls == MAX_ERROR_RETRIES
+            assert signal.getsignal(signal.SIGINT) is prev_sigint
+        finally:
+            store.close()
+
+    def test_daemon_eod_snapshot_skips_dry_run_and_persists_in_execute_mode(self, tmp_path):
+        """Dry-run daemon (execute=False) must NOT write EOD snapshots into live risk history."""
+        bars, as_of = _fixture_universe()
+        # Monday 16:10 EDT (20:10 UTC) — inside the >= 16:05 NY EOD snapshot window
+        eod_utc = datetime(2026, 8, 17, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=False)
+        store = AlpacaStateStore(tmp_path / "daemon_eod.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            store.record_snapshot(
+                ny_date=as_of, equity_usd=1860.0, cash_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            # 1. Dry-run daemon (execute=False, uncapped) must NOT write $100k into peak_equity_usd
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=None, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: eod_utc,
+            )
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+
+            # 2. Execution daemon (execute=True, capped at $1,860) DOES persist EOD snapshot cleanly
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: eod_utc,
+            )
+            row = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
+            assert int(row["n"]) == 2
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+        finally:
+            store.close()
+
+    def test_unposted_terminal_fill_remains_discoverable_and_reconciles_atomically(self, tmp_path):
+        """Even if a terminal order_fills row exists without an applied_sleeve_fills entry,
+        unreconciled_orders() must still surface it and reconcile_pending_orders() must post it once."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        store = AlpacaStateStore(tmp_path / "atomic_fill.sqlite")
+        try:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            run_id = store.start_rebalance_run(
+                period_key="2026-W49", rebal_date=as_of, as_of_date=as_of,
+                preset="m3", dry_run=False, equity_usd=1860.0, peak_equity_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, target_weights={"BIL": 1.0},
+            )
+            # Simulate a filled order_fills row whose sleeve ledger posting was interrupted
+            store.record_order_submitted(
+                run_id=run_id, client_order_id="cid-unposted-1", broker_order_id="b-99",
+                symbol="BIL", side="buy", requested_usd=900.0, requested_qty=None,
+                status="filled", filled_qty=10.0, filled_avg_price=90.0, quote_mid=90.0,
+            )
+            pending = store.unreconciled_orders()
+            assert len(pending) == 1
+            assert pending[0]["client_order_id"] == "cid-unposted-1"
+
+            client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=99_100.0, is_open=True)
+            client._orders_by_cid["cid-unposted-1"] = AlpacaOrder(
+                "b-99", "cid-unposted-1", "BIL", "buy", "filled", 900.0, None, 10.0, 90.0, now_mon, now_mon
+            )
+            from execution.rebalancer import reconcile_pending_orders
+
+            assert reconcile_pending_orders(client, store, 1860.0) == 1
+            assert float(store.get_kv("sleeve_cash_usd") or "0") == pytest.approx(960.0)
+            assert store.unreconciled_orders() == []
+        finally:
+            store.close()
+
+    def test_sleeve_baseline_excludes_uncapped_fills_from_reconciliation_and_repair(self, tmp_path):
+        path = tmp_path / "sleeve_baseline.sqlite"
+        as_of = date(2026, 11, 20)
+        with AlpacaStateStore(path) as store:
+            _, kd, dd = store.build_kill_switch(100_000.0, persist=False)
+            run_id = store.start_rebalance_run(
+                period_key="2026-W48", rebal_date=as_of, as_of_date=as_of,
+                preset="m3", dry_run=False, equity_usd=100_000.0, peak_equity_usd=100_000.0,
+                drawdown_pct=dd, decision=kd, target_weights={"BIL": 1.0},
+            )
+            store.record_order_fill(
+                run_id=run_id, client_order_id="uncapped-buy", broker_order_id="b1",
+                symbol="BIL", side="buy", requested_usd=900.0, requested_qty=None,
+                status="filled", filled_qty=10.0, filled_avg_price=90.0, quote_mid=90.0,
+            )
+            # The existing holding has appreciated to $1,000 when the cap is first enabled.
+            assert store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=1000.0, capital_cap_usd=1860.0,
+            ) == pytest.approx((1860.0, 860.0))
+
+        with AlpacaStateStore(path) as store:
+            assert store.unreconciled_orders() == []
+            assert store.apply_sleeve_fill(
+                side="buy", filled_qty=10.0, filled_avg_price=90.0, client_order_id="uncapped-buy",
+            ) == pytest.approx(860.0)
+            assert store._conn.execute("SELECT COUNT(*) FROM applied_sleeve_fills").fetchone()[0] == 0
+            store.record_order_fill(
+                run_id=run_id, client_order_id="later-sell", broker_order_id="b2",
+                symbol="BIL", side="sell", requested_usd=None, requested_qty=2.0,
+                status="filled", filled_qty=2.0, filled_avg_price=100.0, quote_mid=100.0,
+            )
+            assert [row["client_order_id"] for row in store.unreconciled_orders()] == ["later-sell"]
+            repaired = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
+            assert repaired["sleeve_cash_usd"] == pytest.approx(1060.0)
+            assert store.unreconciled_orders() == []
+
+    def test_daemon_heartbeat_resumes_risk_after_partial_fill_reconciles(self, tmp_path, monkeypatch, caplog):
+        now = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars={}, equity=100_000.0, is_open=False)
+        alerts = []
+        tick = 0
+        monkeypatch.setattr("execution.daemon.time", SimpleNamespace(monotonic=lambda: tick * 60.0))
+        monkeypatch.setattr("execution.daemon.send_alert", lambda title, *a, **kw: alerts.append((tick, title)))
+        caplog.set_level("INFO")
+
+        with AlpacaStateStore(tmp_path / "heartbeat.sqlite") as store:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=900.0, capital_cap_usd=1860.0,
+            )
+            _, kd, dd = store.build_kill_switch(1860.0, persist=False)
+            store.record_snapshot(
+                ny_date=now.date(), equity_usd=1860.0, cash_usd=960.0,
+                drawdown_pct=dd, decision=kd, positions={"BIL": 900.0},
+            )
+            run_id = store.start_rebalance_run(
+                period_key="2026-W34", rebal_date=now.date(), as_of_date=now.date(),
+                preset="m3", dry_run=False, equity_usd=1860.0, peak_equity_usd=1860.0,
+                drawdown_pct=dd, decision=kd, target_weights={"BIL": 1.0},
+            )
+            build_kill_switch = store.build_kill_switch
+            valuations = []
+
+            def record_valuation(equity, **kwargs):
+                valuations.append((tick, equity))
+                return build_kill_switch(equity, **kwargs)
+
+            monkeypatch.setattr(store, "build_kill_switch", record_valuation)
+
+            def next_tick():
+                nonlocal tick
+                tick += 1
+                if tick == 1:
+                    client._positions["BIL"] = AlpacaPosition("BIL", 10.0, 900.0, 90.0, 90.0, 0.0)
+                elif tick == 2:
+                    store.record_order_submitted(
+                        run_id=run_id, client_order_id="pending-sell", broker_order_id="b1",
+                        symbol="BIL", side="sell", requested_usd=None, requested_qty=10.0,
+                        status="new", filled_qty=0.0, filled_avg_price=None, quote_mid=90.0,
+                    )
+                    client._positions["BIL"] = AlpacaPosition("BIL", 5.0, 450.0, 90.0, 90.0, 0.0)
+                    client._orders_by_cid["pending-sell"] = AlpacaOrder(
+                        "b1", "pending-sell", "BIL", "sell", "partially_filled", None, 10.0, 5.0, 90.0, now, None,
+                    )
+                else:
+                    client._positions.clear()
+                    client._orders_by_cid["pending-sell"] = AlpacaOrder(
+                        "b1", "pending-sell", "BIL", "sell", "filled", None, 10.0, 10.0, 60.0, now, now,
+                    )
+                return now
+
+            assert run_daemon(
+                client, store, PRESETS["m3"], execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=1.0, poll_seconds=0.0, max_ticks=3, now_fn=next_tick,
+            ) == 0
+            assert valuations == [(1, 1860.0), (3, 1560.0)]
+            assert alerts == [(3, "[PAPER_EXEC] KillSwitch -> HALTED")]
+            assert "reconciliation pending: 1 unresolved managed order(s)" in caplog.text
+            assert store.unreconciled_orders() == []
+
+    def test_run_snapshot_defers_while_managed_orders_unresolved(self, tmp_path):
+        """run_snapshot() must defer valuation/persistence while unresolved managed orders exist."""
+        from execution.rebalancer import run_snapshot
+
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        pending = AlpacaOrder("o1", "cid-open", "BIL", "buy", "new", 500.0, None, 0.0, None, now_mon, None)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=False, open_orders=[pending])
+        store = AlpacaStateStore(tmp_path / "snap_defer.sqlite")
+        try:
+            rc_defer = run_snapshot(client, store, PRESETS["m3"], 1860.0)
+            assert rc_defer == 3
+            row0 = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
+            assert int(row0["n"]) == 0
+
+            # Once open order clears, snapshot succeeds and persists cleanly
+            client._open_orders.clear()
+            rc_ok = run_snapshot(client, store, PRESETS["m3"], 1860.0)
+            assert rc_ok == 0
+            row1 = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
+            assert int(row1["n"]) == 1
+        finally:
+            store.close()
+
+    def test_dry_run_daemon_failures_do_not_consume_execution_retries(self, tmp_path, monkeypatch):
+        """Dry-run rebalance exceptions / rc=3 must NEVER burn persisted execution retry budget."""
+        bars, _ = _fixture_universe()
+        mon_open_utc = datetime(2026, 8, 17, 14, 0, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, is_open=True)
+        store = AlpacaStateStore(tmp_path / "dry_retries.sqlite")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("dry-run data outage")
+
+        monkeypatch.setattr("execution.daemon.execute_rebalance_cycle", boom)
+        try:
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                error_cooldown_s=0.0, max_ticks=5, now_fn=lambda: mon_open_utc,
+            )
+            pkey = rebalance_period_key(mon_open_utc.date(), "weekly")
+            assert store.failure_retry_count(pkey, "m3") == 0
+        finally:
+            store.close()
+
+    def test_heartbeat_defers_on_open_orders_and_sleeve_cash_change(self, tmp_path, monkeypatch):
+        """Heartbeat must defer valuation when managed open orders exist OR sleeve_cash changes mid-read."""
+        bars, _ = _fixture_universe()
+        closed_utc = datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc)
+        pending = AlpacaOrder("o1", "cid-hb", "BIL", "buy", "new", 100.0, None, 0.0, None, closed_utc, None)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=False, open_orders=[pending])
+        store = AlpacaStateStore(tmp_path / "hb_gate.sqlite")
+        hb_calls = 0
+
+        def count_hb(*args, **kwargs):
+            nonlocal hb_calls
+            hb_calls += 1
+            return "HEARTBEAT"
+
+        monkeypatch.setattr("execution.daemon.format_heartbeat", count_hb)
+        try:
+            # 1. Open managed broker order -> heartbeat valuation MUST be deferred
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=15.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: closed_utc,
+            )
+            assert hb_calls == 0
+
+            # 2. Clear open orders, but mutate sleeve_cash_usd while list_positions() executes -> skip valuation
+            client._open_orders.clear()
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            orig_list_pos = client.list_positions
+
+            def racing_list_positions():
+                store.set_kv("sleeve_cash_usd", "900.000000")
+                return orig_list_pos()
+
+            client.list_positions = racing_list_positions  # type: ignore[method-assign]
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=15.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: closed_utc,
+            )
+            assert hb_calls == 0
+
+            # 3. Clean read -> heartbeat valuation runs normally
+            client.list_positions = orig_list_pos  # type: ignore[method-assign]
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=15.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: closed_utc,
+            )
+            assert hb_calls == 1
+        finally:
+            store.close()
+
+    def test_uncapped_live_rebalance_rejected_against_capped_state_file(self, tmp_path):
+        """Uncapped live execution / snapshot must fail fast (rc=3) on a capped virtual-sleeve state DB."""
+        from execution.rebalancer import run_snapshot
+
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=True)
+        store = AlpacaStateStore(tmp_path / "capped_guard.sqlite")
+        try:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            rc_exec, _ = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=False, capital_cap_usd=None, now_utc=now_mon
+            )
+            assert rc_exec == 3
+            assert len(client.submitted) == 0
+            assert run_snapshot(client, store, PRESETS["m3"], capital_cap_usd=None) == 3
+        finally:
+            store.close()
+
+    def test_killswitch_cooldown_tracks_distinct_period_keys_without_double_counting(self, tmp_path):
+        """Alternating period keys (e.g. W49 -> BW25 -> W49) must not double-count W49 during one hard halt."""
+        store = AlpacaStateStore(tmp_path / "ks_distinct.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(2000.0, persist=True)
+            store.record_snapshot(
+                ny_date=date(2026, 11, 20), equity_usd=2000.0, cash_usd=2000.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            store.build_kill_switch(1690.0, advance_period=True, persist=True, period_key="2026-W48")
+            store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W49")
+            store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-BW25")
+            # Re-visiting 2026-W49 must NOT increment again (still 2, not 3!)
+            store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W49")
+            assert store.get_kv("ks_periods_since_halt") == "2"
         finally:
             store.close()

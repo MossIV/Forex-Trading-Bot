@@ -44,8 +44,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Protocol
 
 from broker.base_adapter import BrokerAdapter
-from broker.openapi_client import OpenApiClient, OpenApiError, TRENDBAR_PERIOD, TIMEFRAME_PERIOD
-from broker.openapi_protocol import PayloadType
+from broker.openapi_client import OpenApiClient, OpenApiError, TIMEFRAME_PERIOD
 from core.pairs import split_pair
 from core.contracts import (
     AccountState,
@@ -725,11 +724,9 @@ class OpenApiAdapter(BrokerAdapter):
             trade = raw.get("tradeData") or {}
             symbol_id = int(trade.get("symbolId", 0))
             symbol_name = self._name_for_id(symbol_id)
-            digits = 5
             lot_size = 10_000_000
             try:
                 record = self._symbol_record(symbol_name)
-                digits = int(record.get("digits", 5))
                 lot_size = int(record.get("lotSize", 10_000_000))
             except OpenApiError:
                 pass      # fall back to defaults rather than dropping the position
@@ -882,7 +879,6 @@ class OpenApiAdapter(BrokerAdapter):
         position = next((p for p in self.get_open_positions() if p.ticket == ticket), None)
         if position is None:
             return False
-        digits = int(self._symbol_record(position.symbol).get("digits", 5))
         payload: dict[str, Any] = {"positionId": ticket}
         if sl is not None:
             payload["stopLoss"] = price_to_wire(sl)

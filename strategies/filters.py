@@ -35,7 +35,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.contracts import Candle, Direction, Signal, Timeframe
+from core.contracts import Candle, Direction, Signal
 from costs.model import CostModel
 from costs.symbol_costs import SymbolCosts
 from strategies.base import Strategy

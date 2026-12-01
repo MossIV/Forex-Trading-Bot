@@ -1,10 +1,10 @@
-"""Load the live market facts every analysis script needs, in one place.
+﻿"""Load the live market facts every analysis script needs, in one place.
 
 Symbol records, an FX table, and cached bars. Extracted because `rollover_impact.py` and
 `policy_robustness.py` both need it, and two copies of "how do we build the cost model" is
 exactly how two analyses end up silently measuring different things.
 
-The symbol records and the FX table come from the broker's own symbol list — the spreads,
+The symbol records and the FX table come from the broker's own symbol list â€” the spreads,
 commissions, and swap values are the account's, not assumptions. The bars come from the
 cache, which was filled from the broker (D-037), so the grid matches.
 """
@@ -31,7 +31,7 @@ UNIVERSE = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "EURJPY"]
 #: The pivot currency every rate is expressed against.
 ACCOUNT_CURRENCY = "NZD"
 
-#: Where the NAS spread profile lives by default. Absent → flat model, which is the
+#: Where the NAS spread profile lives by default. Absent â†’ flat model, which is the
 #: pre-D-048 behaviour and remains the default everywhere.
 DEFAULT_PROFILE_PATH = os.environ.get(
     "SPREAD_PROFILE_PATH",
@@ -40,14 +40,14 @@ DEFAULT_PROFILE_PATH = os.environ.get(
 
 
 def load_env() -> bool:
-    from scripts.fix_probe import load_env as _load
+    from core.env import load_env as _load
     return _load()
 
 
 def _fetch_live(preset: str, bars: int) -> tuple[dict[str, dict], dict[str, float]]:
     """Connect, read the symbol records and enough prices to build the FX table.
 
-    Kept separate so :func:`load_market` can treat the whole thing as optional — a live
+    Kept separate so :func:`load_market` can treat the whole thing as optional â€” a live
     broker is a convenience for refreshing facts, not a requirement for a backtest.
     """
     import os as _os
@@ -106,12 +106,12 @@ def load_market(
     """Return ``(flat_model, measured_model, bars_by_symbol)``.
 
     ``measured_model`` has the time-aware spread attached; ``flat_model`` does not. Returning
-    both is deliberate — every comparison should show what changed and by how much, and having
+    both is deliberate â€” every comparison should show what changed and by how much, and having
     the two side by side is what made D-048's 53% discrepancy visible.
 
     **A live broker is optional.** Symbol records and the FX table are account facts that do
     not change, so they are cached (``data/symbol_cache.py``) and the run proceeds offline when
-    the broker is unavailable — which is what an expired token used to block, for no good
+    the broker is unavailable â€” which is what an expired token used to block, for no good
     reason. Set ``offline=True`` to skip the connection attempt entirely.
 
     ``timeframe`` selects which cached series to replay. It defaults to H4, so every existing
@@ -127,7 +127,7 @@ def load_market(
             store.save(records, rates)          # refresh the cache opportunistically
             if not quiet:
                 print(f"  live symbol records refreshed ({store.describe()})")
-        except Exception as exc:                # noqa: BLE001 — any failure means "go offline"
+        except Exception as exc:                # noqa: BLE001 â€” any failure means "go offline"
             if not quiet:
                 print(f"  live broker unavailable ({type(exc).__name__}); using the cache")
 
@@ -179,7 +179,7 @@ def load_market(
             for symbol, rows in bars_by_symbol.items()
         )
         if worst < 0.05:
-            print(f"  WARNING: the spread profile covers only {worst:.1%} of this period — the "
+            print(f"  WARNING: the spread profile covers only {worst:.1%} of this period â€” the "
                   f"measured model is effectively INERT here, so these are FLAT (optimistic) "
                   f"costs, not measured ones.")
 

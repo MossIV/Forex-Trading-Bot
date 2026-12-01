@@ -1,8 +1,8 @@
-"""Phase 4 gate (G-4): the harness must FAIL a deliberately overfit control.
+﻿"""Phase 4 gate (G-4): the harness must FAIL a deliberately overfit control.
 
 The order here is deliberate and is the whole point:
 
-  1. **Run the control first.** A grid of `NoiseStrategy` seeds — a strategy with
+  1. **Run the control first.** A grid of `NoiseStrategy` seeds â€” a strategy with
      parameters and *no edge whatsoever*. If the harness does not reject it, the harness
      is measuring something other than skill and nothing it says about a real strategy is
      worth reading.
@@ -107,14 +107,14 @@ def main() -> int:
     args = parser.parse_args()
 
     print("=" * 86)
-    print("PHASE 4 — VALIDATION GATE (G-4)")
+    print("PHASE 4 â€” VALIDATION GATE (G-4)")
     print("=" * 86)
     print(f"  declared BEFORE any result: selection on the first {SELECTION_FRACTION:.0%}, "
           f"out-of-sample on the last {1 - SELECTION_FRACTION:.0%}")
     print(f"  account preset: {args.preset}   symbols: {', '.join(args.symbols)}")
 
     # ---- data + costs -------------------------------------------------- #
-    from scripts.fix_probe import load_env
+    from core.env import load_env
     if not load_env():
         return 2
     from broker.openapi_adapter import OpenApiAdapter
@@ -163,16 +163,16 @@ def main() -> int:
             if bars:
                 bars_by_symbol[symbol] = bars[-args.bars:]
     if not bars_by_symbol:
-        print("no cached bars — run scripts/fetch_broker_history.py first")
+        print("no cached bars â€” run scripts/fetch_broker_history.py first")
         return 1
 
     config = BacktestConfig(initial_balance=args.balance, fixed_lots=args.lots)
 
     # ------------------------------------------------------------------ #
-    # 1. THE CONTROL — must be rejected
+    # 1. THE CONTROL â€” must be rejected
     # ------------------------------------------------------------------ #
     print(f"\n{'=' * 86}")
-    print("STEP 1 — CONTROL: a noise strategy with parameters and no edge")
+    print("STEP 1 â€” CONTROL: a noise strategy with parameters and no edge")
     print("=" * 86)
     ledger = TrialLedger(args.ledger)
     control_runs: dict[str, list] = {}
@@ -209,7 +209,7 @@ def main() -> int:
 
     if control_verdict.passed:
         print("\n" + "!" * 86)
-        print("G-4 FAILED — the harness PASSED a strategy with no edge.")
+        print("G-4 FAILED â€” the harness PASSED a strategy with no edge.")
         print("Nothing it says about a real strategy is worth reading until this is fixed.")
         print("!" * 86)
         return 1
@@ -218,10 +218,10 @@ def main() -> int:
           f"({len(control_verdict.failures)} check(s) failed)")
 
     # ------------------------------------------------------------------ #
-    # 2. THE REAL STRATEGIES — reported, not blessed
+    # 2. THE REAL STRATEGIES â€” reported, not blessed
     # ------------------------------------------------------------------ #
     print(f"\n{'=' * 86}")
-    print("STEP 2 — the real strategies, on the same harness")
+    print("STEP 2 â€” the real strategies, on the same harness")
     print("=" * 86)
 
     for family, (strategy_class, grid) in REAL_GRIDS.items():

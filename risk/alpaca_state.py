@@ -9,11 +9,12 @@ restarts or cron/systemd re-triggers:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from risk.killswitch import KillDecision, KillState, KillSwitch, KillSwitchConfig
 
@@ -57,6 +58,21 @@ class AlpacaStateStore:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        """Acquire an exclusive SQLite write lock (BEGIN IMMEDIATE) before reading and writing."""
+        if self._conn.in_transaction:
+            yield
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.rollback()
+            raise
+        else:
+            self._conn.commit()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -121,6 +137,10 @@ class AlpacaStateStore:
                 applied_utc TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sleeve_baseline_fills (
+                client_order_id TEXT PRIMARY KEY
+            );
+
             CREATE TABLE IF NOT EXISTS applied_sleeve_dividends (
                 activity_id TEXT PRIMARY KEY,
                 symbol TEXT NOT NULL,
@@ -139,7 +159,7 @@ class AlpacaStateStore:
         ).fetchone()
         return str(row["value"]) if row is not None else None
 
-    def set_kv(self, key: str, value: str) -> None:
+    def set_kv(self, key: str, value: str, *, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO kv_state (key, value, updated_utc)
@@ -150,7 +170,8 @@ class AlpacaStateStore:
             """,
             (key, value, datetime.now(timezone.utc).isoformat(timespec="seconds")),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def compute_tracked_equity(
         self,
@@ -180,10 +201,30 @@ class AlpacaStateStore:
         else:
             sleeve_cash = max(0.0, float(capital_cap_usd) - float(managed_pos_val))
             if persist:
-                self.set_kv("sleeve_cash_usd", f"{sleeve_cash:.6f}")
-                self.set_kv("sleeve_initial_cap_usd", f"{float(capital_cap_usd):.6f}")
-                if self.get_kv("sleeve_initialized_date") is None:
-                    self.set_kv("sleeve_initialized_date", datetime.now(timezone.utc).date().isoformat())
+                with self._write_tx():
+                    existing = self.get_kv("sleeve_cash_usd")
+                    if existing is not None:
+                        sleeve_cash = float(existing)
+                    else:
+                        # The position valuation already reflects terminal executions before the sleeve existed.
+                        self._conn.execute(
+                            """
+                            INSERT OR IGNORE INTO sleeve_baseline_fills (client_order_id)
+                            SELECT client_order_id FROM order_fills
+                            WHERE id IN (SELECT MAX(id) FROM order_fills GROUP BY client_order_id)
+                              AND status IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                              AND filled_qty > 0
+                            """
+                        )
+                        self.set_kv("sleeve_cash_usd", f"{sleeve_cash:.6f}", commit=False)
+                        # Always record opening cash (even when no historical fill rows exist) so
+                        # repair_state preserves pre-existing positions opened before the DB tracked fills.
+                        self.set_kv("sleeve_initial_cash_usd", f"{sleeve_cash:.6f}", commit=False)
+                        self.set_kv("sleeve_initial_cap_usd", f"{float(capital_cap_usd):.6f}", commit=False)
+                        if self.get_kv("sleeve_initialized_date") is None:
+                            self.set_kv(
+                                "sleeve_initialized_date", datetime.now(timezone.utc).date().isoformat(), commit=False,
+                            )
 
         sleeve_equity = min(float(account_equity), sleeve_cash + float(managed_pos_val))
         return sleeve_equity, sleeve_cash
@@ -218,30 +259,33 @@ class AlpacaStateStore:
         Returns the updated ``sleeve_cash_usd`` when newly credited, or ``None`` if the
         dividend was already applied, non-positive, or sleeve-cap tracking is inactive.
         """
-        stored = self.get_kv("sleeve_cash_usd")
-        if stored is None or net_amount_usd <= 0 or not activity_id:
+        if net_amount_usd <= 0 or not activity_id:
             return None
-        seen = self._conn.execute(
-            "SELECT 1 FROM applied_sleeve_dividends WHERE activity_id = ?",
-            (activity_id,),
-        ).fetchone()
-        if seen is not None:
-            return None
-        cash = float(stored) + float(net_amount_usd)
-        self._conn.execute(
-            """
-            INSERT INTO applied_sleeve_dividends (activity_id, symbol, pay_date, net_amount_usd, applied_utc)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                activity_id,
-                symbol.upper(),
-                pay_date.isoformat(),
-                float(net_amount_usd),
-                datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            ),
-        )
-        self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
+        with self._write_tx():
+            stored = self.get_kv("sleeve_cash_usd")
+            if stored is None:
+                return None
+            seen = self._conn.execute(
+                "SELECT 1 FROM applied_sleeve_dividends WHERE activity_id = ?",
+                (activity_id,),
+            ).fetchone()
+            if seen is not None:
+                return None
+            cash = float(stored) + float(net_amount_usd)
+            self._conn.execute(
+                """
+                INSERT INTO applied_sleeve_dividends (activity_id, symbol, pay_date, net_amount_usd, applied_utc)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    activity_id,
+                    symbol.upper(),
+                    pay_date.isoformat(),
+                    float(net_amount_usd),
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
+            )
+            self.set_kv("sleeve_cash_usd", f"{cash:.6f}", commit=False)
         return cash
 
     def total_sleeve_dividends_usd(self) -> float:
@@ -257,39 +301,85 @@ class AlpacaStateStore:
         filled_qty: float,
         filled_avg_price: float | None,
         client_order_id: str | None = None,
+        commit: bool = True,
     ) -> float | None:
         """Idempotently debit/credit the virtual sleeve cash ledger on a filled order."""
-        stored = self.get_kv("sleeve_cash_usd")
-        if stored is None or filled_avg_price is None or filled_qty <= 0 or filled_avg_price <= 0:
-            return float(stored) if stored is not None else None
-        if client_order_id:
-            seen = self._conn.execute(
-                "SELECT 1 FROM applied_sleeve_fills WHERE client_order_id = ?",
-                (client_order_id,),
-            ).fetchone()
-            if seen is not None:
-                return float(stored)
-        cash = float(stored)
-        notional = float(filled_qty) * float(filled_avg_price)
-        if side.lower() == "sell":
-            cash += notional
-        elif side.lower() == "buy":
-            cash = max(0.0, cash - notional)
-        if client_order_id:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO applied_sleeve_fills (client_order_id, side, notional_usd, applied_utc)
-                VALUES (?, ?, ?, ?)
-                """,
-                (client_order_id, side.lower(), notional, datetime.now(timezone.utc).isoformat(timespec="seconds")),
-            )
-        self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
-        return cash
+        def _apply_locked() -> float | None:
+            stored = self.get_kv("sleeve_cash_usd")
+            if stored is None or filled_avg_price is None or filled_qty <= 0 or filled_avg_price <= 0:
+                return float(stored) if stored is not None else None
+            if client_order_id:
+                seen = self._conn.execute(
+                    """
+                    SELECT 1 FROM applied_sleeve_fills WHERE client_order_id = ?
+                    UNION ALL
+                    SELECT 1 FROM sleeve_baseline_fills WHERE client_order_id = ?
+                    """,
+                    (client_order_id, client_order_id),
+                ).fetchone()
+                if seen is not None:
+                    return float(stored)
+            cash = float(stored)
+            notional = float(filled_qty) * float(filled_avg_price)
+            if side.lower() == "sell":
+                cash += notional
+            elif side.lower() == "buy":
+                cash = max(0.0, cash - notional)
+            if client_order_id:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO applied_sleeve_fills (client_order_id, side, notional_usd, applied_utc)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (client_order_id, side.lower(), notional, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                )
+            self.set_kv("sleeve_cash_usd", f"{cash:.6f}", commit=False)
+            return cash
 
-    def unreconciled_orders(self) -> list[dict[str, Any]]:
-        """Return latest order_fills rows whose client_order_id is still non-terminal."""
-        rows = self._conn.execute(
-            """
+        if commit:
+            with self._write_tx():
+                return _apply_locked()
+        return _apply_locked()
+
+    def unreconciled_orders(
+        self,
+        *,
+        include_sleeve: bool | None = None,
+        symbols: Iterable[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return latest order_fills rows still non-terminal or missing sleeve ledger posting.
+
+        Pass ``include_sleeve=(capital_cap_usd is not None)`` so uncapped invocations never loop
+        on sleeve-owned terminal rows, and ``symbols=cfg.all_symbols`` to scope to managed ETFs.
+        """
+        sleeve_active = (self.get_kv("sleeve_cash_usd") is not None) if include_sleeve is None else bool(include_sleeve)
+        sym_filter = sorted({s.upper() for s in symbols}) if symbols is not None else None
+
+        params: list[Any] = []
+        where_clauses: list[str] = []
+        if sleeve_active:
+            where_clauses.append(
+                """(
+                    f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                    OR (
+                        f.filled_qty > 0
+                        AND f.filled_avg_price IS NOT NULL
+                        AND f.client_order_id NOT IN (SELECT client_order_id FROM applied_sleeve_fills)
+                        AND f.client_order_id NOT IN (SELECT client_order_id FROM sleeve_baseline_fills)
+                    )
+                )"""
+            )
+        else:
+            where_clauses.append("f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')")
+
+        if sym_filter is not None:
+            if not sym_filter:
+                return []
+            placeholders = ",".join("?" for _ in sym_filter)
+            where_clauses.append(f"f.symbol IN ({placeholders})")
+            params.extend(sym_filter)
+
+        sql = f"""
             SELECT f.*
             FROM order_fills f
             INNER JOIN (
@@ -297,10 +387,10 @@ class AlpacaStateStore:
                 FROM order_fills
                 GROUP BY client_order_id
             ) latest ON f.id = latest.max_id
-            WHERE f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+            WHERE {' AND '.join(where_clauses)}
             ORDER BY f.id ASC
-            """
-        ).fetchall()
+        """
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
     def update_order_fill_terminal(
@@ -312,6 +402,7 @@ class AlpacaStateStore:
         filled_qty: float,
         filled_avg_price: float | None,
         quote_mid: float | None,
+        commit: bool = True,
     ) -> float | None:
         """Update a previously non-terminal order_fills row once broker confirms terminal status."""
         slip_bps: float | None = None
@@ -326,8 +417,43 @@ class AlpacaStateStore:
             """,
             (status.lower(), float(filled_qty), filled_avg_price, slip_bps, int(row_id)),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
         return slip_bps
+
+    def commit_terminal_order_fill(
+        self,
+        *,
+        row_id: int,
+        client_order_id: str,
+        side: str,
+        status: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+        quote_mid: float | None,
+        post_to_sleeve: bool,
+    ) -> tuple[float | None, float | None]:
+        """Atomically persist terminal order status AND sleeve cash ledger update under BEGIN IMMEDIATE."""
+        with self._write_tx():
+            new_cash: float | None = None
+            if post_to_sleeve and filled_qty > 0:
+                new_cash = self.apply_sleeve_fill(
+                    side=side,
+                    filled_qty=filled_qty,
+                    filled_avg_price=filled_avg_price,
+                    client_order_id=client_order_id,
+                    commit=False,
+                )
+            slip_bps = self.update_order_fill_terminal(
+                row_id=row_id,
+                side=side,
+                status=status,
+                filled_qty=filled_qty,
+                filled_avg_price=filled_avg_price,
+                quote_mid=quote_mid,
+                commit=False,
+            )
+        return slip_bps, new_cash
 
     def repair_state(
         self,
@@ -339,16 +465,20 @@ class AlpacaStateStore:
         old_peak = self.peak_equity_usd()
         recomputed_cash: float | None = None
         if capital_cap_usd is not None:
-            init_cap = float(self.get_kv("sleeve_initial_cap_usd") or capital_cap_usd)
+            initial_cash = float(
+                self.get_kv("sleeve_initial_cash_usd") or self.get_kv("sleeve_initial_cap_usd") or capital_cap_usd
+            )
             rows = self._conn.execute(
                 """
                 SELECT client_order_id, side, MAX(filled_qty) AS fq, MAX(filled_avg_price) AS fp
                 FROM order_fills
-                WHERE status = 'filled' AND filled_qty > 0 AND filled_avg_price IS NOT NULL
+                WHERE status IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                  AND filled_qty > 0 AND filled_avg_price IS NOT NULL
+                  AND client_order_id NOT IN (SELECT client_order_id FROM sleeve_baseline_fills)
                 GROUP BY client_order_id, side
                 """
             ).fetchall()
-            cash = init_cap
+            cash = initial_cash
             now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
             for r in rows:
                 notional = float(r["fq"]) * float(r["fp"])
@@ -383,6 +513,7 @@ class AlpacaStateStore:
             self.set_kv("ks_halted_at_drawdown", "")
             self.set_kv("ks_reduced_at_drawdown", "")
             self.set_kv("ks_periods_since_halt", "0")
+            self.set_kv("ks_counted_periods", "[]")
         return {
             "old_peak": old_peak,
             "new_peak": new_peak,
@@ -403,6 +534,7 @@ class AlpacaStateStore:
         *,
         advance_period: bool = False,
         persist: bool = False,
+        period_key: str | None = None,
     ) -> tuple[KillSwitch, KillDecision, float]:
         """Reconstruct a D-010 KillSwitch with persisted peak, hysteresis, and cooldown.
 
@@ -414,6 +546,8 @@ class AlpacaStateStore:
           (e.g. ``10.1% -> < 8.1%``), eliminating oscillation on the 10% boundary.
         * Pass ``advance_period=True`` ONLY on scheduled rebalance evaluations (never on 15m
           heartbeats or ``--status`` reads), and ``persist=True`` on rebalance/EOD snapshots.
+        * When ``period_key`` is supplied, cooldown advances at most once per ``period_key`` so
+          multiple spread-guard retries within the same week cannot burn multiple cooldown weeks.
         """
         cfg = config or ALPACA_KILLSWITCH_CONFIG
         stored_peak = self.peak_equity_usd()
@@ -423,21 +557,36 @@ class AlpacaStateStore:
         raw_halted = (self.get_kv("ks_halted_at_drawdown") or "").strip()
         raw_reduced = (self.get_kv("ks_reduced_at_drawdown") or "").strip()
         raw_periods = (self.get_kv("ks_periods_since_halt") or "0").strip()
+        raw_counted = (self.get_kv("ks_counted_periods") or "").strip()
+        counted_periods: set[str] = set()
+        if raw_counted:
+            counted_periods = {str(p) for p in json.loads(raw_counted)}
+        else:
+            legacy_last = (self.get_kv("ks_last_advanced_period") or "").strip()
+            if legacy_last:
+                counted_periods.add(legacy_last)
 
         halted_at = float(raw_halted) if raw_halted else None
         reduced_at = float(raw_reduced) if raw_reduced else None
         periods_since_halt = int(raw_periods) if raw_periods else 0
 
+        should_advance = advance_period and (period_key is None or period_key not in counted_periods)
+        new_counted = set(counted_periods)
+
         dd = ks.drawdown(current_equity_usd)
+        new_halted: float | None
+        new_reduced: float | None
 
         if halted_at is not None:
             ks.halted_at_drawdown = halted_at
-            # KillSwitch.evaluate() always increments trades_since_halt by 1 when halted;
-            # subtract 1 when advance_period=False so read-only checks never burn cooldown.
-            ks.trades_since_halt = periods_since_halt if advance_period else (periods_since_halt - 1)
-            decision = ks.evaluate(current_equity_usd)
+            ks.trades_since_halt = periods_since_halt
+            decision = ks.evaluate(current_equity_usd, advance_cooldown=should_advance)
             new_halted = ks.halted_at_drawdown
-            new_periods = ks.trades_since_halt if advance_period else periods_since_halt
+            new_periods = ks.trades_since_halt
+            if new_halted is None:
+                new_counted.clear()
+            elif should_advance and period_key is not None:
+                new_counted.add(period_key)
             # If hard halt just cleared, still respect soft-halt tier if dd >= reduced_drawdown
             new_reduced = dd if (new_halted is None and dd >= cfg.reduced_drawdown) else None
         else:
@@ -446,6 +595,7 @@ class AlpacaStateStore:
             new_periods = 0
             if new_halted is not None:
                 new_reduced = None
+                new_counted = {period_key} if period_key is not None else set()
             elif dd >= cfg.reduced_drawdown:
                 # Latch the initial trigger drawdown (keep existing trigger if already latched)
                 new_reduced = reduced_at if reduced_at is not None else dd
@@ -466,9 +616,11 @@ class AlpacaStateStore:
                 new_reduced = None
 
         if persist:
-            self.set_kv("ks_halted_at_drawdown", f"{new_halted:.6f}" if new_halted is not None else "")
-            self.set_kv("ks_reduced_at_drawdown", f"{new_reduced:.6f}" if new_reduced is not None else "")
-            self.set_kv("ks_periods_since_halt", str(int(new_periods)))
+            with self._write_tx():
+                self.set_kv("ks_halted_at_drawdown", f"{new_halted:.6f}" if new_halted is not None else "", commit=False)
+                self.set_kv("ks_reduced_at_drawdown", f"{new_reduced:.6f}" if new_reduced is not None else "", commit=False)
+                self.set_kv("ks_periods_since_halt", str(int(new_periods)), commit=False)
+                self.set_kv("ks_counted_periods", json.dumps(sorted(new_counted)), commit=False)
 
         return ks, decision, dd
 
@@ -608,6 +760,7 @@ class AlpacaStateStore:
             ),
         )
         self._conn.commit()
+        assert cur.lastrowid is not None
         return int(cur.lastrowid)
 
     def finish_rebalance_run(self, run_id: int, status: str, notes: str = "") -> None:
@@ -616,6 +769,53 @@ class AlpacaStateStore:
             (status, notes, int(run_id)),
         )
         self._conn.commit()
+
+    def record_order_submitted(
+        self,
+        *,
+        run_id: int,
+        client_order_id: str,
+        broker_order_id: str,
+        symbol: str,
+        side: str,
+        requested_usd: float | None,
+        requested_qty: float | None,
+        status: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+        quote_mid: float | None,
+    ) -> int:
+        """Persist an acknowledged order immediately before polling so crashes remain reconcilable."""
+        slip_bps: float | None = None
+        if filled_avg_price is not None and quote_mid is not None and quote_mid > 0:
+            sign = 1.0 if side.lower() == "buy" else -1.0
+            slip_bps = sign * ((filled_avg_price - quote_mid) / quote_mid) * 10_000.0
+        cur = self._conn.execute(
+            """
+            INSERT INTO order_fills
+                (run_id, ts_utc, client_order_id, broker_order_id, symbol, side,
+                 requested_usd, requested_qty, status, filled_qty, filled_avg_price, quote_mid, slippage_bps)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(run_id),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                client_order_id,
+                broker_order_id,
+                symbol.upper(),
+                side.lower(),
+                requested_usd,
+                requested_qty,
+                status.lower(),
+                float(filled_qty),
+                filled_avg_price,
+                quote_mid,
+                slip_bps,
+            ),
+        )
+        self._conn.commit()
+        assert cur.lastrowid is not None
+        return int(cur.lastrowid)
 
     def record_order_fill(
         self,

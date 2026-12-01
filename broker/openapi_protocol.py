@@ -45,7 +45,7 @@ from typing import Any, Iterator, Mapping
 
 __all__ = [
     "PayloadType",
-    "PAYLOAD_NAME",
+    "payload_name",
     "Framing",
     "OpenApiProtocolError",
     "MessageFramer",

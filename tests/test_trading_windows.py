@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-import pytest
 
 from backtest.engine import BacktestConfig, run_backtest
 from core.contracts import Candle, Direction, Signal, Timeframe

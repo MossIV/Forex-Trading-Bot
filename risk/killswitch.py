@@ -95,14 +95,19 @@ class KillSwitch:
             return 0.0
         return (self.peak_equity - equity) / self.peak_equity
 
-    def evaluate(self, equity: float) -> KillDecision:
-        """The current tier. Call before every entry and after every close."""
+    def evaluate(self, equity: float, *, advance_cooldown: bool = True) -> KillDecision:
+        """The current tier. Call before every entry and after every close.
+
+        Pass ``advance_cooldown=False`` for read-only checks (such as heartbeats or
+        status queries) so they never burn through a halt cooldown.
+        """
         dd = self.drawdown(equity)
         cfg = self.config
 
         # --- re-arm logic, checked first so recovery is possible at all --- #
         if self.halted_at_drawdown is not None:
-            self.trades_since_halt += 1
+            if advance_cooldown:
+                self.trades_since_halt += 1
             recovered = dd < (self.halted_at_drawdown - cfg.recovery_margin)
             cooled = self.trades_since_halt >= cfg.cooldown_trades
             if recovered and cooled:

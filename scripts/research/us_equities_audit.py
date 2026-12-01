@@ -1,6 +1,6 @@
-"""Read-only BlackBull Open API audit of US Equity CFDs for Path A (5m Stocks-in-Play ORB).
+﻿"""Read-only BlackBull Open API audit of US Equity CFDs for Path A (5m Stocks-in-Play ORB).
 
-Strictly read-only — NO orders, NO credentials or account IDs echoed.
+Strictly read-only â€” NO orders, NO credentials or account IDs echoed.
 Measures the exact broker realities that decide whether a 3,400 NZD account can trade US
 single-stock CFDs intraday (09:30 -> 15:55 NY, zero overnight swap):
   1. Exact count of enabled US stock CFDs (regular vs `-24` extended-hours).
@@ -29,7 +29,7 @@ from broker.openapi_client import MorePayload, OpenApiClient, trendbars_to_candl
 from core.contracts import Timeframe, utcnow  # noqa: E402
 from costs.model import FxRates  # noqa: E402
 from data.symbol_cache import DEFAULT_SYMBOL_CACHE_PATH, SymbolRecordCache  # noqa: E402
-from scripts.fix_probe import load_env  # noqa: E402
+from core.env import load_env  # noqa: E402
 from strategies.indicators import atr  # noqa: E402
 
 SAMPLE_TICKERS = [
@@ -63,7 +63,7 @@ def main() -> int:
         acct_lev = float(trader.get("leverageInCents", 2000)) / 100.0
         now_utc = utcnow()
         print("=" * 108)
-        print("BLACKBULL OPEN API — US EQUITY CFD AUDIT (PATH A FEASIBILITY GATE, READ-ONLY)")
+        print("BLACKBULL OPEN API â€” US EQUITY CFD AUDIT (PATH A FEASIBILITY GATE, READ-ONLY)")
         print(f"  timestamp : {now_utc:%Y-%m-%d %H:%M:%S} UTC ({now_utc.strftime('%A')})")
         print(f"  broker    : {acct.get('brokerTitleShort') or acct.get('brokerName')} "
               f"(isLive={acct.get('isLive')}, account leverage=1:{acct_lev:g}, NZD/USD={nzd_per_usd:.4f})")

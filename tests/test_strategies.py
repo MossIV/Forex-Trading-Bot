@@ -16,7 +16,6 @@ from data.feed import SyntheticFeed
 from strategies.base import Strategy, StrategyContext, StrategyError
 from strategies.bollinger_meanrev import BollingerMeanReversion
 from strategies.ma_crossover import MaCrossover
-from strategies.ml_stub import MlStub, default_model
 from strategies.registry import StrategyRegistry, build_strategies, load_strategy
 from strategies.signal_log import SignalLog, summarise
 
@@ -40,7 +39,7 @@ def collect(strategy: Strategy, candles: list[Candle]) -> list[tuple[int, Candle
     return out
 
 
-ALL_STRATEGIES = [MaCrossover, BollingerMeanReversion, MlStub]
+ALL_STRATEGIES = [MaCrossover, BollingerMeanReversion]
 
 
 # --------------------------------------------------------------------------- #
@@ -111,7 +110,6 @@ class TestRegistry:
     @pytest.mark.parametrize("module,expected", [
         ("strategies.ma_crossover", MaCrossover),
         ("strategies.bollinger_meanrev", BollingerMeanReversion),
-        ("strategies.ml_stub", MlStub),
     ])
     def test_loads_by_module_path(self, module, expected):
         assert load_strategy(module) is expected
@@ -276,35 +274,6 @@ class TestBollingerMeanReversion:
         strict = BollingerMeanReversion(symbols=UNIVERSE,
                                         params={"max_extension_fraction": 0.0})
         assert collect(strict, series(bars=600)) == []
-
-
-class TestMlStub:
-    def test_default_model_is_bounded(self):
-        assert -1.0 <= default_model([0.0, 0.5]) <= 1.0
-
-    def test_a_bullish_model_produces_long_signals(self):
-        strategy = MlStub(symbols=UNIVERSE, model=lambda features: 0.9)
-        emitted = collect(strategy, series())
-        assert emitted and all(s.direction is Direction.LONG for _, _, s in emitted)
-
-    def test_a_bearish_model_produces_short_signals(self):
-        strategy = MlStub(symbols=UNIVERSE, model=lambda features: -0.9)
-        emitted = collect(strategy, series())
-        assert emitted and all(s.direction is Direction.SHORT for _, _, s in emitted)
-
-    def test_an_undecided_model_emits_nothing(self):
-        strategy = MlStub(symbols=UNIVERSE, model=lambda features: 0.01)
-        assert collect(strategy, series()) == []
-
-    def test_the_model_is_named_in_metadata(self):
-        strategy = MlStub(symbols=UNIVERSE, model=lambda features: 0.9)
-        _, _, signal = collect(strategy, series())[0]
-        assert signal.metadata["model"] == "<lambda>"
-
-    def test_features_are_returns_not_prices(self):
-        strategy = MlStub(symbols=UNIVERSE)
-        features = strategy.build_features(series(bars=5))
-        assert all(abs(f) < 1.0 for f in features), "returns should be small, not price levels"
 
 
 # --------------------------------------------------------------------------- #

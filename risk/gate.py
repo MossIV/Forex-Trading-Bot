@@ -34,13 +34,13 @@ from __future__ import annotations
 import math
 import statistics
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Sequence
 
 from costs.symbol_costs import SymbolCosts
 from core.contracts import Candle, Direction
-from risk.manager import Approval, OpenPosition, RiskManager, VetoCode
+from risk.manager import OpenPosition, RiskManager, VetoCode
 from risk.sizing import RiskBudget, size_position
 
 __all__ = ["EntryRequest", "EntryOutcome", "RiskGate"]

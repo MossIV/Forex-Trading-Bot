@@ -1,6 +1,6 @@
-"""Fetch BlackBull M5 & D1 bar history + symbol records for a broad 83-stock US equity basket.
+﻿"""Fetch BlackBull M5 & D1 bar history + symbol records for a broad 83-stock US equity basket.
 
-Strictly read-only — NO orders. Writes to a dedicated SQLite cache (`data/cache/us_equities.sqlite`)
+Strictly read-only â€” NO orders. Writes to a dedicated SQLite cache (`data/cache/us_equities.sqlite`)
 and symbol store (`reports/us_equities_records.json`) so the core FX cache stays untouched and
 every Path A (5m Stocks-in-Play ORB) backtest runs 100% offline and reproducibly.
 
@@ -25,7 +25,7 @@ from broker.openapi_client import MorePayload, OpenApiClient, trendbars_to_candl
 from core.contracts import Timeframe, utcnow  # noqa: E402
 from data.cache import OHLCVCache  # noqa: E402
 from data.symbol_cache import DEFAULT_SYMBOL_CACHE_PATH, SymbolRecordCache  # noqa: E402
-from scripts.fix_probe import load_env  # noqa: E402
+from core.env import load_env  # noqa: E402
 
 US_CACHE_PATH = Path("data/cache/us_equities.sqlite")
 US_RECORDS_PATH = Path("reports/us_equities_records.json")
@@ -33,7 +33,7 @@ US_RECORDS_PATH = Path("reports/us_equities_records.json")
 #: Pre-declared broad cross-sector US liquid stock basket (83 enabled tickers on BlackBull).
 #: Selected across 9 sectors (Semis, MegaTech/Cloud, Consumer/Internet, EV/Industrials,
 #: Financials/Fintech/Crypto, Energy, Retail/Media, Travel/Gaming, China ADRs/Metals)
-#: BEFORE inspecting any M5 backtest results — no survivorship cherry-picking.
+#: BEFORE inspecting any M5 backtest results â€” no survivorship cherry-picking.
 US_BASKET: list[str] = [
     # Semis & Hardware
     "NVDA", "AMD", "AVGO", "INTC", "MU", "QCOM", "TSM", "MRVL", "AMAT",
