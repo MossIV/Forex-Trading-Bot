@@ -886,3 +886,41 @@ class TestStateAndRunner:
             assert store.peak_equity_usd() == pytest.approx(1860.0)
         finally:
             store.close()
+
+    def test_unposted_terminal_fill_remains_discoverable_and_reconciles_atomically(self, tmp_path):
+        """Even if a terminal order_fills row exists without an applied_sleeve_fills entry,
+        unreconciled_orders() must still surface it and reconcile_pending_orders() must post it once."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        store = AlpacaStateStore(tmp_path / "atomic_fill.sqlite")
+        try:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            run_id = store.start_rebalance_run(
+                period_key="2026-W49", rebal_date=as_of, as_of_date=as_of,
+                preset="m3", dry_run=False, equity_usd=1860.0, peak_equity_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, target_weights={"BIL": 1.0},
+            )
+            # Simulate a filled order_fills row whose sleeve ledger posting was interrupted
+            store.record_order_submitted(
+                run_id=run_id, client_order_id="cid-unposted-1", broker_order_id="b-99",
+                symbol="BIL", side="buy", requested_usd=900.0, requested_qty=None,
+                status="filled", filled_qty=10.0, filled_avg_price=90.0, quote_mid=90.0,
+            )
+            pending = store.unreconciled_orders()
+            assert len(pending) == 1
+            assert pending[0]["client_order_id"] == "cid-unposted-1"
+
+            client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=99_100.0, is_open=True)
+            client._orders_by_cid["cid-unposted-1"] = AlpacaOrder(
+                "b-99", "cid-unposted-1", "BIL", "buy", "filled", 900.0, None, 10.0, 90.0, now_mon, now_mon
+            )
+            from execution.rebalancer import reconcile_pending_orders
+
+            assert reconcile_pending_orders(client, store, 1860.0) == 1
+            assert float(store.get_kv("sleeve_cash_usd") or "0") == pytest.approx(960.0)
+            assert store.unreconciled_orders() == []
+        finally:
+            store.close()

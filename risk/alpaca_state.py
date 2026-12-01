@@ -259,6 +259,7 @@ class AlpacaStateStore:
         filled_qty: float,
         filled_avg_price: float | None,
         client_order_id: str | None = None,
+        commit: bool = True,
     ) -> float | None:
         """Idempotently debit/credit the virtual sleeve cash ledger on a filled order."""
         stored = self.get_kv("sleeve_cash_usd")
@@ -277,7 +278,8 @@ class AlpacaStateStore:
             cash += notional
         elif side.lower() == "buy":
             cash = max(0.0, cash - notional)
-        with self._conn:
+
+        def _write() -> None:
             if client_order_id:
                 self._conn.execute(
                     """
@@ -287,23 +289,50 @@ class AlpacaStateStore:
                     (client_order_id, side.lower(), notional, datetime.now(timezone.utc).isoformat(timespec="seconds")),
                 )
             self.set_kv("sleeve_cash_usd", f"{cash:.6f}", commit=False)
+
+        if commit:
+            with self._conn:
+                _write()
+        else:
+            _write()
         return cash
 
     def unreconciled_orders(self) -> list[dict[str, Any]]:
-        """Return latest order_fills rows whose client_order_id is still non-terminal."""
-        rows = self._conn.execute(
-            """
-            SELECT f.*
-            FROM order_fills f
-            INNER JOIN (
-                SELECT client_order_id, MAX(id) AS max_id
-                FROM order_fills
-                GROUP BY client_order_id
-            ) latest ON f.id = latest.max_id
-            WHERE f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
-            ORDER BY f.id ASC
-            """
-        ).fetchall()
+        """Return latest order_fills rows still non-terminal or missing sleeve ledger posting."""
+        sleeve_active = self.get_kv("sleeve_cash_usd") is not None
+        if sleeve_active:
+            rows = self._conn.execute(
+                """
+                SELECT f.*
+                FROM order_fills f
+                INNER JOIN (
+                    SELECT client_order_id, MAX(id) AS max_id
+                    FROM order_fills
+                    GROUP BY client_order_id
+                ) latest ON f.id = latest.max_id
+                WHERE f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                   OR (
+                        f.filled_qty > 0
+                        AND f.filled_avg_price IS NOT NULL
+                        AND f.client_order_id NOT IN (SELECT client_order_id FROM applied_sleeve_fills)
+                   )
+                ORDER BY f.id ASC
+                """
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT f.*
+                FROM order_fills f
+                INNER JOIN (
+                    SELECT client_order_id, MAX(id) AS max_id
+                    FROM order_fills
+                    GROUP BY client_order_id
+                ) latest ON f.id = latest.max_id
+                WHERE f.status NOT IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                ORDER BY f.id ASC
+                """
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def update_order_fill_terminal(
@@ -315,6 +344,7 @@ class AlpacaStateStore:
         filled_qty: float,
         filled_avg_price: float | None,
         quote_mid: float | None,
+        commit: bool = True,
     ) -> float | None:
         """Update a previously non-terminal order_fills row once broker confirms terminal status."""
         slip_bps: float | None = None
@@ -329,8 +359,43 @@ class AlpacaStateStore:
             """,
             (status.lower(), float(filled_qty), filled_avg_price, slip_bps, int(row_id)),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
         return slip_bps
+
+    def commit_terminal_order_fill(
+        self,
+        *,
+        row_id: int,
+        client_order_id: str,
+        side: str,
+        status: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+        quote_mid: float | None,
+        post_to_sleeve: bool,
+    ) -> tuple[float | None, float | None]:
+        """Atomically persist terminal order status AND sleeve cash ledger update in one transaction."""
+        with self._conn:
+            new_cash: float | None = None
+            if post_to_sleeve and filled_qty > 0:
+                new_cash = self.apply_sleeve_fill(
+                    side=side,
+                    filled_qty=filled_qty,
+                    filled_avg_price=filled_avg_price,
+                    client_order_id=client_order_id,
+                    commit=False,
+                )
+            slip_bps = self.update_order_fill_terminal(
+                row_id=row_id,
+                side=side,
+                status=status,
+                filled_qty=filled_qty,
+                filled_avg_price=filled_avg_price,
+                quote_mid=quote_mid,
+                commit=False,
+            )
+        return slip_bps, new_cash
 
     def repair_state(
         self,

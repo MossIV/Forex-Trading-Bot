@@ -109,10 +109,13 @@ def _execute_and_persist_order(
     run_id: int,
     planned: PlannedOrder,
     quote_mid: float | None,
+    capital_cap_usd: float | None,
     timeout_s: float = 180.0,
-) -> tuple[AlpacaOrder, float | None]:
-    """Submit/fetch an idempotent order, persist it BEFORE polling, then update once terminal."""
+) -> tuple[AlpacaOrder, float | None, float | None]:
+    """Submit/fetch an idempotent order, persist identity BEFORE polling, then atomically commit terminal + sleeve."""
     ack = _submit_or_fetch_idempotent(client, planned)
+    # Persist as non-terminal 'submitted' before polling/ledger posting so even an instant-fill
+    # ack stays discoverable by unreconciled_orders() if a crash occurs before atomic finalization.
     row_id = store.record_order_submitted(
         run_id=run_id,
         client_order_id=planned.client_order_id,
@@ -121,21 +124,24 @@ def _execute_and_persist_order(
         side=planned.side,
         requested_usd=planned.notional_usd,
         requested_qty=planned.qty,
-        status=ack.status,
-        filled_qty=ack.filled_qty,
-        filled_avg_price=ack.filled_avg_price,
+        status="submitted",
+        filled_qty=0.0,
+        filled_avg_price=None,
         quote_mid=quote_mid,
     )
     res = _wait_for_order_terminal(client, ack, timeout_s=timeout_s)
-    slip = store.update_order_fill_terminal(
+    is_terminal = res.status in TERMINAL_ORDER_STATUSES
+    slip, new_cash = store.commit_terminal_order_fill(
         row_id=row_id,
+        client_order_id=planned.client_order_id,
         side=planned.side,
         status=res.status,
         filled_qty=res.filled_qty,
         filled_avg_price=res.filled_avg_price,
         quote_mid=quote_mid,
+        post_to_sleeve=is_terminal and capital_cap_usd is not None,
     )
-    return res, slip
+    return res, slip, new_cash
 
 
 def reconcile_pending_orders(
@@ -155,22 +161,15 @@ def reconcile_pending_orders(
         order = client.get_order_by_client_id(cid)
         if order is None or order.status not in TERMINAL_ORDER_STATUSES:
             continue
-        # Post sleeve fill BEFORE marking the row terminal so a crash between calls stays retryable
-        # (apply_sleeve_fill is idempotent by client_order_id). Also handle terminal partial fills.
-        if order.filled_qty > 0 and capital_cap_usd is not None:
-            store.apply_sleeve_fill(
-                side=order.side,
-                filled_qty=order.filled_qty,
-                filled_avg_price=order.filled_avg_price,
-                client_order_id=cid,
-            )
-        slip = store.update_order_fill_terminal(
+        slip, _ = store.commit_terminal_order_fill(
             row_id=int(row["id"]),
+            client_order_id=cid,
             side=order.side,
             status=order.status,
             filled_qty=order.filled_qty,
             filled_avg_price=order.filled_avg_price,
             quote_mid=row["quote_mid"],
+            post_to_sleeve=capital_cap_usd is not None,
         )
         slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
         emit(
@@ -406,21 +405,17 @@ def execute_rebalance_cycle(
     for planned in plan.sells:
         q_mid = quotes[planned.symbol].mid if planned.symbol in quotes else planned.reference_price
         try:
-            res, slip = _execute_and_persist_order(
+            res, slip, updated_cash = _execute_and_persist_order(
                 client,
                 store,
                 run_id=run_id,
                 planned=planned,
                 quote_mid=q_mid,
+                capital_cap_usd=capital_cap_usd,
                 timeout_s=fill_timeout_s,
             )
-            if res.status in TERMINAL_ORDER_STATUSES and res.filled_qty > 0 and capital_cap_usd is not None:
-                sleeve_cash = store.apply_sleeve_fill(
-                    side="sell",
-                    filled_qty=res.filled_qty,
-                    filled_avg_price=res.filled_avg_price,
-                    client_order_id=planned.client_order_id,
-                )
+            if updated_cash is not None:
+                sleeve_cash = updated_cash
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
             line = (
                 f"  SELL {planned.symbol:<4} status={res.status} filled={res.filled_qty:.6g} "
@@ -487,21 +482,17 @@ def execute_rebalance_cycle(
                 )
         q_mid = quotes[adj.symbol].mid if adj.symbol in quotes else adj.reference_price
         try:
-            res, slip = _execute_and_persist_order(
+            res, slip, updated_cash = _execute_and_persist_order(
                 client,
                 store,
                 run_id=run_id,
                 planned=adj,
                 quote_mid=q_mid,
+                capital_cap_usd=capital_cap_usd,
                 timeout_s=fill_timeout_s,
             )
-            if res.status in TERMINAL_ORDER_STATUSES and res.filled_qty > 0 and capital_cap_usd is not None:
-                sleeve_cash = store.apply_sleeve_fill(
-                    side="buy",
-                    filled_qty=res.filled_qty,
-                    filled_avg_price=res.filled_avg_price,
-                    client_order_id=adj.client_order_id,
-                )
+            if updated_cash is not None:
+                sleeve_cash = updated_cash
             slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
             line = (
                 f"  BUY  {adj.symbol:<4} status={res.status} filled={res.filled_qty:.6g} "
