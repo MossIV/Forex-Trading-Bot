@@ -19,6 +19,7 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Any
 
 __all__ = ["send_alert"]
 
@@ -52,6 +53,23 @@ def _build_payload(url: str, title: str, body: str, level: str) -> tuple[bytes, 
     return body.encode("utf-8"), headers
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that downgrade an HTTPS webhook to cleartext HTTP."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urllib.parse.urlparse(newurl).scheme.lower() != "https":
+            raise urllib.error.URLError("refusing redirect to non-HTTPS webhook destination")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def send_alert(
     title: str,
     body: str,
@@ -62,6 +80,8 @@ def send_alert(
 ) -> bool:
     """Deliver a concise notification to ``ALERT_WEBHOOK_URL`` if configured.
 
+    Requires ``https://`` (and rejects redirects to non-HTTPS destinations) so webhook
+    tokens and portfolio alert details are never transmitted in cleartext.
     Returns ``True`` if delivered (HTTP 2xx), ``False`` if unconfigured or failed.
     """
     url = (webhook_url if webhook_url is not None else os.environ.get("ALERT_WEBHOOK_URL", "")).strip()
@@ -70,14 +90,15 @@ def send_alert(
 
     parsed = urllib.parse.urlparse(url)
     safe_host = parsed.hostname or "<invalid-host>"
-    if parsed.scheme not in ("https", "http"):
-        logger.warning("ALERT SKIPPED: unsupported webhook scheme for host %s", safe_host)
+    if parsed.scheme.lower() != "https":
+        logger.warning("ALERT SKIPPED: HTTPS required for webhook host %s", safe_host)
         return False
 
     data, headers = _build_payload(url, title, body, level)
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             ok = 200 <= getattr(resp, "status", 200) < 300
             if not ok:
                 logger.warning("ALERT FAILED: HTTP %s from %s", getattr(resp, "status", "?"), safe_host)

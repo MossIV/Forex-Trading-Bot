@@ -347,7 +347,8 @@ class AlpacaStateStore:
                 """
                 SELECT client_order_id, side, MAX(filled_qty) AS fq, MAX(filled_avg_price) AS fp
                 FROM order_fills
-                WHERE status = 'filled' AND filled_qty > 0 AND filled_avg_price IS NOT NULL
+                WHERE status IN ('filled', 'canceled', 'expired', 'rejected', 'suspended')
+                  AND filled_qty > 0 AND filled_avg_price IS NOT NULL
                 GROUP BY client_order_id, side
                 """
             ).fetchall()
@@ -386,6 +387,7 @@ class AlpacaStateStore:
             self.set_kv("ks_halted_at_drawdown", "")
             self.set_kv("ks_reduced_at_drawdown", "")
             self.set_kv("ks_periods_since_halt", "0")
+            self.set_kv("ks_last_advanced_period", "")
         return {
             "old_peak": old_peak,
             "new_peak": new_peak,
@@ -406,6 +408,7 @@ class AlpacaStateStore:
         *,
         advance_period: bool = False,
         persist: bool = False,
+        period_key: str | None = None,
     ) -> tuple[KillSwitch, KillDecision, float]:
         """Reconstruct a D-010 KillSwitch with persisted peak, hysteresis, and cooldown.
 
@@ -417,6 +420,8 @@ class AlpacaStateStore:
           (e.g. ``10.1% -> < 8.1%``), eliminating oscillation on the 10% boundary.
         * Pass ``advance_period=True`` ONLY on scheduled rebalance evaluations (never on 15m
           heartbeats or ``--status`` reads), and ``persist=True`` on rebalance/EOD snapshots.
+        * When ``period_key`` is supplied, cooldown advances at most once per ``period_key`` so
+          multiple spread-guard retries within the same week cannot burn multiple cooldown weeks.
         """
         cfg = config or ALPACA_KILLSWITCH_CONFIG
         stored_peak = self.peak_equity_usd()
@@ -426,10 +431,14 @@ class AlpacaStateStore:
         raw_halted = (self.get_kv("ks_halted_at_drawdown") or "").strip()
         raw_reduced = (self.get_kv("ks_reduced_at_drawdown") or "").strip()
         raw_periods = (self.get_kv("ks_periods_since_halt") or "0").strip()
+        last_adv_period = (self.get_kv("ks_last_advanced_period") or "").strip()
 
         halted_at = float(raw_halted) if raw_halted else None
         reduced_at = float(raw_reduced) if raw_reduced else None
         periods_since_halt = int(raw_periods) if raw_periods else 0
+
+        should_advance = advance_period and (period_key is None or period_key != last_adv_period)
+        new_last_adv_period = last_adv_period
 
         dd = ks.drawdown(current_equity_usd)
         new_halted: float | None
@@ -438,9 +447,11 @@ class AlpacaStateStore:
         if halted_at is not None:
             ks.halted_at_drawdown = halted_at
             ks.trades_since_halt = periods_since_halt
-            decision = ks.evaluate(current_equity_usd, advance_cooldown=advance_period)
+            decision = ks.evaluate(current_equity_usd, advance_cooldown=should_advance)
             new_halted = ks.halted_at_drawdown
             new_periods = ks.trades_since_halt
+            if should_advance and period_key is not None:
+                new_last_adv_period = period_key
             # If hard halt just cleared, still respect soft-halt tier if dd >= reduced_drawdown
             new_reduced = dd if (new_halted is None and dd >= cfg.reduced_drawdown) else None
         else:
@@ -449,6 +460,8 @@ class AlpacaStateStore:
             new_periods = 0
             if new_halted is not None:
                 new_reduced = None
+                if period_key is not None:
+                    new_last_adv_period = period_key
             elif dd >= cfg.reduced_drawdown:
                 # Latch the initial trigger drawdown (keep existing trigger if already latched)
                 new_reduced = reduced_at if reduced_at is not None else dd
@@ -469,9 +482,11 @@ class AlpacaStateStore:
                 new_reduced = None
 
         if persist:
-            self.set_kv("ks_halted_at_drawdown", f"{new_halted:.6f}" if new_halted is not None else "")
-            self.set_kv("ks_reduced_at_drawdown", f"{new_reduced:.6f}" if new_reduced is not None else "")
-            self.set_kv("ks_periods_since_halt", str(int(new_periods)))
+            with self._conn:
+                self.set_kv("ks_halted_at_drawdown", f"{new_halted:.6f}" if new_halted is not None else "", commit=False)
+                self.set_kv("ks_reduced_at_drawdown", f"{new_reduced:.6f}" if new_reduced is not None else "", commit=False)
+                self.set_kv("ks_periods_since_halt", str(int(new_periods)), commit=False)
+                self.set_kv("ks_last_advanced_period", new_last_adv_period, commit=False)
 
         return ks, decision, dd
 
@@ -620,6 +635,53 @@ class AlpacaStateStore:
             (status, notes, int(run_id)),
         )
         self._conn.commit()
+
+    def record_order_submitted(
+        self,
+        *,
+        run_id: int,
+        client_order_id: str,
+        broker_order_id: str,
+        symbol: str,
+        side: str,
+        requested_usd: float | None,
+        requested_qty: float | None,
+        status: str,
+        filled_qty: float,
+        filled_avg_price: float | None,
+        quote_mid: float | None,
+    ) -> int:
+        """Persist an acknowledged order immediately before polling so crashes remain reconcilable."""
+        slip_bps: float | None = None
+        if filled_avg_price is not None and quote_mid is not None and quote_mid > 0:
+            sign = 1.0 if side.lower() == "buy" else -1.0
+            slip_bps = sign * ((filled_avg_price - quote_mid) / quote_mid) * 10_000.0
+        cur = self._conn.execute(
+            """
+            INSERT INTO order_fills
+                (run_id, ts_utc, client_order_id, broker_order_id, symbol, side,
+                 requested_usd, requested_qty, status, filled_qty, filled_avg_price, quote_mid, slippage_bps)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(run_id),
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                client_order_id,
+                broker_order_id,
+                symbol.upper(),
+                side.lower(),
+                requested_usd,
+                requested_qty,
+                status.lower(),
+                float(filled_qty),
+                filled_avg_price,
+                quote_mid,
+                slip_bps,
+            ),
+        )
+        self._conn.commit()
+        assert cur.lastrowid is not None
+        return int(cur.lastrowid)
 
     def record_order_fill(
         self,

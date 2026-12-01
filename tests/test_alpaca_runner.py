@@ -704,7 +704,7 @@ class TestStateAndRunner:
         finally:
             store.close()
 
-    def test_daemon_backs_off_and_pauses_after_max_error_retries(self, tmp_path):
+    def test_daemon_backs_off_and_pauses_after_max_error_retries(self, tmp_path, monkeypatch):
         """Bug 4 regression: daemon must respect backoff cooldown and stop after MAX_ERROR_RETRIES on rc=3/5."""
         bars, as_of = _fixture_universe()
         # Monday 10:00 EST (inside 09:35..15:45 NY rebalance window)
@@ -712,6 +712,7 @@ class TestStateAndRunner:
         pending = AlpacaOrder("o1", "cid", "SPY", "buy", "new", 100.0, None, 0.0, None, mon_open_utc, None)
         client = FakeAlpacaClient(bars=bars, is_open=True, open_orders=[pending])
         store = AlpacaStateStore(tmp_path / "daemon_err.sqlite")
+        monkeypatch.setattr("execution.daemon.send_alert", lambda *a, **kw: True)
         try:
             # 1. With large error_cooldown_s, 4 ticks must only attempt ONCE (no 60s tight-loop!)
             run_daemon(
@@ -732,5 +733,121 @@ class TestStateAndRunner:
             )
             assert store.failure_retry_count(pkey, "m3") == MAX_ERROR_RETRIES
             assert store.period_error_alert_sent(pkey, "m3") is True
+        finally:
+            store.close()
+
+    def test_dry_run_does_not_pollute_live_peak_equity(self, tmp_path):
+        """Uncapped --dry-run on a $100k account must NEVER inflate the stored $1,860 sleeve peak."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=True)
+        store = AlpacaStateStore(tmp_path / "dry_peak.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            store.record_snapshot(
+                ny_date=as_of, equity_usd=1860.0, cash_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+
+            rc, _ = execute_rebalance_cycle(
+                client, store, PRESETS["m3"], dry_run=True, capital_cap_usd=None, now_utc=now_mon
+            )
+            assert rc == 0
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+        finally:
+            store.close()
+
+    def test_killswitch_cooldown_advances_at_most_once_per_period_key(self, tmp_path):
+        """Multiple retries in the same ISO week must advance hard-halt cooldown only once."""
+        store = AlpacaStateStore(tmp_path / "ks_period.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(2000.0, persist=True)
+            store.record_snapshot(
+                ny_date=date(2026, 11, 20), equity_usd=2000.0, cash_usd=2000.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            # Trigger 15.5% hard halt in 2026-W48
+            _, kd_h, _ = store.build_kill_switch(1690.0, advance_period=True, persist=True, period_key="2026-W48")
+            assert kd_h.state is KillState.HALTED
+
+            # Four retries inside 2026-W49 at 12% DD (< 13.5% recovery) must only advance ONCE
+            for _ in range(4):
+                _, kd_r, _ = store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W49")
+                assert kd_r.state is KillState.HALTED
+            assert store.get_kv("ks_periods_since_halt") == "1"
+
+            # Advancing across W50, W51 stays HALTED; W52 (4th distinct week) un-halts!
+            for wk in ("2026-W50", "2026-W51"):
+                _, kd_w, _ = store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key=wk)
+                assert kd_w.state is KillState.HALTED
+            _, kd_done, _ = store.build_kill_switch(1760.0, advance_period=True, persist=True, period_key="2026-W52")
+            assert kd_done.state is KillState.REDUCED
+        finally:
+            store.close()
+
+    def test_terminal_partial_fill_updates_sleeve_cash_and_survives_repair(self, tmp_path):
+        """A canceled order with filled_qty > 0 must still debit sleeve_cash_usd and survive repair_state."""
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        store = AlpacaStateStore(tmp_path / "partial_term.sqlite")
+        try:
+            store.compute_tracked_equity(
+                account_equity=100_000.0, managed_pos_val=0.0, capital_cap_usd=1860.0, persist=True
+            )
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            run_id = store.start_rebalance_run(
+                period_key="2026-W49", rebal_date=as_of, as_of_date=as_of,
+                preset="m3", dry_run=False, equity_usd=1860.0, peak_equity_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, target_weights={"BIL": 1.0},
+            )
+            store.record_order_submitted(
+                run_id=run_id, client_order_id="cid-part-1", broker_order_id="b-1",
+                symbol="BIL", side="buy", requested_usd=1000.0, requested_qty=None,
+                status="new", filled_qty=0.0, filled_avg_price=None, quote_mid=90.0,
+            )
+            client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=99_550.0, is_open=True)
+            client._orders_by_cid["cid-part-1"] = AlpacaOrder(
+                "b-1", "cid-part-1", "BIL", "buy", "canceled", 1000.0, None, 5.0, 90.0, now_mon, now_mon
+            )
+            from execution.rebalancer import reconcile_pending_orders
+
+            assert reconcile_pending_orders(client, store, 1860.0) == 1
+            assert float(store.get_kv("sleeve_cash_usd") or "0") == pytest.approx(1860.0 - 450.0)
+            rep = store.repair_state(current_equity_usd=1860.0, capital_cap_usd=1860.0)
+            assert rep["sleeve_cash_usd"] == pytest.approx(1860.0 - 450.0)
+        finally:
+            store.close()
+
+    def test_send_alert_rejects_http_scheme(self):
+        assert send_alert("Title", "Body", webhook_url="http://example.com/hook") is False
+
+    def test_daemon_rebalance_exception_uses_backoff_and_restores_signals(self, tmp_path, monkeypatch):
+        """Rebalance exceptions must hit backoff + MAX_ERROR_RETRIES, and signal handlers must restore on exit."""
+        import signal
+
+        bars, _ = _fixture_universe()
+        mon_open_utc = datetime(2026, 8, 17, 14, 0, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, is_open=True)
+        store = AlpacaStateStore(tmp_path / "daemon_exc.sqlite")
+        monkeypatch.setattr("execution.daemon.send_alert", lambda *a, **kw: True)
+        calls = 0
+
+        def boom(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("transient data outage")
+
+        monkeypatch.setattr("execution.daemon.execute_rebalance_cycle", boom)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        try:
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                error_cooldown_s=0.0, max_ticks=6, now_fn=lambda: mon_open_utc,
+            )
+            assert calls == MAX_ERROR_RETRIES
+            assert signal.getsignal(signal.SIGINT) is prev_sigint
         finally:
             store.close()

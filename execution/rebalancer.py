@@ -1,6 +1,7 @@
 """Core Alpaca rebalance execution, fill/dividend reconciliation, and state snapshots."""
 from __future__ import annotations
 
+import math
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -84,16 +85,14 @@ def _wait_for_order_terminal(
     return cur
 
 
-def _submit_idempotent(
+def _submit_or_fetch_idempotent(
     client: AlpacaClient,
     planned: PlannedOrder,
-    *,
-    timeout_s: float = 180.0,
 ) -> AlpacaOrder:
     existing = client.get_order_by_client_id(planned.client_order_id)
     if existing is not None:
-        return _wait_for_order_terminal(client, existing, timeout_s=timeout_s)
-    submitted = client.submit_market_order(
+        return existing
+    return client.submit_market_order(
         symbol=planned.symbol,
         side=planned.side,
         client_order_id=planned.client_order_id,
@@ -101,7 +100,42 @@ def _submit_idempotent(
         qty=planned.qty,
         time_in_force="day",
     )
-    return _wait_for_order_terminal(client, submitted, timeout_s=timeout_s)
+
+
+def _execute_and_persist_order(
+    client: AlpacaClient,
+    store: AlpacaStateStore,
+    *,
+    run_id: int,
+    planned: PlannedOrder,
+    quote_mid: float | None,
+    timeout_s: float = 180.0,
+) -> tuple[AlpacaOrder, float | None]:
+    """Submit/fetch an idempotent order, persist it BEFORE polling, then update once terminal."""
+    ack = _submit_or_fetch_idempotent(client, planned)
+    row_id = store.record_order_submitted(
+        run_id=run_id,
+        client_order_id=planned.client_order_id,
+        broker_order_id=ack.order_id,
+        symbol=planned.symbol,
+        side=planned.side,
+        requested_usd=planned.notional_usd,
+        requested_qty=planned.qty,
+        status=ack.status,
+        filled_qty=ack.filled_qty,
+        filled_avg_price=ack.filled_avg_price,
+        quote_mid=quote_mid,
+    )
+    res = _wait_for_order_terminal(client, ack, timeout_s=timeout_s)
+    slip = store.update_order_fill_terminal(
+        row_id=row_id,
+        side=planned.side,
+        status=res.status,
+        filled_qty=res.filled_qty,
+        filled_avg_price=res.filled_avg_price,
+        quote_mid=quote_mid,
+    )
+    return res, slip
 
 
 def reconcile_pending_orders(
@@ -121,6 +155,15 @@ def reconcile_pending_orders(
         order = client.get_order_by_client_id(cid)
         if order is None or order.status not in TERMINAL_ORDER_STATUSES:
             continue
+        # Post sleeve fill BEFORE marking the row terminal so a crash between calls stays retryable
+        # (apply_sleeve_fill is idempotent by client_order_id). Also handle terminal partial fills.
+        if order.filled_qty > 0 and capital_cap_usd is not None:
+            store.apply_sleeve_fill(
+                side=order.side,
+                filled_qty=order.filled_qty,
+                filled_avg_price=order.filled_avg_price,
+                client_order_id=cid,
+            )
         slip = store.update_order_fill_terminal(
             row_id=int(row["id"]),
             side=order.side,
@@ -129,13 +172,6 @@ def reconcile_pending_orders(
             filled_avg_price=order.filled_avg_price,
             quote_mid=row["quote_mid"],
         )
-        if order.status == "filled" and capital_cap_usd is not None:
-            store.apply_sleeve_fill(
-                side=order.side,
-                filled_qty=order.filled_qty,
-                filled_avg_price=order.filled_avg_price,
-                client_order_id=cid,
-            )
         slip_s = f"{slip:+.2f} bps" if slip is not None else "n/a"
         emit(
             f"  RECONCILED {order.side.upper():<4} {order.symbol:<4} cid={cid} "
@@ -233,7 +269,6 @@ def execute_rebalance_cycle(
         print(f"ERROR: Broker reports untradable ETFs: {untradable}", file=sys.stderr)
         return 3, None
 
-    positions = client.list_positions()
     open_orders = [o for o in client.list_open_orders() if o.symbol in cfg.all_symbols]
     if not dry_run and open_orders:
         print(
@@ -246,7 +281,18 @@ def execute_rebalance_cycle(
     if not dry_run:
         reconcile_pending_orders(client, store, capital_cap_usd)
         reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
+        still_pending = store.unreconciled_orders()
+        if still_pending:
+            print(
+                f"ERROR: {len(still_pending)} managed order(s) still unresolved in state store; "
+                "deferring valuation until broker confirms terminal status.",
+                file=sys.stderr,
+            )
+            return 3, None
 
+    # Fetch positions & account AFTER open-order guard and fill/dividend reconciliation so
+    # sleeve_cash_usd and broker positions are guaranteed to come from a consistent state.
+    positions = client.list_positions()
     managed_pos_val = sum(
         p.market_value for s, p in positions.items() if s in cfg.all_symbols
     )
@@ -262,15 +308,19 @@ def execute_rebalance_cycle(
         tracked_equity,
         advance_period=not dry_run,
         persist=not dry_run,
+        period_key=period_key,
     )
-    peak_usd = store.record_snapshot(
-        ny_date=rebal_date,
-        equity_usd=tracked_equity,
-        cash_usd=sleeve_cash if sleeve_cash is not None else account.cash,
-        drawdown_pct=ks_dd,
-        decision=ks_decision,
-        positions={s: round(p.market_value, 2) for s, p in positions.items() if s in cfg.all_symbols},
-    )
+    if dry_run:
+        peak_usd = max(tracked_equity, store.peak_equity_usd() or tracked_equity)
+    else:
+        peak_usd = store.record_snapshot(
+            ny_date=rebal_date,
+            equity_usd=tracked_equity,
+            cash_usd=sleeve_cash if sleeve_cash is not None else account.cash,
+            drawdown_pct=ks_dd,
+            decision=ks_decision,
+            positions={s: round(p.market_value, 2) for s, p in positions.items() if s in cfg.all_symbols},
+        )
 
     start_iso = f"{(as_of - timedelta(days=260)).isoformat()}T00:00:00Z"
     end_iso = f"{as_of.isoformat()}T23:59:59Z"
@@ -356,21 +406,15 @@ def execute_rebalance_cycle(
     for planned in plan.sells:
         q_mid = quotes[planned.symbol].mid if planned.symbol in quotes else planned.reference_price
         try:
-            res = _submit_idempotent(client, planned, timeout_s=fill_timeout_s)
-            slip = store.record_order_fill(
+            res, slip = _execute_and_persist_order(
+                client,
+                store,
                 run_id=run_id,
-                client_order_id=planned.client_order_id,
-                broker_order_id=res.order_id,
-                symbol=planned.symbol,
-                side="sell",
-                requested_usd=planned.notional_usd,
-                requested_qty=planned.qty,
-                status=res.status,
-                filled_qty=res.filled_qty,
-                filled_avg_price=res.filled_avg_price,
+                planned=planned,
                 quote_mid=q_mid,
+                timeout_s=fill_timeout_s,
             )
-            if res.status == "filled" and capital_cap_usd is not None:
+            if res.status in TERMINAL_ORDER_STATUSES and res.filled_qty > 0 and capital_cap_usd is not None:
                 sleeve_cash = store.apply_sleeve_fill(
                     side="sell",
                     filled_qty=res.filled_qty,
@@ -404,41 +448,54 @@ def execute_rebalance_cycle(
 
     for planned in plan.buys:
         adj = planned
-        if buy_scale < 0.9999 and planned.notional_usd is not None:
-            scaled_usd = round(planned.notional_usd * buy_scale, 2)
-            if scaled_usd < cfg.min_order_usd:
-                emit(f"  SKIP BUY {planned.symbol}: scaled notional ${scaled_usd:.2f} < min ${cfg.min_order_usd:.2f}")
-                continue
-            adj = PlannedOrder(
-                symbol=planned.symbol,
-                side="buy",
-                client_order_id=planned.client_order_id,
-                notional_usd=scaled_usd,
-                qty=None,
-                estimated_usd=scaled_usd,
-                current_weight=planned.current_weight,
-                target_weight=planned.target_weight,
-                reference_price=planned.reference_price,
-                spread_bps=planned.spread_bps,
-                reason=f"{planned.reason}_cash_scaled",
-            )
+        if buy_scale < 0.9999:
+            if planned.notional_usd is not None:
+                scaled_usd = round(planned.notional_usd * buy_scale, 2)
+                if scaled_usd < cfg.min_order_usd:
+                    emit(f"  SKIP BUY {planned.symbol}: scaled notional ${scaled_usd:.2f} < min ${cfg.min_order_usd:.2f}")
+                    continue
+                adj = PlannedOrder(
+                    symbol=planned.symbol,
+                    side="buy",
+                    client_order_id=planned.client_order_id,
+                    notional_usd=scaled_usd,
+                    qty=None,
+                    estimated_usd=scaled_usd,
+                    current_weight=planned.current_weight,
+                    target_weight=planned.target_weight,
+                    reference_price=planned.reference_price,
+                    spread_bps=planned.spread_bps,
+                    reason=f"{planned.reason}_cash_scaled",
+                )
+            elif planned.qty is not None:
+                scaled_qty = float(math.floor(planned.qty * buy_scale))
+                if scaled_qty < 1.0:
+                    emit(f"  SKIP BUY {planned.symbol}: scaled whole shares {scaled_qty:.0f} < 1")
+                    continue
+                adj = PlannedOrder(
+                    symbol=planned.symbol,
+                    side="buy",
+                    client_order_id=planned.client_order_id,
+                    notional_usd=None,
+                    qty=scaled_qty,
+                    estimated_usd=round(scaled_qty * planned.reference_price, 2),
+                    current_weight=planned.current_weight,
+                    target_weight=planned.target_weight,
+                    reference_price=planned.reference_price,
+                    spread_bps=planned.spread_bps,
+                    reason=f"{planned.reason}_cash_scaled",
+                )
         q_mid = quotes[adj.symbol].mid if adj.symbol in quotes else adj.reference_price
         try:
-            res = _submit_idempotent(client, adj, timeout_s=fill_timeout_s)
-            slip = store.record_order_fill(
+            res, slip = _execute_and_persist_order(
+                client,
+                store,
                 run_id=run_id,
-                client_order_id=adj.client_order_id,
-                broker_order_id=res.order_id,
-                symbol=adj.symbol,
-                side="buy",
-                requested_usd=adj.notional_usd,
-                requested_qty=adj.qty,
-                status=res.status,
-                filled_qty=res.filled_qty,
-                filled_avg_price=res.filled_avg_price,
+                planned=adj,
                 quote_mid=q_mid,
+                timeout_s=fill_timeout_s,
             )
-            if res.status == "filled" and capital_cap_usd is not None:
+            if res.status in TERMINAL_ORDER_STATUSES and res.filled_qty > 0 and capital_cap_usd is not None:
                 sleeve_cash = store.apply_sleeve_fill(
                     side="buy",
                     filled_qty=res.filled_qty,

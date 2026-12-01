@@ -58,8 +58,8 @@ def setup_logging(log_file: Path | None = None, *, verbose: bool = False) -> log
         log_file.parent.mkdir(parents=True, exist_ok=True)
         fh = RotatingFileHandler(
             str(log_file),
-            maxBytes=5 * 1024 * 1024,  # 5 MB per file
-            backupCount=5,             # max 25 MB total on disk
+            maxBytes=5 * 1024 * 1024,  # 5 MiB per file
+            backupCount=4,             # active + 4 backups = 25 MiB cap on disk
             encoding="utf-8",
         )
         fh.setLevel(level)

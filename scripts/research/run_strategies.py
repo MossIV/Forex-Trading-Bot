@@ -27,7 +27,6 @@ from data.feed import SyntheticFeed  # noqa: E402
 from strategies.base import Strategy  # noqa: E402
 from strategies.bollinger_meanrev import BollingerMeanReversion  # noqa: E402
 from strategies.ma_crossover import MaCrossover  # noqa: E402
-from strategies.ml_stub import MlStub  # noqa: E402
 from strategies.signal_log import SignalLog  # noqa: E402
 
 UNIVERSE = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "EURJPY"]
@@ -41,7 +40,6 @@ def build() -> list[Strategy]:
     for symbol in UNIVERSE:
         strategies.append(MaCrossover(symbols=[symbol], timeframe=Timeframe.H4))
         strategies.append(BollingerMeanReversion(symbols=[symbol], timeframe=Timeframe.H4))
-        strategies.append(MlStub(symbols=[symbol], timeframe=Timeframe.H4))
     return strategies
 
 

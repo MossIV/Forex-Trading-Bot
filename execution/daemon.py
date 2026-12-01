@@ -4,7 +4,7 @@ from __future__ import annotations
 import signal
 import time
 from datetime import date, datetime, timezone
-from typing import Callable
+from typing import Any, Callable
 
 from broker.alpaca_client import AlpacaClient
 from core.alerts import send_alert
@@ -56,10 +56,12 @@ def run_daemon(
         stop_requested = True
         logger.info("DAEMON SHUTDOWN requested by signal %s; exiting cleanly after current tick.", signum)
 
+    prev_handlers: dict[int, Any] = {}
     for sig_name in ("SIGTERM", "SIGINT"):
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             try:
+                prev_handlers[int(sig)] = signal.getsignal(sig)
                 signal.signal(sig, _handle_stop)
             except ValueError:  # non-main thread during tests
                 pass
@@ -80,125 +82,160 @@ def run_daemon(
     last_div_sync_mono = -1e9
     next_rebalance_retry_mono = -1e9
     last_err_alert_mono = -1e9
+    last_pause_alert_mono = -1e9
     hb_interval_s = max(0.0, float(heartbeat_minutes) * 60.0)
     last_snapshot_date: date | None = None
     last_kill_state: str | None = None
     ticks = 0
 
-    while not stop_requested:
-        try:
-            now_utc = now_fn() if now_fn is not None else datetime.now(timezone.utc)
-            ny_now = now_utc.astimezone(NY)
-            now_mono = time.monotonic()
-            clock = client.get_clock()
-            pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
-            period_done = store.has_completed_period(pkey, cfg.preset)
-            error_retries = store.failure_retry_count(pkey, cfg.preset)
-            error_paused = error_retries >= MAX_ERROR_RETRIES
+    def _notify_paused(pkey: str, err_count: int, detail: str) -> None:
+        nonlocal last_pause_alert_mono
+        if store.period_error_alert_sent(pkey, cfg.preset):
+            return
+        now_m = time.monotonic()
+        if (now_m - last_pause_alert_mono) < 1800.0:
+            return
+        last_pause_alert_mono = now_m
+        delivered = send_alert(
+            f"[{mode_str}] Rebalance PAUSED ({pkey})",
+            f"Reached {err_count}/{MAX_ERROR_RETRIES} failures ({detail}) for {pkey} ({cfg.preset}).\n"
+            "Automatic retries paused for this period; inspect logs and run --force if appropriate.",
+            level="error",
+        )
+        if delivered:
+            store.mark_period_error_alert_sent(pkey, cfg.preset)
 
-            # 1. Rebalance window: first open market day of the period, >= 09:35 NY (5m auction settle)
-            if (
-                clock.is_open
-                and (9, 35) <= (ny_now.hour, ny_now.minute) < (15, 45)
-                and not period_done
-                and not error_paused
-                and now_mono >= next_rebalance_retry_mono
-            ):
-                logger.info("REBALANCE TRIGGER | ny=%s period=%s preset=%s", ny_now.strftime("%Y-%m-%d %H:%M %Z"), pkey, cfg.preset)
-                rc, _ = execute_rebalance_cycle(
-                    client, store, cfg,
-                    dry_run=not execute,
-                    capital_cap_usd=capital_cap_usd,
-                    feed=feed,
-                    now_utc=now_utc,
-                )
-                logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
-                if rc == 6:
-                    next_rebalance_retry_mono = time.monotonic() + spread_cooldown_s
-                elif rc in (3, 5):
-                    if rc == 3:
-                        store.record_safety_block(pkey, cfg.preset)
-                    next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
-                    new_err_count = store.failure_retry_count(pkey, cfg.preset)
-                    if new_err_count >= MAX_ERROR_RETRIES and not store.period_error_alert_sent(pkey, cfg.preset):
-                        logger.error(
-                            "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
-                            pkey, cfg.preset, MAX_ERROR_RETRIES,
-                        )
-                        send_alert(
-                            f"[{mode_str}] Rebalance PAUSED ({pkey})",
-                            f"Reached {new_err_count}/{MAX_ERROR_RETRIES} failures (last rc={rc}) for {pkey} ({cfg.preset}).\n"
-                            "Automatic retries paused for this period; inspect logs and run --force if appropriate.",
-                            level="error",
-                        )
-                        store.mark_period_error_alert_sent(pkey, cfg.preset)
+    try:
+        while not stop_requested:
+            try:
+                now_utc = now_fn() if now_fn is not None else datetime.now(timezone.utc)
+                ny_now = now_utc.astimezone(NY)
+                now_mono = time.monotonic()
+                clock = client.get_clock()
+                pkey = rebalance_period_key(ny_now.date(), cfg.rebalance_cadence)
                 period_done = store.has_completed_period(pkey, cfg.preset)
+                error_retries = store.failure_retry_count(pkey, cfg.preset)
+                error_paused = error_retries >= MAX_ERROR_RETRIES
 
-            # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays
-            if ny_now.weekday() < 5 and (ny_now.hour, ny_now.minute) >= (16, 5) and last_snapshot_date != ny_now.date():
-                run_snapshot(client, store, cfg, capital_cap_usd)
-                last_snapshot_date = ny_now.date()
-                logger.info("EOD SNAPSHOT recorded for %s", ny_now.date().isoformat())
+                if error_paused and not period_done:
+                    _notify_paused(pkey, error_retries, "previously paused")
 
-            # 3. Lightweight verbose heartbeat
-            now_mono = time.monotonic()
-            if hb_interval_s > 0.0 and (now_mono - last_hb_mono) >= hb_interval_s:
-                reconcile_pending_orders(client, store, capital_cap_usd)
-                if (now_mono - last_div_sync_mono) >= DIVIDEND_SYNC_COOLDOWN_S:
-                    reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
-                    last_div_sync_mono = now_mono
-                account = client.get_account()
-                positions = client.list_positions()
-                managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
-                tracked_eq, _ = store.compute_tracked_equity(
-                    account_equity=account.equity,
-                    managed_pos_val=managed_val,
-                    capital_cap_usd=capital_cap_usd,
-                    persist=False,
-                )
-                _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
-                peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
-                if last_kill_state is not None and kd.state.value != last_kill_state:
-                    send_alert(
-                        f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
-                        f"Transition: {last_kill_state} -> {kd.state.value}\n"
-                        f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
-                        level="error" if kd.state.value != "normal" else "info",
+                # 1. Rebalance window: first open market day of the period, >= 09:35 NY (5m auction settle)
+                if (
+                    clock.is_open
+                    and (9, 35) <= (ny_now.hour, ny_now.minute) < (15, 45)
+                    and not period_done
+                    and not error_paused
+                    and now_mono >= next_rebalance_retry_mono
+                ):
+                    logger.info("REBALANCE TRIGGER | ny=%s period=%s preset=%s", ny_now.strftime("%Y-%m-%d %H:%M %Z"), pkey, cfg.preset)
+                    try:
+                        rc, _ = execute_rebalance_cycle(
+                            client, store, cfg,
+                            dry_run=not execute,
+                            capital_cap_usd=capital_cap_usd,
+                            feed=feed,
+                            now_utc=now_utc,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - route rebalance exceptions through backoff & retry cap
+                        logger.error("REBALANCE EXCEPTION | period=%s %s: %s", pkey, type(exc).__name__, exc)
+                        store.record_safety_block(pkey, cfg.preset)
+                        next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
+                        new_err_count = store.failure_retry_count(pkey, cfg.preset)
+                        if new_err_count >= MAX_ERROR_RETRIES:
+                            logger.error(
+                                "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
+                                pkey, cfg.preset, MAX_ERROR_RETRIES,
+                            )
+                            _notify_paused(pkey, new_err_count, f"last={type(exc).__name__}")
+                    else:
+                        logger.info("REBALANCE RESULT | period=%s exit_code=%d", pkey, rc)
+                        if rc == 6:
+                            next_rebalance_retry_mono = time.monotonic() + spread_cooldown_s
+                        elif rc in (3, 5):
+                            if rc == 3:
+                                store.record_safety_block(pkey, cfg.preset)
+                            next_rebalance_retry_mono = time.monotonic() + error_cooldown_s
+                            new_err_count = store.failure_retry_count(pkey, cfg.preset)
+                            if new_err_count >= MAX_ERROR_RETRIES:
+                                logger.error(
+                                    "REBALANCE PAUSED | period=%s preset=%s hit max error retries (%d); manual --force required.",
+                                    pkey, cfg.preset, MAX_ERROR_RETRIES,
+                                )
+                                _notify_paused(pkey, new_err_count, f"last rc={rc}")
+                    period_done = store.has_completed_period(pkey, cfg.preset)
+
+                # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays
+                if ny_now.weekday() < 5 and (ny_now.hour, ny_now.minute) >= (16, 5) and last_snapshot_date != ny_now.date():
+                    run_snapshot(client, store, cfg, capital_cap_usd)
+                    last_snapshot_date = ny_now.date()
+                    logger.info("EOD SNAPSHOT recorded for %s", ny_now.date().isoformat())
+
+                # 3. Lightweight verbose heartbeat
+                now_mono = time.monotonic()
+                if hb_interval_s > 0.0 and (now_mono - last_hb_mono) >= hb_interval_s:
+                    reconcile_pending_orders(client, store, capital_cap_usd)
+                    if (now_mono - last_div_sync_mono) >= DIVIDEND_SYNC_COOLDOWN_S:
+                        reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
+                        last_div_sync_mono = now_mono
+                    account = client.get_account()
+                    positions = client.list_positions()
+                    managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)
+                    tracked_eq, _ = store.compute_tracked_equity(
+                        account_equity=account.equity,
+                        managed_pos_val=managed_val,
+                        capital_cap_usd=capital_cap_usd,
+                        persist=False,
                     )
-                last_kill_state = kd.state.value
-                hb = format_heartbeat(
-                    mode=mode_str,
-                    cfg=cfg,
-                    clock=clock,
-                    equity_usd=tracked_eq,
-                    peak_usd=peak,
-                    drawdown_pct=ks_dd,
-                    kill_state=kd.state.value,
-                    period_key=pkey,
-                    period_done=period_done,
-                    positions=positions,
-                    uptime_seconds=now_mono - started_mono,
-                    verbose=verbose,
-                )
-                logger.info("%s", hb)
-                last_hb_mono = now_mono
-        except Exception as exc:  # noqa: BLE001 - daemon logs loud error and retries next tick
-            logger.error("DAEMON TICK ERROR: %s", exc)
-            if (time.monotonic() - last_err_alert_mono) >= 1800.0:
-                send_alert(
-                    f"[{mode_str}] Daemon Tick Error",
-                    f"{type(exc).__name__}: {exc}",
-                    level="error",
-                )
-                last_err_alert_mono = time.monotonic()
+                    _, kd, ks_dd = store.build_kill_switch(tracked_eq, advance_period=False, persist=False)
+                    peak = max(tracked_eq, store.peak_equity_usd() or tracked_eq)
+                    if last_kill_state is not None and kd.state.value != last_kill_state:
+                        send_alert(
+                            f"[{mode_str}] KillSwitch -> {kd.state.value.upper()}",
+                            f"Transition: {last_kill_state} -> {kd.state.value}\n"
+                            f"Equity: ${tracked_eq:,.2f} | Peak: ${peak:,.2f} | DD: {ks_dd:.2%}",
+                            level="error" if kd.state.value != "normal" else "info",
+                        )
+                    last_kill_state = kd.state.value
+                    hb = format_heartbeat(
+                        mode=mode_str,
+                        cfg=cfg,
+                        clock=clock,
+                        equity_usd=tracked_eq,
+                        peak_usd=peak,
+                        drawdown_pct=ks_dd,
+                        kill_state=kd.state.value,
+                        period_key=pkey,
+                        period_done=period_done,
+                        positions=positions,
+                        uptime_seconds=now_mono - started_mono,
+                        verbose=verbose,
+                    )
+                    logger.info("%s", hb)
+                    last_hb_mono = now_mono
+            except Exception as exc:  # noqa: BLE001 - daemon logs loud error and retries next tick
+                logger.error("DAEMON TICK ERROR: %s", exc)
+                if (time.monotonic() - last_err_alert_mono) >= 1800.0:
+                    send_alert(
+                        f"[{mode_str}] Daemon Tick Error",
+                        f"{type(exc).__name__}: {exc}",
+                        level="error",
+                    )
+                    last_err_alert_mono = time.monotonic()
 
-        ticks += 1
-        if max_ticks is not None and ticks >= max_ticks:
-            break
+            ticks += 1
+            if max_ticks is not None and ticks >= max_ticks:
+                break
 
-        sleep_end = time.monotonic() + poll_seconds
-        while not stop_requested and time.monotonic() < sleep_end:
-            time.sleep(min(1.0, max(0.05, sleep_end - time.monotonic())))
+            sleep_end = time.monotonic() + poll_seconds
+            while not stop_requested and time.monotonic() < sleep_end:
+                time.sleep(min(1.0, max(0.05, sleep_end - time.monotonic())))
+    finally:
+        for sig_num, handler in prev_handlers.items():
+            try:
+                signal.signal(sig_num, handler)
+            except ValueError:
+                pass
 
     logger.info("DAEMON STOPPED cleanly.")
     return 0
