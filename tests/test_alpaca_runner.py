@@ -317,7 +317,7 @@ class TestStateAndRunner:
         import sys
 
         root = Path(__file__).resolve().parents[1]
-        local_roots = {"core", "broker", "strategies", "risk", "scripts"}
+        local_roots = {"core", "broker", "strategies", "risk", "execution", "scripts"}
         visited: set[Path] = set()
         third_party: list[tuple[str, str]] = []
 
@@ -335,7 +335,11 @@ class TestStateAndRunner:
                 for name in names:
                     top = name.split(".")[0]
                     if top in local_roots:
-                        walk(root.joinpath(*name.split(".")).with_suffix(".py"))
+                        mod_path = root.joinpath(*name.split("."))
+                        target = mod_path.with_suffix(".py")
+                        if not target.exists():
+                            target = mod_path / "__init__.py"
+                        walk(target)
                     elif top not in sys.stdlib_module_names:
                         third_party.append((str(fp.relative_to(root)), name))
 
