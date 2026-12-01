@@ -93,7 +93,7 @@ def atr(highs: list[float], lows: list[float], closes: list[float], period: int)
         raise ValueError(f"atr: need at least {period + 1} bars, got {len(ranges)}")
 
     out: list[float | None] = [None] * period
-    seed = sum(ranges[1: period + 1]) / period        # type: ignore[misc]
+    seed = sum(r for r in ranges[1: period + 1] if r is not None) / period
     out.append(seed)
     previous = seed
     for index in range(period + 1, len(ranges)):

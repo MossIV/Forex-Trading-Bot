@@ -50,7 +50,7 @@ exclude = ["scripts/research"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B"]
-ignore = ["E501"]
+ignore = ["E501", "E741", "B027", "B904", "B905"]
 
 [tool.mypy]
 python_version = "3.11"

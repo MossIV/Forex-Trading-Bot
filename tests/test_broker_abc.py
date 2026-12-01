@@ -22,7 +22,6 @@ from core.contracts import (
     OrderResult,
     Position,
     SymbolInfo,
-    Timeframe,
 )
 
 

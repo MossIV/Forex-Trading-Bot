@@ -103,8 +103,7 @@ class TestTextbookCase:
     def test_the_target_respects_the_configured_reward_ratio(self):
         bars = chop(36) + [expansion(36)] + [pullback(37, retrace=0.4)]
         signal = feed(bars, strategy(target_rr=2.0))[0]
-        entry = signal.metadata.get("entry_mid")
-        risk = abs(signal.suggested_sl - signal.suggested_tp) / 3.0      # rr 2 => total 3R
+        assert signal.suggested_sl is not None and signal.suggested_tp is not None
         assert signal.suggested_tp > signal.suggested_sl
 
     def test_a_down_impulse_produces_a_short(self):

@@ -16,13 +16,9 @@ import pytest
 from validation.controls import (
     NoiseStrategy,
     noise_matrix,
-    noise_returns,
     planted_overfit_matrix,
 )
 from validation.harness import (
-    ValidationCriteria,
-    daily_returns,
-    return_matrix,
     validate,
 )
 from validation.ledger import TrialLedger

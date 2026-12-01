@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from backtest.engine import BacktestConfig, run_backtest
-from core.contracts import Candle, Direction, Signal, Timeframe
+from core.contracts import Candle, Direction, Timeframe
 from costs.measured_spread import MeasuredSpreadLookup
 from costs.model import AccountPreset, CostModel, FxRates
 from costs.symbol_costs import SymbolCosts

@@ -432,6 +432,8 @@ class AlpacaStateStore:
         periods_since_halt = int(raw_periods) if raw_periods else 0
 
         dd = ks.drawdown(current_equity_usd)
+        new_halted: float | None
+        new_reduced: float | None
 
         if halted_at is not None:
             ks.halted_at_drawdown = halted_at
@@ -609,6 +611,7 @@ class AlpacaStateStore:
             ),
         )
         self._conn.commit()
+        assert cur.lastrowid is not None
         return int(cur.lastrowid)
 
     def finish_rebalance_run(self, run_id: int, status: str, notes: str = "") -> None:

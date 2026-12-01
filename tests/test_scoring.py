@@ -22,7 +22,6 @@ import pytest
 
 from costs.measured_spread import MeasuredSpreadLookup
 from validation.scoring import (
-    DEFLATED_SHARPE_BAR,
     SOFT_HALT,
     CandidateScore,
     WindowScore,
@@ -557,7 +556,7 @@ class TestInertLookup:
             connection.execute(
                 "CREATE TABLE spread_samples (symbol TEXT, ts INTEGER, hour INTEGER,"
                 " weekday INTEGER, pips REAL, PRIMARY KEY (symbol, ts))")
-            for index, (moment, pips) in enumerate(rows):
+            for _index, (moment, pips) in enumerate(rows):
                 connection.execute("INSERT INTO spread_samples VALUES (?,?,?,?,?)",
                                    ("EURUSD", int(moment.timestamp()), moment.hour,
                                     moment.weekday(), pips))

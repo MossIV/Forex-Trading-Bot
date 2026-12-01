@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import itertools
 import sqlite3
-import statistics
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 

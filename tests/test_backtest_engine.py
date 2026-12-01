@@ -25,18 +25,17 @@ The hand computation for the reference trade, in full:
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
 from backtest.engine import (
     BacktestConfig,
     FixedLotSizing,
-    Trade,
     _nights_between,
     run_backtest,
 )
-from core.contracts import Candle, Direction, Signal, Timeframe
+from core.contracts import Candle, Direction, Timeframe
 from costs.model import AccountPreset, CostModel, FxRates
 from costs.symbol_costs import SymbolCosts, DayOfWeek
 from strategies.base import Strategy

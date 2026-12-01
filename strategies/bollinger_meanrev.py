@@ -56,20 +56,21 @@ class BollingerMeanReversion(Strategy):
 
         closes = [c.close for c in window]
         upper, middle, lower = bollinger_bands(closes, self.period, self.num_std)
-        if None in (upper[-1], lower[-1], middle[-1]):
+        u_last, m_last, l_last = upper[-1], middle[-1], lower[-1]
+        if u_last is None or l_last is None or m_last is None:
             return []
 
-        band_width = upper[-1] - lower[-1]      # type: ignore[operator]
+        band_width = u_last - l_last
         if band_width <= 0:
             return []
 
         close = candle.close
-        if close < lower[-1]:                   # oversold -> LONG
+        if close < l_last:                      # oversold -> LONG
             direction = Direction.LONG
-            deviation = (lower[-1] - close) / band_width      # type: ignore[operator]
-        elif close > upper[-1]:                 # overbought -> SHORT
+            deviation = (l_last - close) / band_width
+        elif close > u_last:                    # overbought -> SHORT
             direction = Direction.SHORT
-            deviation = (close - upper[-1]) / band_width      # type: ignore[operator]
+            deviation = (close - u_last) / band_width
         else:
             return []
 
