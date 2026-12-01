@@ -139,7 +139,7 @@ class AlpacaStateStore:
         ).fetchone()
         return str(row["value"]) if row is not None else None
 
-    def set_kv(self, key: str, value: str) -> None:
+    def set_kv(self, key: str, value: str, *, commit: bool = True) -> None:
         self._conn.execute(
             """
             INSERT INTO kv_state (key, value, updated_utc)
@@ -150,7 +150,8 @@ class AlpacaStateStore:
             """,
             (key, value, datetime.now(timezone.utc).isoformat(timespec="seconds")),
         )
-        self._conn.commit()
+        if commit:
+            self._conn.commit()
 
     def compute_tracked_equity(
         self,
@@ -228,20 +229,21 @@ class AlpacaStateStore:
         if seen is not None:
             return None
         cash = float(stored) + float(net_amount_usd)
-        self._conn.execute(
-            """
-            INSERT INTO applied_sleeve_dividends (activity_id, symbol, pay_date, net_amount_usd, applied_utc)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                activity_id,
-                symbol.upper(),
-                pay_date.isoformat(),
-                float(net_amount_usd),
-                datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            ),
-        )
-        self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO applied_sleeve_dividends (activity_id, symbol, pay_date, net_amount_usd, applied_utc)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    activity_id,
+                    symbol.upper(),
+                    pay_date.isoformat(),
+                    float(net_amount_usd),
+                    datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                ),
+            )
+            self.set_kv("sleeve_cash_usd", f"{cash:.6f}", commit=False)
         return cash
 
     def total_sleeve_dividends_usd(self) -> float:
@@ -275,15 +277,16 @@ class AlpacaStateStore:
             cash += notional
         elif side.lower() == "buy":
             cash = max(0.0, cash - notional)
-        if client_order_id:
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO applied_sleeve_fills (client_order_id, side, notional_usd, applied_utc)
-                VALUES (?, ?, ?, ?)
-                """,
-                (client_order_id, side.lower(), notional, datetime.now(timezone.utc).isoformat(timespec="seconds")),
-            )
-        self.set_kv("sleeve_cash_usd", f"{cash:.6f}")
+        with self._conn:
+            if client_order_id:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO applied_sleeve_fills (client_order_id, side, notional_usd, applied_utc)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (client_order_id, side.lower(), notional, datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                )
+            self.set_kv("sleeve_cash_usd", f"{cash:.6f}", commit=False)
         return cash
 
     def unreconciled_orders(self) -> list[dict[str, Any]]:
@@ -432,12 +435,10 @@ class AlpacaStateStore:
 
         if halted_at is not None:
             ks.halted_at_drawdown = halted_at
-            # KillSwitch.evaluate() always increments trades_since_halt by 1 when halted;
-            # subtract 1 when advance_period=False so read-only checks never burn cooldown.
-            ks.trades_since_halt = periods_since_halt if advance_period else (periods_since_halt - 1)
-            decision = ks.evaluate(current_equity_usd)
+            ks.trades_since_halt = periods_since_halt
+            decision = ks.evaluate(current_equity_usd, advance_cooldown=advance_period)
             new_halted = ks.halted_at_drawdown
-            new_periods = ks.trades_since_halt if advance_period else periods_since_halt
+            new_periods = ks.trades_since_halt
             # If hard halt just cleared, still respect soft-halt tier if dd >= reduced_drawdown
             new_reduced = dd if (new_halted is None and dd >= cfg.reduced_drawdown) else None
         else:

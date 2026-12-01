@@ -17,7 +17,7 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 
 __all__ = [
     "Direction",
@@ -34,6 +34,9 @@ __all__ = [
     "AccountState",
     "SymbolInfo",
     "BrokerHealth",
+    "HoldingView",
+    "QuoteView",
+    "AssetSpecView",
 ]
 
 
@@ -448,3 +451,37 @@ class BrokerHealth:
     @property
     def is_usable(self) -> bool:
         return self.status is BrokerStatus.HEALTHY
+
+
+# --------------------------------------------------------------------------- #
+# Broker-neutral portfolio/market views (R-7.4)
+# --------------------------------------------------------------------------- #
+
+class HoldingView(Protocol):
+    """Read-only position view used by broker-agnostic portfolio strategies."""
+
+    @property
+    def qty(self) -> float: ...
+
+    @property
+    def market_value(self) -> float: ...
+
+    @property
+    def current_price(self) -> float: ...
+
+
+class QuoteView(Protocol):
+    """Read-only top-of-book quote view used by spread guards."""
+
+    @property
+    def spread_bps(self) -> float: ...
+
+
+class AssetSpecView(Protocol):
+    """Read-only asset capability view (tradable / fractional support)."""
+
+    @property
+    def tradable(self) -> bool: ...
+
+    @property
+    def fractionable(self) -> bool: ...

@@ -23,8 +23,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Mapping, Sequence
 
-from broker.alpaca_client import AlpacaAsset, AlpacaPosition, AlpacaQuote
-from core.contracts import Candle
+from core.contracts import AssetSpecView, Candle, HoldingView, QuoteView
 from risk.killswitch import KillDecision
 
 __all__ = [
@@ -313,11 +312,11 @@ def build_rebalance_plan(
     rebal_date: date,
     budget_usd: float,
     allocation: TargetAllocation,
-    positions: Mapping[str, AlpacaPosition],
+    positions: Mapping[str, HoldingView],
     prices: Mapping[str, float],
     cfg: MacroRiskParityConfig,
-    quotes: Mapping[str, AlpacaQuote] | None = None,
-    assets: Mapping[str, AlpacaAsset] | None = None,
+    quotes: Mapping[str, QuoteView] | None = None,
+    assets: Mapping[str, AssetSpecView] | None = None,
     order_tag: str = "v1",
 ) -> RebalancePlan:
     """Turn target weights into an executable sell-first rebalance order plan."""
