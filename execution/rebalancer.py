@@ -552,6 +552,15 @@ def run_snapshot(
 ) -> int:
     reconcile_pending_orders(client, store, capital_cap_usd)
     reconcile_sleeve_dividends(client, store, cfg, capital_cap_usd)
+    open_orders = [o for o in client.list_open_orders() if o.symbol in cfg.all_symbols]
+    still_pending = store.unreconciled_orders()
+    if open_orders or still_pending:
+        emit(
+            f"Snapshot deferred: {len(open_orders)} open broker order(s), "
+            f"{len(still_pending)} unresolved state order(s) on managed symbols.",
+            error=True,
+        )
+        return 3
     account = client.get_account()
     positions = client.list_positions()
     managed_val = sum(p.market_value for s, p in positions.items() if s in cfg.all_symbols)

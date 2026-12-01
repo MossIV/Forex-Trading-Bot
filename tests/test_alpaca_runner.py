@@ -924,3 +924,27 @@ class TestStateAndRunner:
             assert store.unreconciled_orders() == []
         finally:
             store.close()
+
+    def test_run_snapshot_defers_while_managed_orders_unresolved(self, tmp_path):
+        """run_snapshot() must defer valuation/persistence while unresolved managed orders exist."""
+        from execution.rebalancer import run_snapshot
+
+        bars, as_of = _fixture_universe()
+        now_mon = datetime(as_of.year, as_of.month, as_of.day, 20, 10, tzinfo=timezone.utc)
+        pending = AlpacaOrder("o1", "cid-open", "BIL", "buy", "new", 500.0, None, 0.0, None, now_mon, None)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=False, open_orders=[pending])
+        store = AlpacaStateStore(tmp_path / "snap_defer.sqlite")
+        try:
+            rc_defer = run_snapshot(client, store, PRESETS["m3"], 1860.0)
+            assert rc_defer == 3
+            row0 = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
+            assert int(row0["n"]) == 0
+
+            # Once open order clears, snapshot succeeds and persists cleanly
+            client._open_orders.clear()
+            rc_ok = run_snapshot(client, store, PRESETS["m3"], 1860.0)
+            assert rc_ok == 0
+            row1 = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
+            assert int(row1["n"]) == 1
+        finally:
+            store.close()

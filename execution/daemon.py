@@ -172,9 +172,12 @@ def run_daemon(
                     and (ny_now.hour, ny_now.minute) >= (16, 5)
                     and last_snapshot_date != ny_now.date()
                 ):
-                    run_snapshot(client, store, cfg, capital_cap_usd)
-                    last_snapshot_date = ny_now.date()
-                    logger.info("EOD SNAPSHOT recorded for %s", ny_now.date().isoformat())
+                    snap_rc = run_snapshot(client, store, cfg, capital_cap_usd)
+                    if snap_rc == 0:
+                        last_snapshot_date = ny_now.date()
+                        logger.info("EOD SNAPSHOT recorded for %s", ny_now.date().isoformat())
+                    else:
+                        logger.warning("EOD SNAPSHOT deferred (rc=%d) for %s", snap_rc, ny_now.date().isoformat())
 
                 # 3. Lightweight verbose heartbeat
                 now_mono = time.monotonic()
