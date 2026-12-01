@@ -1,4 +1,4 @@
-"""Run the backtest over the broker's cached bars — Phase 3's end-to-end check.
+﻿"""Run the backtest over the broker's cached bars â€” Phase 3's end-to-end check.
 
 Runs ECN Standard and ECN Prime **side by side with no headline figure**, per OD-5: the
 account type is undecided and the two schedules differ by 3 points of break-even win
@@ -36,7 +36,7 @@ from strategies.ma_crossover import MaCrossover  # noqa: E402
 UNIVERSE = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "EURJPY"]
 
 #: The account is NZD, so every quote currency needs a conversion. Derived from the
-#: broker's own quotes for NZDUSD and each pair — NOT invented. NZDUSD is a reference
+#: broker's own quotes for NZDUSD and each pair â€” NOT invented. NZDUSD is a reference
 #: symbol only; it is never traded.
 REFERENCE_SYMBOL = "NZDUSD"
 
@@ -61,7 +61,7 @@ def derive_fx_rates(latest: dict[str, float], account_currency: str = "NZD") -> 
     if not nzdusd:
         raise SystemExit(
             f"{REFERENCE_SYMBOL} is unavailable, so the account-currency conversion "
-            f"cannot be derived. Refusing to substitute an assumed rate — it would "
+            f"cannot be derived. Refusing to substitute an assumed rate â€” it would "
             f"silently scale every P&L figure."
         )
     nzd_per_usd = 1.0 / nzdusd
@@ -77,7 +77,7 @@ def derive_fx_rates(latest: dict[str, float], account_currency: str = "NZD") -> 
 
 def fetch_reference_rates(symbols: list[str]) -> dict[str, float]:
     """Latest close per pair, straight from the broker (one connect)."""
-    from scripts.fix_probe import load_env
+    from core.env import load_env
 
     if not load_env():
         raise SystemExit("could not load .env")
@@ -118,7 +118,7 @@ def main() -> int:
     args = parser.parse_args()
 
     print("=" * 86)
-    print("PHASE 3 BACKTEST — arithmetic check, NOT evidence of edge")
+    print("PHASE 3 BACKTEST â€” arithmetic check, NOT evidence of edge")
     print("=" * 86)
 
     # ---- data ---------------------------------------------------------- #
@@ -128,7 +128,7 @@ def main() -> int:
         for symbol in UNIVERSE:
             bars = cache.read(symbol, Timeframe.H4)
             if not bars:
-                print(f"  {symbol}: no cached bars — run scripts/fetch_broker_history.py")
+                print(f"  {symbol}: no cached bars â€” run scripts/fetch_broker_history.py")
                 continue
             bars_by_symbol[symbol] = bars[-args.max_bars:]
 
@@ -138,7 +138,7 @@ def main() -> int:
 
         # Symbol cost parameters come from the broker's symbol record. Taken from a
         # live read rather than a hardcoded table so a broker change cannot go unnoticed.
-        from scripts.fix_probe import load_env
+        from core.env import load_env
         load_env()
         from broker.openapi_adapter import OpenApiAdapter
 
@@ -171,7 +171,7 @@ def main() -> int:
     config = BacktestConfig(initial_balance=args.balance, fixed_lots=args.lots)
 
     print(f"\n{'=' * 86}")
-    print(f"RESULTS — {len(strategies)} strategy instances, {args.lots} lots/trade, "
+    print(f"RESULTS â€” {len(strategies)} strategy instances, {args.lots} lots/trade, "
           f"balance {args.balance:.0f} NZD")
     print("=" * 86)
 
@@ -248,7 +248,7 @@ def main() -> int:
   * The broker's H4 archive has a 13-day hole in Apr 2023 (V30), and entry across
     gaps longer than 60h was skipped rather than scored.""")
     print(f"\n  triple-swap Wednesday present in the run: "
-          f"{'yes' if any_swap else 'no overnight trades — swap untested here'}")
+          f"{'yes' if any_swap else 'no overnight trades â€” swap untested here'}")
     print(f"  generated {utcnow():%Y-%m-%d %H:%M:%S} UTC")
     return 0
 

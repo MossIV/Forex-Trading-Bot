@@ -1,12 +1,12 @@
-"""Run the reference strategies over history — Phase 2's gate (G-2).
+﻿"""Run the reference strategies over history â€” Phase 2's gate (G-2).
 
 **Signal generation only. Nothing is executed, no risk decision is made, and no
-order is sent** (spec §6). This prints what each strategy *would* do and writes it
+order is sent** (spec Â§6). This prints what each strategy *would* do and writes it
 to a JSON-lines log so the gate can be verified by counting.
 
 G-2: strategies run over history and emit SL/TP-carrying signals, with **zero
 signals lacking SL/TP**. The exit code is non-zero if any signal is missing a stop,
-because that failure is otherwise silent — in the prior project it produced a bot
+because that failure is otherwise silent â€” in the prior project it produced a bot
 that looked healthy and never traded.
 
     .venv/Scripts/python.exe scripts/run_strategies.py                    # live candles
@@ -36,7 +36,7 @@ LOG_PATH = Path("reports/signals.jsonl")
 
 
 def build() -> list[Strategy]:
-    """One instance per strategy per symbol — the shape the engine will use."""
+    """One instance per strategy per symbol â€” the shape the engine will use."""
     strategies: list[Strategy] = []
     for symbol in UNIVERSE:
         strategies.append(MaCrossover(symbols=[symbol], timeframe=Timeframe.H4))
@@ -84,7 +84,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.source == "openapi":
-        from scripts.fix_probe import load_env
+        from core.env import load_env
         if not load_env():
             return 2
 
@@ -140,17 +140,17 @@ def main() -> int:
     if summary.missing_stops:
         for item in summary.missing_stops[:10]:
             print(f"    ! {item}")
-        print("  GATE FAILED — a signal without a stop would be rejected by the risk")
+        print("  GATE FAILED â€” a signal without a stop would be rejected by the risk")
         print("  manager, silently producing a bot that never trades.")
         return 1
 
     if summary.signals_emitted == 0:
-        print("  No signals were emitted at all. That is suspicious rather than reassuring —")
+        print("  No signals were emitted at all. That is suspicious rather than reassuring â€”")
         print("  in the prior project this was the signature of strategies emitting signals")
         print("  the risk manager silently rejected.")
         return 1
 
-    print("  GATE PASSED — every signal carries SL and TP.")
+    print("  GATE PASSED â€” every signal carries SL and TP.")
     return 0
 
 

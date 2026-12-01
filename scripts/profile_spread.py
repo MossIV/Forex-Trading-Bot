@@ -1,11 +1,11 @@
-"""Sample live bid/ask into the accumulating session profile (V29).
+﻿"""Sample live bid/ask into the accumulating session profile (V29).
 
-Replaces the single 150s spot reading, which was taken at **05:32 UTC — the Asian session**
+Replaces the single 150s spot reading, which was taken at **05:32 UTC â€” the Asian session**
 and reported a p10/median/p90 band 0.1 pip wide. That reading is a *floor* on cost, not an
 average, and it never touched the rollover window that R-4.4 exists to avoid.
 
 Samples are flushed to the store every 30s, so stopping early loses at most half a minute
-rather than the whole run. The profile accumulates across runs — the picture improves each
+rather than the whole run. The profile accumulates across runs â€” the picture improves each
 time this is executed, which is the only way to build a session profile without running for
 a week.
 
@@ -50,7 +50,7 @@ def main() -> int:
     parser.add_argument("--store", default=DEFAULT_PROFILE_PATH)
     args = parser.parse_args()
 
-    from scripts.fix_probe import load_env
+    from core.env import load_env
     if not load_env():
         return 2
     from broker.openapi_adapter import OpenApiAdapter
@@ -75,7 +75,7 @@ def main() -> int:
 
     started = utcnow()
     print("=" * 88)
-    print("SPREAD PROFILE — accumulating samples into the session store")
+    print("SPREAD PROFILE â€” accumulating samples into the session store")
     print("=" * 88)
     print(f"  sampling {', '.join(symbols)}")
     print(f"  started  {started:%Y-%m-%d %H:%M:%S} UTC (hour {started.hour:02d})")
@@ -100,7 +100,7 @@ def main() -> int:
             while time.monotonic() < deadline:
                 # Flush on a TIME basis, not on message arrival. A first version checked
                 # this only after receiving an event, so when the feed went quiet after
-                # 30s nothing was written for the rest of the run — samples sat in memory
+                # 30s nothing was written for the rest of the run â€” samples sat in memory
                 # while the store looked idle.
                 if pending and time.monotonic() - last_flush >= FLUSH_SECONDS:
                     store.record(pending)
@@ -181,7 +181,7 @@ def main() -> int:
                 overall = store.overall(symbol)
                 if not overall.count:
                     continue
-                print(f"\n--- {symbol} — {overall.count} samples, "
+                print(f"\n--- {symbol} â€” {overall.count} samples, "
                       f"median {overall.median:.2f} pips, p10 {overall.p10:.2f}, "
                       f"p90 {overall.p90:.2f}, worst {overall.worst:.2f}")
                 for hour in store.hourly(symbol):
@@ -212,7 +212,7 @@ def main() -> int:
     so the profile sharpens rather than resetting.
   * A spread measured in a quiet hour is a FLOOR on cost, not an average. The number
     that matters for a strategy trading around the clock is the worst hour, not the best.
-  * Nothing here has been fed back into the cost model yet — that is a deliberate step
+  * Nothing here has been fed back into the cost model yet â€” that is a deliberate step
     after seeing what the profile actually says.""")
     print(f"\nfinished {utcnow():%Y-%m-%d %H:%M:%S} UTC")
     return 0

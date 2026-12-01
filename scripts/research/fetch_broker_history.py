@@ -1,4 +1,4 @@
-"""Fetch the broker's OWN bar history into the local cache — the "B" pillar (D-034/D-037).
+﻿"""Fetch the broker's OWN bar history into the local cache â€” the "B" pillar (D-034/D-037).
 
 Why this matters more than it sounds: a backtest that replays the broker's own bars
 **cannot** have a bar-grid mismatch, because there is no resampling step in the loop. The
@@ -54,7 +54,7 @@ def main() -> int:
     parser.add_argument("--cache", default=DEFAULT_CACHE_PATH)
     args = parser.parse_args()
 
-    from scripts.fix_probe import load_env
+    from core.env import load_env
 
     if not load_env():
         return 2
@@ -127,7 +127,7 @@ def main() -> int:
                 if not bars:
                     continue
                 report = check_series(bars)
-                # Weekend gaps are EXPECTED on FX — the week runs Sunday ~21:00 to
+                # Weekend gaps are EXPECTED on FX â€” the week runs Sunday ~21:00 to
                 # Friday ~21:00. Only unexpected gaps indicate a data fault, and
                 # counting both trains the reader to ignore the number.
                 unexpected = len(report.unexpected_gaps)

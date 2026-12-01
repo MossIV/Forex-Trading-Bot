@@ -1,6 +1,6 @@
-"""Read-only BlackBull Open API audit of cross-asset CFDs and broader FX crosses (D-070).
+﻿"""Read-only BlackBull Open API audit of cross-asset CFDs and broader FX crosses (D-070).
 
-Queries BlackBull's Open API (strictly read-only — NO orders) for:
+Queries BlackBull's Open API (strictly read-only â€” NO orders) for:
   - Core D-016 FX universe (6 pairs) + NZDUSD conversion anchor
   - Broader FX crosses: AUDJPY, USDCHF, EURGBP
   - Cross-asset macro CFDs: XAUUSD, SPX500, US500, NAS100, WTI, BRENT
@@ -39,7 +39,7 @@ from costs.model import FxRates  # noqa: E402
 from costs.symbol_costs import SwapCalculationType, SymbolCosts  # noqa: E402
 from data.cache import DEFAULT_CACHE_PATH, OHLCVCache  # noqa: E402
 from data.symbol_cache import DEFAULT_SYMBOL_CACHE_PATH, SymbolRecordCache  # noqa: E402
-from scripts.fix_probe import load_env  # noqa: E402
+from core.env import load_env  # noqa: E402
 from strategies.indicators import atr  # noqa: E402
 
 CORE_FX = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "EURJPY"]
@@ -124,7 +124,7 @@ def main() -> int:
         acct_lev = float(trader.get("leverageInCents", 2000)) / 100.0
         now_utc = utcnow()
         print("=" * 104)
-        print("BLACKBULL OPEN API — CROSS-ASSET SYMBOL AUDIT (READ-ONLY, NO ORDERS)")
+        print("BLACKBULL OPEN API â€” CROSS-ASSET SYMBOL AUDIT (READ-ONLY, NO ORDERS)")
         print(f"  timestamp : {now_utc:%Y-%m-%d %H:%M:%S} UTC (weekday={now_utc.strftime('%A')})")
         print(f"  broker    : {acct.get('brokerTitleShort') or acct.get('brokerName')} "
               f"(isLive={acct.get('isLive')}, account leverage=1:{acct_lev:g})")

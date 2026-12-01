@@ -1,4 +1,4 @@
-"""Fetch 6.3y (2020-07..2026-11) dividend+split adjusted (`adjustment=all`) D1 bars from Alpaca.
+﻿"""Fetch 6.3y (2020-07..2026-11) dividend+split adjusted (`adjustment=all`) D1 bars from Alpaca.
 
 Caches 12 cross-asset macro ETFs + our 83 pre-declared core US equities into
 `data/cache/us_d1_total_return.sqlite` (gitignored) for D-074 head-to-head swing/ETF studies.
@@ -18,7 +18,7 @@ from core.contracts import Timeframe, utcnow  # noqa: E402
 from data.cache import OHLCVCache  # noqa: E402
 from scripts.fetch_alpaca_us_m5 import alpaca_bars_to_candles, fetch_bars_chunk  # noqa: E402
 from scripts.fetch_us_equities_m5 import US_BASKET  # noqa: E402
-from scripts.fix_probe import load_env  # noqa: E402
+from core.env import load_env  # noqa: E402
 
 D1_TR_CACHE_PATH = Path("data/cache/us_d1_total_return.sqlite")
 
