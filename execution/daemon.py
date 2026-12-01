@@ -165,8 +165,13 @@ def run_daemon(
                                 _notify_paused(pkey, new_err_count, f"last rc={rc}")
                     period_done = store.has_completed_period(pkey, cfg.preset)
 
-                # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays
-                if ny_now.weekday() < 5 and (ny_now.hour, ny_now.minute) >= (16, 5) and last_snapshot_date != ny_now.date():
+                # 2. Daily EOD MTM snapshot at >= 16:05 NY on weekdays (execution mode only)
+                if (
+                    execute
+                    and ny_now.weekday() < 5
+                    and (ny_now.hour, ny_now.minute) >= (16, 5)
+                    and last_snapshot_date != ny_now.date()
+                ):
                     run_snapshot(client, store, cfg, capital_cap_usd)
                     last_snapshot_date = ny_now.date()
                     logger.info("EOD SNAPSHOT recorded for %s", ny_now.date().isoformat())

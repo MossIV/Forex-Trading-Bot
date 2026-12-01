@@ -851,3 +851,38 @@ class TestStateAndRunner:
             assert signal.getsignal(signal.SIGINT) is prev_sigint
         finally:
             store.close()
+
+    def test_daemon_eod_snapshot_skips_dry_run_and_persists_in_execute_mode(self, tmp_path):
+        """Dry-run daemon (execute=False) must NOT write EOD snapshots into live risk history."""
+        bars, as_of = _fixture_universe()
+        # Monday 16:10 EDT (20:10 UTC) — inside the >= 16:05 NY EOD snapshot window
+        eod_utc = datetime(2026, 8, 17, 20, 10, tzinfo=timezone.utc)
+        client = FakeAlpacaClient(bars=bars, equity=100_000.0, cash=100_000.0, is_open=False)
+        store = AlpacaStateStore(tmp_path / "daemon_eod.sqlite")
+        try:
+            _, kd0, dd0 = store.build_kill_switch(1860.0, persist=True)
+            store.record_snapshot(
+                ny_date=as_of, equity_usd=1860.0, cash_usd=1860.0,
+                drawdown_pct=dd0, decision=kd0, positions={},
+            )
+            # 1. Dry-run daemon (execute=False, uncapped) must NOT write $100k into peak_equity_usd
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=False, capital_cap_usd=None, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: eod_utc,
+            )
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+
+            # 2. Execution daemon (execute=True, capped at $1,860) DOES persist EOD snapshot cleanly
+            run_daemon(
+                client, store, PRESETS["m3"],
+                execute=True, capital_cap_usd=1860.0, feed="iex",
+                heartbeat_minutes=0.0, poll_seconds=0.0,
+                max_ticks=1, now_fn=lambda: eod_utc,
+            )
+            row = store._conn.execute("SELECT COUNT(*) AS n FROM equity_snapshots").fetchone()
+            assert int(row["n"]) == 2
+            assert store.peak_equity_usd() == pytest.approx(1860.0)
+        finally:
+            store.close()
