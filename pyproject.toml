@@ -1,23 +1,71 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "forex-trading-bot"
-version = "0.1.0"
-description = "Systematic multi-asset trading research harness & Alpaca 5-Macro Risk-Parity paper runner (D-001..D-076)"
+version = "0.2.0"
+description = "Systematic multi-asset trading research harness and Alpaca 5-Macro Risk-Parity paper runner"
 requires-python = ">=3.11"
+# Core execution runtime uses 100% Python 3.11+ stdlib on Linux/macOS;
+# Windows requires tzdata for zoneinfo("America/New_York").
 dependencies = [
-    "pandas>=2.0",
-    "yfinance>=0.2",
-    "simplefix>=1.0.17",
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
-# Diagnostic only -- Spotware's own FIX client, used as a reference oracle
-# (scripts/fix_reference_probe.py) to prove a failure is not our client's fault.
-# NOT a runtime dependency; see docs/DECISIONS.md D-025.
-# pyOpenSSL/service_identity are REQUIRED for it but undeclared upstream.
-diag = ["ctrader-fix>=0.1.1", "pyopenssl", "service_identity"]
+research = [
+    "pandas>=2.0",
+    "yfinance>=0.2",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[tool.setuptools.packages.find]
+include = [
+    "backtest*",
+    "broker*",
+    "config*",
+    "core*",
+    "costs*",
+    "data*",
+    "execution*",
+    "risk*",
+    "strategies*",
+    "validation*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = ["scripts/research"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
+ignore_missing_imports = true
+files = [
+    "core/alerts.py",
+    "core/env.py",
+    "core/contracts.py",
+    "broker/alpaca_client.py",
+    "risk/killswitch.py",
+    "risk/alpaca_state.py",
+    "strategies/macro_risk_parity.py",
+    "execution",
+    "scripts/alpaca_macro_runner.py",
+]
