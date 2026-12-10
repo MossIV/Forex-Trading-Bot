@@ -1,0 +1,1445 @@
+"""Options contract selection, daily caching, and limit-only execution via alpaca-py."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import threading
+from collections.abc import Callable
+from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from typing import TYPE_CHECKING, Any, TypeVar
+from uuid import uuid4
+
+import requests
+from alpaca.common.exceptions import APIError
+from alpaca.data.historical.option import OptionHistoricalDataClient
+from alpaca.data.requests import OptionLatestQuoteRequest
+from alpaca.trading.client import TradingClient
+from alpaca.trading.enums import (
+    AssetClass,
+    AssetStatus,
+    ContractType,
+    OrderSide,
+    OrderStatus,
+    QueryOrderStatus,
+    TimeInForce,
+)
+from alpaca.trading.requests import (
+    GetOptionContractsRequest,
+    GetOrdersRequest,
+    LimitOrderRequest,
+    ReplaceOrderRequest,
+)
+
+from .config import BotConfig
+from .models import (
+    ExecutionResult,
+    OptionContractCandidate,
+    OptionQuote,
+    OptionSideType,
+)
+
+if TYPE_CHECKING:
+    from .risk_manager import RiskManager
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# Note: OrderStatus.STOPPED indicates a guaranteed trade not yet executed, so keep polling.
+# OrderStatus.REPLACED is terminal for that individual order ID once superseded.
+_TERMINAL_ORDER_STATUSES = {
+    OrderStatus.FILLED,
+    OrderStatus.CANCELED,
+    OrderStatus.EXPIRED,
+    OrderStatus.REJECTED,
+    OrderStatus.DONE_FOR_DAY,
+    OrderStatus.SUSPENDED,
+    OrderStatus.REPLACED,
+}
+
+_FAILED_OR_EMPTY_STATUSES = {
+    OrderStatus.CANCELED,
+    OrderStatus.EXPIRED,
+    OrderStatus.REJECTED,
+    OrderStatus.DONE_FOR_DAY,
+    OrderStatus.SUSPENDED,
+    OrderStatus.REPLACED,
+}
+
+_OCC_OPTION_RE = re.compile(r"^([A-Z]{1,6})\d{6}[CP]\d{8}$")
+
+
+class _TimeoutSession(requests.Session):
+    """Requests Session enforcing a default and per-thread transport timeout."""
+
+    def __init__(self, default_timeout: float) -> None:
+        super().__init__()
+        self._default_timeout = default_timeout
+        self._local = threading.local()
+
+    def set_thread_timeout(self, timeout: float | None) -> None:
+        self._local.timeout = timeout
+
+    def request(self, method: str | bytes, url: str | bytes, **kwargs: Any) -> requests.Response:
+        if kwargs.get("timeout") is None:
+            thread_timeout = getattr(self._local, "timeout", None)
+            kwargs["timeout"] = thread_timeout if thread_timeout is not None else self._default_timeout
+        return super().request(method, url, **kwargs)
+
+
+def round_to_tick(price: float, tick_size: float = 0.01) -> float:
+    """Round an option price cleanly to the contract tick increment."""
+    if tick_size <= 0.0:
+        return round(price, 2)
+    d_price = Decimal(str(price))
+    d_tick = Decimal(str(tick_size))
+    rounded = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * d_tick
+    return float(max(d_tick, rounded))
+
+
+def compute_limit_price(
+    quote: OptionQuote,
+    side: OrderSide,
+    slippage_offset: float,
+    *,
+    tick_size: float = 0.01,
+    aggressive: bool = False,
+) -> float:
+    """Compute a limit price anchored at mid ± slippage_offset, bounded by BBO."""
+    if side == OrderSide.BUY:
+        raw = quote.ask_price if aggressive else min(quote.ask_price, quote.mid_price + slippage_offset)
+        return round_to_tick(max(tick_size, raw), tick_size)
+
+    raw = quote.bid_price if aggressive else max(quote.bid_price, quote.mid_price - slippage_offset)
+    return round_to_tick(max(tick_size, raw), tick_size)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None:
+        return default
+    try:
+        return int(float(str(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if value is None:
+        return default
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_status_code(exc: APIError) -> int | None:
+    code = getattr(exc, "status_code", None)
+    if code is not None:
+        return int(code)
+    http_err = getattr(exc, "_http_error", None)
+    resp = getattr(http_err, "response", None)
+    return getattr(resp, "status_code", None)
+
+
+def _extract_retry_after(exc: APIError) -> float | None:
+    http_err = getattr(exc, "_http_error", None)
+    resp = getattr(http_err, "response", None)
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return None
+
+
+def _normalize_order_status(status: Any) -> OrderStatus | str:
+    if isinstance(status, OrderStatus):
+        return status
+    raw = str(status).lower()
+    for member in OrderStatus:
+        if member.value == raw:
+            return member
+    return raw
+
+
+def _configure_sdk_client(client: Any, session: _TimeoutSession) -> None:
+    """Attach bounded transport timeouts and disable blind SDK-internal retries."""
+    if hasattr(client, "_session") and isinstance(getattr(client, "_session"), requests.Session):
+        client._session = session
+    if hasattr(client, "_retry"):
+        client._retry = 0
+
+
+def _call_with_thread_timeout(
+    session: _TimeoutSession,
+    timeout: float | None,
+    fn: Callable[..., T],
+    *args: Any,
+    **kwargs: Any,
+) -> T:
+    session.set_thread_timeout(timeout)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        session.set_thread_timeout(None)
+
+
+class OptionsExecutor:
+    """Handles SPY option contract discovery, daily caching, and limit-order lifecycle."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        trading_client: TradingClient | None = None,
+        option_data_client: OptionHistoricalDataClient | None = None,
+        risk_manager: RiskManager | None = None,
+    ) -> None:
+        self.config = config
+        self.risk_manager = risk_manager
+        self._http_session = _TimeoutSession(config.options.http_timeout_seconds)
+
+        api_key = config.broker.api_key_id.get_secret_value()
+        secret_key = config.broker.api_secret_key.get_secret_value()
+
+        if trading_client is not None:
+            self.trading_client = trading_client
+        else:
+            self.trading_client = TradingClient(
+                api_key=api_key,
+                secret_key=secret_key,
+                paper=config.broker.paper,
+            )
+            _configure_sdk_client(self.trading_client, self._http_session)
+
+        if option_data_client is not None:
+            self.option_data_client = option_data_client
+        else:
+            self.option_data_client = OptionHistoricalDataClient(
+                api_key=api_key,
+                secret_key=secret_key,
+            )
+            _configure_sdk_client(self.option_data_client, self._http_session)
+
+        self._contract_cache_date: date | None = None
+        self._cached_contracts: list[OptionContractCandidate] = []
+        self._symbol_to_underlying: dict[str, str] = {}
+
+    async def _call_with_retry(
+        self,
+        context: str,
+        fn: Callable[..., T],
+        *args: Any,
+        allow_retry: bool = True,
+        deadline: float | None = None,
+        **kwargs: Any,
+    ) -> T:
+        max_retries = self.config.risk.rate_limit_max_retries
+        base_backoff = self.config.risk.rate_limit_base_backoff_seconds
+        loop = asyncio.get_running_loop()
+
+        for attempt in range(max_retries + 1):
+            per_call_timeout: float | None = self.config.options.http_timeout_seconds
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining <= 0.0:
+                    raise TimeoutError(f"{context} exceeded lifecycle deadline")
+                per_call_timeout = min(self.config.options.http_timeout_seconds, max(0.05, remaining))
+
+            try:
+                result = await asyncio.to_thread(
+                    _call_with_thread_timeout,
+                    self._http_session,
+                    per_call_timeout,
+                    fn,
+                    *args,
+                    **kwargs,
+                )
+                if self.risk_manager is not None:
+                    self.risk_manager.record_api_success()
+                return result
+            except APIError as exc:
+                status_code = _extract_status_code(exc)
+                if allow_retry:
+                    retryable = status_code in {429, 500, 502, 503, 504}
+                else:
+                    # Non-idempotent mutations only retry explicit 429 rate-limit rejections.
+                    retryable = status_code == 429
+
+                if retryable and attempt < max_retries:
+                    retry_after = _extract_retry_after(exc)
+                    delay = retry_after if retry_after is not None else base_backoff * (2**attempt)
+                    if deadline is not None:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0.0:
+                            if self.risk_manager is not None:
+                                self.risk_manager.record_api_error(context)
+                            raise
+                        delay = min(delay, remaining)
+                    logger.warning(
+                        "Retryable Alpaca APIError (%s) during %s (attempt %d/%d); sleeping %.2fs",
+                        status_code,
+                        context,
+                        attempt + 1,
+                        max_retries,
+                        delay,
+                    )
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
+                    continue
+                if self.risk_manager is not None:
+                    self.risk_manager.record_api_error(context)
+                raise
+            except (TimeoutError, ConnectionError, OSError, requests.RequestException) as exc:
+                if allow_retry and attempt < max_retries:
+                    delay = base_backoff * (2**attempt)
+                    if deadline is not None:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0.0:
+                            if self.risk_manager is not None:
+                                self.risk_manager.record_api_error(context)
+                            raise
+                        delay = min(delay, remaining)
+                    logger.warning(
+                        "Transient network error during %s (%s); sleeping %.2fs",
+                        context,
+                        exc,
+                        delay,
+                    )
+                    if delay > 0.0:
+                        await asyncio.sleep(delay)
+                    continue
+                if self.risk_manager is not None:
+                    self.risk_manager.record_api_error(context)
+                raise
+
+        raise RuntimeError(f"Unreachable retry loop termination for {context}")
+
+    async def refresh_contract_cache(
+        self,
+        session_date: date,
+        spot_price: float,
+    ) -> list[OptionContractCandidate]:
+        """Query TradingClient.get_option_contracts and cache contracts for session_date."""
+        opt_cfg = self.config.options
+        symbol = self.config.broker.symbol
+        range_pct = opt_cfg.strike_search_range_pct
+        strike_gte = str(round(spot_price * (1.0 - range_pct), 2))
+        strike_lte = str(round(spot_price * (1.0 + range_pct), 2))
+        max_exp = session_date + timedelta(days=5)
+
+        collected: list[OptionContractCandidate] = []
+        page_token: str | None = None
+
+        for _ in range(10):
+            req = GetOptionContractsRequest(
+                underlying_symbols=[symbol],
+                status=AssetStatus.ACTIVE,
+                expiration_date_gte=session_date,
+                expiration_date_lte=max_exp,
+                strike_price_gte=strike_gte,
+                strike_price_lte=strike_lte,
+                limit=1000,
+                page_token=page_token,
+            )
+            resp = await self._call_with_retry(
+                "get_option_contracts",
+                self.trading_client.get_option_contracts,
+                req,
+            )
+            contracts = getattr(resp, "option_contracts", None) or []
+            for c in contracts:
+                if not getattr(c, "tradable", True):
+                    continue
+                raw_type = getattr(c, "type", None)
+                if raw_type == ContractType.CALL or str(raw_type).lower() == "call":
+                    side_type = OptionSideType.CALL
+                elif raw_type == ContractType.PUT or str(raw_type).lower() == "put":
+                    side_type = OptionSideType.PUT
+                else:
+                    continue
+
+                exp_date = c.expiration_date
+                dte = (exp_date - session_date).days
+                if dte < 0:
+                    continue
+
+                underlying_sym = str(getattr(c, "underlying_symbol", symbol)).upper()
+                self._symbol_to_underlying[str(c.symbol).upper()] = underlying_sym
+
+                collected.append(
+                    OptionContractCandidate(
+                        symbol=c.symbol,
+                        underlying_symbol=underlying_sym,
+                        contract_type=side_type,
+                        strike_price=float(c.strike_price),
+                        expiration_date=exp_date,
+                        open_interest=_safe_int(getattr(c, "open_interest", None), 0),
+                        dte=dte,
+                    )
+                )
+
+            page_token = getattr(resp, "next_page_token", None)
+            if not page_token:
+                break
+
+        self._contract_cache_date = session_date
+        self._cached_contracts = collected
+        logger.info(
+            "Cached %d tradable %s option contracts for %s (spot=%.2f).",
+            len(collected),
+            symbol,
+            session_date,
+            spot_price,
+        )
+        return list(collected)
+
+    def _filter_and_rank_candidates(
+        self,
+        contracts: list[OptionContractCandidate],
+        contract_type: OptionSideType,
+        spot_price: float,
+        session_date: date,
+    ) -> list[OptionContractCandidate]:
+        opt_cfg = self.config.options
+        typed = [
+            c
+            for c in contracts
+            if c.contract_type == contract_type and c.open_interest >= opt_cfg.min_open_interest
+        ]
+        if not typed:
+            return []
+
+        if opt_cfg.target_dte == 0:
+            same_day = [c for c in typed if c.expiration_date == session_date]
+            if same_day:
+                chosen_exp = session_date
+            elif opt_cfg.fallback_to_next_dte:
+                future = sorted({c.expiration_date for c in typed if c.expiration_date > session_date})
+                if not future:
+                    return []
+                chosen_exp = future[0]
+            else:
+                return []
+        else:
+            future = sorted({c.expiration_date for c in typed if c.expiration_date > session_date})
+            if not future:
+                return []
+            chosen_exp = future[0]
+
+        exp_filtered = [c for c in typed if c.expiration_date == chosen_exp]
+        if not exp_filtered:
+            return []
+
+        if opt_cfg.strike_selection == "ATM":
+            def atm_key(c: OptionContractCandidate) -> tuple[float, int, int]:
+                is_itm = (
+                    c.strike_price <= spot_price
+                    if contract_type == OptionSideType.CALL
+                    else c.strike_price >= spot_price
+                )
+                return (abs(c.strike_price - spot_price), 0 if is_itm else 1, -c.open_interest)
+
+            return sorted(exp_filtered, key=atm_key)
+
+        def itm_key(c: OptionContractCandidate) -> tuple[int, float, int]:
+            is_strict_itm = (
+                c.strike_price < spot_price
+                if contract_type == OptionSideType.CALL
+                else c.strike_price > spot_price
+            )
+            return (0 if is_strict_itm else 1, abs(c.strike_price - spot_price), -c.open_interest)
+
+        return sorted(exp_filtered, key=itm_key)
+
+    async def get_latest_quotes(
+        self,
+        symbols: list[str],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, OptionQuote]:
+        """Fetch top-of-book option quotes via OptionHistoricalDataClient."""
+        if not symbols:
+            return {}
+        req = OptionLatestQuoteRequest(symbol_or_symbols=symbols)
+        raw_quotes = await self._call_with_retry(
+            "get_option_latest_quote",
+            self.option_data_client.get_option_latest_quote,
+            req,
+            deadline=deadline,
+        )
+        parsed: dict[str, OptionQuote] = {}
+        for sym, q in (raw_quotes or {}).items():
+            parsed[sym] = OptionQuote(
+                symbol=sym,
+                bid_price=_safe_float(getattr(q, "bid_price", 0.0), 0.0),
+                ask_price=_safe_float(getattr(q, "ask_price", 0.0), 0.0),
+                bid_size=_safe_int(getattr(q, "bid_size", 0), 0),
+                ask_size=_safe_int(getattr(q, "ask_size", 0), 0),
+                timestamp=getattr(q, "timestamp", None),
+            )
+        return parsed
+
+    def _quote_passes_liquidity(self, quote: OptionQuote) -> bool:
+        opt_cfg = self.config.options
+        if not quote.is_valid:
+            return False
+        mid = quote.mid_price
+        if mid < opt_cfg.min_option_price or mid > opt_cfg.max_option_price:
+            return False
+        if quote.spread > opt_cfg.max_bid_ask_spread_abs:
+            return False
+        if quote.spread_pct > opt_cfg.max_bid_ask_spread_pct:
+            return False
+        return True
+
+    async def select_contract(
+        self,
+        contract_type: OptionSideType,
+        spot_price: float,
+        session_date: date,
+    ) -> tuple[OptionContractCandidate, OptionQuote] | None:
+        """Select the most suitable liquid option contract and fetch its live quote."""
+        if self._contract_cache_date != session_date or not self._cached_contracts:
+            await self.refresh_contract_cache(session_date, spot_price)
+
+        ranked = self._filter_and_rank_candidates(
+            self._cached_contracts,
+            contract_type,
+            spot_price,
+            session_date,
+        )
+        if not ranked:
+            logger.warning(
+                "No %s %s option contracts matched DTE=%s / OI>=%d filters.",
+                self.config.broker.symbol,
+                contract_type.value,
+                self.config.options.target_dte,
+                self.config.options.min_open_interest,
+            )
+            return None
+
+        top_candidates = ranked[: self.config.options.quote_candidate_count]
+        quotes = await self.get_latest_quotes([c.symbol for c in top_candidates])
+
+        for candidate in top_candidates:
+            quote = quotes.get(candidate.symbol)
+            if quote is None:
+                continue
+            if self._quote_passes_liquidity(quote):
+                return candidate, quote
+            logger.debug(
+                "Candidate %s rejected on quote: bid=%.2f ask=%.2f spread=%.2f (%.2f%%)",
+                candidate.symbol,
+                quote.bid_price,
+                quote.ask_price,
+                quote.spread,
+                quote.spread_pct * 100.0,
+            )
+
+        logger.warning("No candidate %s contracts passed bid-ask spread thresholds.", contract_type.value)
+        return None
+
+    async def _fetch_order_snapshot(
+        self,
+        order_id: str,
+        *,
+        deadline: float | None = None,
+    ) -> Any:
+        return await self._call_with_retry(
+            "get_order_by_id",
+            self.trading_client.get_order_by_id,
+            order_id,
+            deadline=deadline,
+        )
+
+    def _result_from_order(
+        self,
+        order_obj: Any,
+        *,
+        symbol: str,
+        side: OrderSide,
+        requested_qty: int,
+        attempts: int,
+        reason: str = "",
+        unresolved: bool = False,
+    ) -> ExecutionResult:
+        status = _normalize_order_status(getattr(order_obj, "status", "unknown"))
+        filled_qty = _safe_int(getattr(order_obj, "filled_qty", 0), 0)
+        avg_price = (
+            _safe_float(order_obj.filled_avg_price)
+            if getattr(order_obj, "filled_avg_price", None) is not None
+            else None
+        )
+        order_id = str(order_obj.id) if getattr(order_obj, "id", None) is not None else None
+        is_filled = (status == OrderStatus.FILLED or filled_qty >= requested_qty) and not unresolved
+        return ExecutionResult(
+            success=is_filled,
+            symbol=symbol,
+            side=side.value,
+            requested_qty=requested_qty,
+            filled_qty=filled_qty,
+            avg_fill_price=avg_price,
+            order_id=order_id,
+            status=status.value if isinstance(status, OrderStatus) else str(status),
+            attempts=attempts,
+            reason=reason,
+            unresolved=unresolved,
+        )
+
+    def _record_unresolved(
+        self,
+        order_key: str,
+        *,
+        symbol: str,
+        side: OrderSide,
+        requested_qty: int,
+        attempts: int,
+        status: str,
+        reason: str,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
+    ) -> ExecutionResult:
+        if self.risk_manager is not None:
+            self.risk_manager.register_unresolved_order(
+                order_key,
+                symbol=symbol,
+                side=side.value,
+                qty=requested_qty,
+                client_order_id=client_order_id,
+                order_id=order_id,
+            )
+        return ExecutionResult(
+            success=False,
+            symbol=symbol,
+            side=side.value,
+            requested_qty=requested_qty,
+            filled_qty=0,
+            avg_fill_price=None,
+            order_id=order_id,
+            status=status,
+            attempts=attempts,
+            reason=reason,
+            unresolved=True,
+        )
+
+    async def _reconcile_order_chain(
+        self,
+        order_chain: list[str],
+        latest_order: Any,
+        *,
+        symbol: str,
+        side: OrderSide,
+        requested_qty: int,
+        attempts: int,
+        deadline: float | None = None,
+    ) -> tuple[str | None, ExecutionResult | None]:
+        """Reconcile fills across a replacement chain without double-counting.
+
+        Returns ``(active_order_id_to_resume, None)`` if a predecessor is still working,
+        ``(None, ExecutionResult)`` when predecessor fills must be aggregated, or ``(None, None)``.
+        """
+        if len(order_chain) <= 1:
+            return None, None
+
+        latest_filled = _safe_int(getattr(latest_order, "filled_qty", 0), 0)
+        latest_avg = (
+            _safe_float(latest_order.filled_avg_price)
+            if getattr(latest_order, "filled_avg_price", None) is not None
+            else None
+        )
+        latest_status = _normalize_order_status(getattr(latest_order, "status", "unknown"))
+
+        # Check predecessors from newest to oldest.
+        predecessors: list[Any] = []
+        for pred_id in reversed(order_chain[:-1]):
+            pred_order = await self._fetch_order_snapshot(pred_id, deadline=deadline)
+            pred_status = _normalize_order_status(pred_order.status)
+            if pred_status not in _TERMINAL_ORDER_STATUSES and latest_filled == 0:
+                return pred_id, None
+            predecessors.append(pred_order)
+
+        total_filled = latest_filled
+        weighted_notional = (
+            latest_filled * latest_avg if (latest_filled > 0 and latest_avg is not None) else 0.0
+        )
+        priced_qty = latest_filled if (latest_filled > 0 and latest_avg is not None) else 0
+        last_filled_order = latest_order if latest_filled > 0 else None
+
+        for pred_order in predecessors:
+            pf = _safe_int(getattr(pred_order, "filled_qty", 0), 0)
+            if pf <= 0:
+                continue
+            total_filled += pf
+            if last_filled_order is None:
+                last_filled_order = pred_order
+            pavg = (
+                _safe_float(pred_order.filled_avg_price)
+                if getattr(pred_order, "filled_avg_price", None) is not None
+                else None
+            )
+            if pavg is not None:
+                weighted_notional += pf * pavg
+                priced_qty += pf
+
+        if total_filled <= latest_filled:
+            return None, None
+
+        capped_filled = min(requested_qty, total_filled)
+        avg_price = (weighted_notional / priced_qty) if priced_qty > 0 else None
+        rep_id = (
+            str(last_filled_order.id)
+            if last_filled_order is not None and getattr(last_filled_order, "id", None) is not None
+            else order_chain[-1]
+        )
+        rep_status = (
+            OrderStatus.FILLED.value
+            if capped_filled >= requested_qty
+            else (latest_status.value if isinstance(latest_status, OrderStatus) else str(latest_status))
+        )
+        return None, ExecutionResult(
+            success=(capped_filled >= requested_qty),
+            symbol=symbol,
+            side=side.value,
+            requested_qty=requested_qty,
+            filled_qty=capped_filled,
+            avg_fill_price=avg_price,
+            order_id=rep_id,
+            status=rep_status,
+            attempts=attempts,
+        )
+
+    async def _cancel_and_await_terminal(
+        self,
+        order_id: str,
+        *,
+        symbol: str,
+        side: OrderSide,
+        requested_qty: int,
+        attempts: int,
+        order_chain: list[str],
+    ) -> ExecutionResult:
+        """Cancel an open order and poll until terminal status or cancel_confirm_timeout."""
+        loop = asyncio.get_running_loop()
+        cancel_deadline = loop.time() + self.config.options.cancel_confirm_timeout_seconds
+
+        try:
+            await self._call_with_retry(
+                "cancel_order_by_id",
+                self.trading_client.cancel_order_by_id,
+                order_id,
+                deadline=cancel_deadline,
+            )
+        except APIError as exc:
+            logger.debug("cancel_order_by_id(%s) returned APIError: %s", order_id, exc)
+        except Exception as exc:
+            return self._record_unresolved(
+                order_id,
+                symbol=symbol,
+                side=side,
+                requested_qty=requested_qty,
+                attempts=attempts,
+                status="unresolved_cancel_error",
+                reason=f"Cancel confirmation failed: {exc}",
+                order_id=order_id,
+            )
+
+        poll_interval = self.config.options.poll_interval_seconds
+        latest_order: Any = None
+        while True:
+            try:
+                latest_order = await self._fetch_order_snapshot(order_id, deadline=cancel_deadline)
+            except Exception as exc:
+                return self._record_unresolved(
+                    order_id,
+                    symbol=symbol,
+                    side=side,
+                    requested_qty=requested_qty,
+                    attempts=attempts,
+                    status="unresolved_cancel_poll",
+                    reason=f"Cancel polling failed: {exc}",
+                    order_id=order_id,
+                )
+
+            status = _normalize_order_status(latest_order.status)
+            if status in _TERMINAL_ORDER_STATUSES:
+                filled_qty = _safe_int(getattr(latest_order, "filled_qty", 0), 0)
+                if len(order_chain) > 1:
+                    _, chain_res = await self._reconcile_order_chain(
+                        order_chain,
+                        latest_order,
+                        symbol=symbol,
+                        side=side,
+                        requested_qty=requested_qty,
+                        attempts=attempts,
+                        deadline=cancel_deadline,
+                    )
+                    if chain_res is not None:
+                        return chain_res
+                return self._result_from_order(
+                    latest_order,
+                    symbol=symbol,
+                    side=side,
+                    requested_qty=requested_qty,
+                    attempts=attempts,
+                    reason="Timed out waiting for full fill" if filled_qty < requested_qty else "",
+                )
+
+            remaining = cancel_deadline - loop.time()
+            if remaining <= 0.0:
+                break
+            await asyncio.sleep(min(poll_interval, remaining))
+
+        # Still non-terminal (e.g., pending_cancel): do not report partial fills as final.
+        status_str = (
+            _normalize_order_status(getattr(latest_order, "status", "pending_cancel")).value
+            if latest_order is not None
+            and isinstance(_normalize_order_status(getattr(latest_order, "status", "pending_cancel")), OrderStatus)
+            else str(getattr(latest_order, "status", "pending_cancel"))
+        )
+        return self._record_unresolved(
+            order_id,
+            symbol=symbol,
+            side=side,
+            requested_qty=requested_qty,
+            attempts=attempts,
+            status=status_str,
+            reason="Order cancellation still pending; awaiting terminal broker status",
+            order_id=order_id,
+        )
+
+    async def execute_limit_order(
+        self,
+        *,
+        symbol: str,
+        qty: int,
+        side: OrderSide,
+        initial_quote: OptionQuote | None = None,
+        urgent: bool = False,
+        max_notional_usd: float | None = None,
+    ) -> ExecutionResult:
+        """Submit a limit order at mid±offset and poll/replace until filled or exhausted.
+
+        Never submits market orders. Uses a stable ``client_order_id``, disables blind
+        POST retries, tracks replacement chains, caps repriced buys to ``max_notional_usd``,
+        and waits for terminal cancellation status.
+        """
+        if qty <= 0:
+            return ExecutionResult(
+                success=False,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=qty,
+                filled_qty=0,
+                avg_fill_price=None,
+                order_id=None,
+                status="rejected_invalid_qty",
+                attempts=0,
+                reason="Quantity must be positive.",
+            )
+
+        opt_cfg = self.config.options
+        quote = initial_quote
+        if quote is None:
+            quotes = await self.get_latest_quotes([symbol])
+            quote = quotes.get(symbol)
+        if quote is None or not quote.is_valid:
+            return ExecutionResult(
+                success=False,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=qty,
+                filled_qty=0,
+                avg_fill_price=None,
+                order_id=None,
+                status="no_valid_quote",
+                attempts=0,
+                reason=f"No valid quote available for {symbol}.",
+            )
+
+        current_limit = compute_limit_price(
+            quote,
+            side,
+            opt_cfg.slippage_offset,
+            tick_size=opt_cfg.option_tick_size,
+            aggressive=False,
+        )
+        target_qty = qty
+        if side == OrderSide.BUY and max_notional_usd is not None:
+            capped_qty = int(max_notional_usd // (current_limit * 100.0))
+            if capped_qty < 1:
+                return ExecutionResult(
+                    success=False,
+                    symbol=symbol,
+                    side=side.value,
+                    requested_qty=qty,
+                    filled_qty=0,
+                    avg_fill_price=None,
+                    order_id=None,
+                    status="rejected_notional_cap",
+                    attempts=0,
+                    reason=f"Initial limit ${current_limit * 100.0:.2f} exceeds cap ${max_notional_usd:.2f}.",
+                )
+            target_qty = min(target_qty, capped_qty)
+
+        client_order_id = f"t1m-{uuid4().hex[:20]}"
+        order_req = LimitOrderRequest(
+            symbol=symbol,
+            qty=target_qty,
+            side=side,
+            time_in_force=TimeInForce.DAY,
+            limit_price=current_limit,
+            client_order_id=client_order_id,
+        )
+
+        order: Any = None
+        try:
+            order = await self._call_with_retry(
+                "submit_order",
+                self.trading_client.submit_order,
+                order_req,
+                allow_retry=False,
+            )
+        except Exception as submit_exc:
+            status_code = _extract_status_code(submit_exc) if isinstance(submit_exc, APIError) else None
+            ambiguous = not isinstance(submit_exc, APIError) or status_code is None or status_code >= 500
+            if ambiguous and hasattr(self.trading_client, "get_order_by_client_id"):
+                try:
+                    order = await self._call_with_retry(
+                        "get_order_by_client_id",
+                        self.trading_client.get_order_by_client_id,
+                        client_order_id,
+                    )
+                except APIError as lookup_exc:
+                    if _extract_status_code(lookup_exc) == 404:
+                        return ExecutionResult(
+                            success=False,
+                            symbol=symbol,
+                            side=side.value,
+                            requested_qty=target_qty,
+                            filled_qty=0,
+                            avg_fill_price=None,
+                            order_id=None,
+                            status="submit_not_found",
+                            attempts=1,
+                            reason=str(submit_exc),
+                        )
+                    return self._record_unresolved(
+                        client_order_id,
+                        symbol=symbol,
+                        side=side,
+                        requested_qty=target_qty,
+                        attempts=1,
+                        status="unresolved_submit",
+                        reason=f"Ambiguous submit and reconcile error: {lookup_exc}",
+                        client_order_id=client_order_id,
+                    )
+                except Exception as lookup_exc:
+                    return self._record_unresolved(
+                        client_order_id,
+                        symbol=symbol,
+                        side=side,
+                        requested_qty=target_qty,
+                        attempts=1,
+                        status="unresolved_submit",
+                        reason=f"Ambiguous submit and reconcile error: {lookup_exc}",
+                        client_order_id=client_order_id,
+                    )
+            else:
+                if ambiguous:
+                    return self._record_unresolved(
+                        client_order_id,
+                        symbol=symbol,
+                        side=side,
+                        requested_qty=target_qty,
+                        attempts=1,
+                        status="unresolved_submit",
+                        reason=str(submit_exc),
+                        client_order_id=client_order_id,
+                    )
+                return ExecutionResult(
+                    success=False,
+                    symbol=symbol,
+                    side=side.value,
+                    requested_qty=target_qty,
+                    filled_qty=0,
+                    avg_fill_price=None,
+                    order_id=None,
+                    status="submit_rejected",
+                    attempts=1,
+                    reason=str(submit_exc),
+                    unresolved=False,
+                )
+
+        current_order_id = str(order.id)
+        order_chain: list[str] = [current_order_id]
+        attempts = 1
+        max_attempts = 1 + opt_cfg.max_order_replaces
+        loop = asyncio.get_running_loop()
+        latest_order = order
+
+        try:
+            while True:
+                deadline = loop.time() + opt_cfg.order_timeout_seconds
+
+                while True:
+                    try:
+                        latest_order = await self._fetch_order_snapshot(
+                            current_order_id,
+                            deadline=deadline,
+                        )
+                    except TimeoutError:
+                        # Snapshot call hit the order lifecycle deadline -> escalate to replace/cancel.
+                        break
+
+                    status = _normalize_order_status(latest_order.status)
+                    if status in _TERMINAL_ORDER_STATUSES:
+                        if len(order_chain) > 1:
+                            resume_id, chain_res = await self._reconcile_order_chain(
+                                order_chain,
+                                latest_order,
+                                symbol=symbol,
+                                side=side,
+                                requested_qty=target_qty,
+                                attempts=attempts,
+                                deadline=deadline,
+                            )
+                            if resume_id is not None:
+                                current_order_id = resume_id
+                                order_chain = order_chain[: order_chain.index(resume_id) + 1]
+                                continue
+                            if chain_res is not None:
+                                return chain_res
+
+                        return self._result_from_order(
+                            latest_order,
+                            symbol=symbol,
+                            side=side,
+                            requested_qty=target_qty,
+                            attempts=attempts,
+                        )
+
+                    remaining = deadline - loop.time()
+                    if remaining <= 0.0:
+                        break
+                    await asyncio.sleep(min(opt_cfg.poll_interval_seconds, remaining))
+
+                if attempts >= max_attempts:
+                    break
+
+                replace_deadline = loop.time() + opt_cfg.order_timeout_seconds
+                fresh_quotes = await self.get_latest_quotes([symbol], deadline=replace_deadline)
+                fresh_quote = fresh_quotes.get(symbol, quote)
+                step_offset = opt_cfg.slippage_offset * (attempts + 1)
+                new_limit = compute_limit_price(
+                    fresh_quote,
+                    side,
+                    step_offset,
+                    tick_size=opt_cfg.option_tick_size,
+                    aggressive=urgent,
+                )
+
+                new_qty = target_qty
+                if side == OrderSide.BUY and max_notional_usd is not None:
+                    already_filled = _safe_int(getattr(latest_order, "filled_qty", 0), 0)
+                    already_avg = (
+                        _safe_float(getattr(latest_order, "filled_avg_price", 0.0), 0.0)
+                        or current_limit
+                    )
+                    already_cost = already_filled * already_avg * 100.0
+                    remaining_budget = max_notional_usd - already_cost
+                    max_additional = (
+                        int(remaining_budget // (new_limit * 100.0)) if remaining_budget > 0.0 else 0
+                    )
+                    capped_total = already_filled + max_additional
+                    if capped_total <= already_filled:
+                        logger.info(
+                            "Stopping reprice for %s %s: new limit %.2f exceeds max_notional_usd $%.2f",
+                            side.value,
+                            symbol,
+                            new_limit,
+                            max_notional_usd,
+                        )
+                        break
+                    new_qty = min(target_qty, capped_total)
+
+                logger.info(
+                    "Replacing %s %s x%d order %s -> new limit %.2f (attempt %d/%d)",
+                    side.value,
+                    symbol,
+                    new_qty,
+                    current_order_id,
+                    new_limit,
+                    attempts + 1,
+                    max_attempts,
+                )
+                replace_req = (
+                    ReplaceOrderRequest(limit_price=new_limit, qty=new_qty)
+                    if new_qty != target_qty
+                    else ReplaceOrderRequest(limit_price=new_limit)
+                )
+                try:
+                    replaced = await self._call_with_retry(
+                        "replace_order_by_id",
+                        self.trading_client.replace_order_by_id,
+                        current_order_id,
+                        replace_req,
+                        allow_retry=False,
+                        deadline=replace_deadline,
+                    )
+                    current_order_id = str(replaced.id)
+                    order_chain.append(current_order_id)
+                    current_limit = new_limit
+                    target_qty = new_qty
+                    latest_order = replaced
+                    attempts += 1
+                except APIError:
+                    # Original order may have already filled or reached terminal status.
+                    latest_order = await self._fetch_order_snapshot(
+                        current_order_id,
+                        deadline=replace_deadline,
+                    )
+                    status = _normalize_order_status(latest_order.status)
+                    if status in _TERMINAL_ORDER_STATUSES:
+                        if len(order_chain) > 1:
+                            _, chain_res = await self._reconcile_order_chain(
+                                order_chain,
+                                latest_order,
+                                symbol=symbol,
+                                side=side,
+                                requested_qty=target_qty,
+                                attempts=attempts,
+                                deadline=replace_deadline,
+                            )
+                            if chain_res is not None:
+                                return chain_res
+                        return self._result_from_order(
+                            latest_order,
+                            symbol=symbol,
+                            side=side,
+                            requested_qty=target_qty,
+                            attempts=attempts,
+                        )
+                    raise
+        except Exception as exc:
+            logger.error("Order lifecycle failed for %s (%s): %s", symbol, current_order_id, exc)
+            return self._record_unresolved(
+                current_order_id,
+                symbol=symbol,
+                side=side,
+                requested_qty=target_qty,
+                attempts=attempts,
+                status="unresolved_poll_error",
+                reason=str(exc),
+                order_id=current_order_id,
+                client_order_id=client_order_id,
+            )
+
+        return await self._cancel_and_await_terminal(
+            current_order_id,
+            symbol=symbol,
+            side=side,
+            requested_qty=target_qty,
+            attempts=attempts,
+            order_chain=order_chain,
+        )
+
+    async def resolve_underlying_symbol(self, symbol: str) -> str | None:
+        """Resolve an option symbol's underlying equity ticker using broker metadata."""
+        sym_upper = symbol.upper()
+        if sym_upper in self._symbol_to_underlying:
+            return self._symbol_to_underlying[sym_upper]
+
+        if hasattr(self.trading_client, "get_option_contract"):
+            try:
+                contract = await self._call_with_retry(
+                    "get_option_contract",
+                    self.trading_client.get_option_contract,
+                    sym_upper,
+                )
+                underlying = getattr(contract, "underlying_symbol", None)
+                if underlying:
+                    underlying_upper = str(underlying).upper()
+                    self._symbol_to_underlying[sym_upper] = underlying_upper
+                    return underlying_upper
+            except Exception as exc:
+                logger.debug("Option contract metadata lookup failed for %s: %s", sym_upper, exc)
+
+        match = _OCC_OPTION_RE.match(sym_upper)
+        if match:
+            return match.group(1)
+        return None
+
+    async def is_target_option_position_async(self, pos: Any) -> bool:
+        """Return True iff position is an option whose underlying matches broker.symbol."""
+        symbol = str(getattr(pos, "symbol", "")).upper()
+        target_underlying = self.config.broker.symbol.upper()
+        asset_class = getattr(pos, "asset_class", None)
+
+        if asset_class is not None and asset_class != AssetClass.US_OPTION and str(asset_class).lower() != "us_option":
+            return False
+
+        pos_underlying = getattr(pos, "underlying_symbol", None)
+        if pos_underlying:
+            return str(pos_underlying).upper() == target_underlying
+
+        resolved = await self.resolve_underlying_symbol(symbol)
+        return resolved == target_underlying
+
+    async def cancel_and_confirm_all_open_orders(self) -> tuple[bool, list[str]]:
+        """Cancel target open orders, inspect per-order outcomes, and confirm terminal state.
+
+        When non-target open orders (e.g., equity ETFs from another sleeve) exist on the
+        same account, cancels only target option orders individually so sibling orders are untouched.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.config.options.cancel_confirm_timeout_seconds
+
+        order_ids_to_verify: list[str] = []
+        failed_ids: set[str] = set()
+        has_get_orders = hasattr(self.trading_client, "get_orders")
+        scoped_target_only = False
+
+        if has_get_orders:
+            open_orders = await self._call_with_retry(
+                "get_orders",
+                self.trading_client.get_orders,
+                GetOrdersRequest(status=QueryOrderStatus.OPEN),
+                deadline=deadline,
+            )
+            target_open: list[Any] = []
+            other_open: list[Any] = []
+            for o in open_orders or []:
+                if await self.is_target_option_position_async(o):
+                    target_open.append(o)
+                else:
+                    other_open.append(o)
+
+            if not target_open and other_open:
+                return True, []
+            if other_open:
+                scoped_target_only = True
+                for o in target_open:
+                    oid = str(getattr(o, "id", ""))
+                    if not oid:
+                        continue
+                    order_ids_to_verify.append(oid)
+                    try:
+                        await self._call_with_retry(
+                            "cancel_order_by_id",
+                            self.trading_client.cancel_order_by_id,
+                            oid,
+                            deadline=deadline,
+                        )
+                    except APIError as exc:
+                        if _extract_status_code(exc) not in {404, 422}:
+                            failed_ids.add(oid)
+                    except Exception:
+                        failed_ids.add(oid)
+
+        if not scoped_target_only:
+            responses = await self._call_with_retry(
+                "cancel_orders",
+                self.trading_client.cancel_orders,
+                deadline=deadline,
+            )
+            for resp in responses or []:
+                oid = str(getattr(resp, "id", ""))
+                code = _safe_int(getattr(resp, "status", 200), 200)
+                if 200 <= code < 300 or code in {404, 422}:
+                    if oid:
+                        order_ids_to_verify.append(oid)
+                else:
+                    logger.error("Bulk cancel rejected for order %s with HTTP status %s", oid, code)
+                    if oid:
+                        failed_ids.add(oid)
+
+        poll_interval = self.config.options.poll_interval_seconds
+        remaining_open: list[str] = []
+
+        while True:
+            remaining_open = []
+            if has_get_orders:
+                try:
+                    open_orders = await self._call_with_retry(
+                        "get_orders",
+                        self.trading_client.get_orders,
+                        GetOrdersRequest(status=QueryOrderStatus.OPEN),
+                        deadline=deadline,
+                    )
+                    for o in open_orders or []:
+                        if await self.is_target_option_position_async(o):
+                            oid = str(getattr(o, "id", ""))
+                            if oid and oid not in remaining_open:
+                                remaining_open.append(oid)
+                except Exception as exc:
+                    logger.warning("Failed to list open orders during cancel confirmation: %s", exc)
+                    return False, list(failed_ids) or order_ids_to_verify
+            else:
+                check_ids = list(dict.fromkeys([*order_ids_to_verify, *sorted(failed_ids)]))
+                for oid in check_ids:
+                    try:
+                        snap = await self._fetch_order_snapshot(oid, deadline=deadline)
+                        st = _normalize_order_status(snap.status)
+                        if st not in _TERMINAL_ORDER_STATUSES and oid not in remaining_open:
+                            remaining_open.append(oid)
+                    except APIError as exc:
+                        if _extract_status_code(exc) != 404 and oid not in remaining_open:
+                            remaining_open.append(oid)
+                    except Exception:
+                        if oid not in remaining_open:
+                            remaining_open.append(oid)
+
+            if not remaining_open:
+                return True, []
+
+            left = deadline - loop.time()
+            if left <= 0.0:
+                break
+            await asyncio.sleep(min(poll_interval, left))
+
+        return False, remaining_open
+
+    async def flatten_all_positions(self) -> tuple[bool, list[ExecutionResult]]:
+        """Cancel all open orders and exit target option positions using limit orders only."""
+        confirmed_cancelled, remaining_ids = await self.cancel_and_confirm_all_open_orders()
+        all_flat = confirmed_cancelled
+        if not confirmed_cancelled:
+            logger.error("Open orders remained uncanceled during flatten: %s", remaining_ids)
+            if self.risk_manager is not None:
+                for oid in remaining_ids:
+                    self.risk_manager.register_unresolved_order(
+                        oid,
+                        symbol=self.config.broker.symbol,
+                        side="unknown",
+                        qty=0,
+                        order_id=oid,
+                    )
+
+        positions = await self._call_with_retry(
+            "get_all_positions",
+            self.trading_client.get_all_positions,
+        )
+
+        target_positions = []
+        for pos in positions or []:
+            if await self.is_target_option_position_async(pos):
+                target_positions.append(pos)
+
+        if not target_positions:
+            return all_flat, []
+
+        results: list[ExecutionResult] = []
+        for pos in target_positions:
+            qty_raw = _safe_int(getattr(pos, "qty", 0), 0)
+            if qty_raw == 0:
+                continue
+            side = OrderSide.SELL if qty_raw > 0 else OrderSide.BUY
+            sym = str(pos.symbol)
+            try:
+                res = await self.execute_limit_order(
+                    symbol=sym,
+                    qty=abs(qty_raw),
+                    side=side,
+                    urgent=True,
+                )
+                results.append(res)
+                if res.filled_qty < abs(qty_raw) or res.unresolved:
+                    all_flat = False
+            except Exception as exc:
+                logger.error("Flatten exit failed for %s: %s", sym, exc)
+                all_flat = False
+                results.append(
+                    ExecutionResult(
+                        success=False,
+                        symbol=sym,
+                        side=side.value,
+                        requested_qty=abs(qty_raw),
+                        filled_qty=0,
+                        avg_fill_price=None,
+                        order_id=None,
+                        status="flatten_error",
+                        attempts=1,
+                        reason=str(exc),
+                        unresolved=True,
+                    )
+                )
+
+        return all_flat, results
+
+    async def reconcile_unresolved_orders(self) -> list[ExecutionResult]:
+        """Reconcile any unresolved orders tracked in RiskManager against broker state."""
+        if self.risk_manager is None or not self.risk_manager.unresolved_orders:
+            return []
+
+        reconciled: list[ExecutionResult] = []
+        for key, info in list(self.risk_manager.unresolved_orders.items()):
+            order_id = info.get("order_id")
+            client_order_id = info.get("client_order_id")
+            fallback_symbol = str(info.get("symbol", self.config.broker.symbol))
+            fallback_side_raw = str(info.get("side", "unknown")).lower()
+            fallback_qty = int(info.get("qty", 0))
+
+            try:
+                if order_id:
+                    order_obj = await self._fetch_order_snapshot(order_id)
+                elif client_order_id and hasattr(self.trading_client, "get_order_by_client_id"):
+                    order_obj = await self._call_with_retry(
+                        "get_order_by_client_id",
+                        self.trading_client.get_order_by_client_id,
+                        client_order_id,
+                    )
+                else:
+                    continue
+            except APIError as exc:
+                if _extract_status_code(exc) == 404:
+                    self.risk_manager.clear_unresolved_order(key)
+                continue
+            except Exception as exc:
+                logger.warning("Reconciliation lookup failed for %s: %s", key, exc)
+                continue
+
+            status = _normalize_order_status(order_obj.status)
+            if status in _TERMINAL_ORDER_STATUSES:
+                self.risk_manager.clear_unresolved_order(key)
+                order_symbol = str(getattr(order_obj, "symbol", None) or fallback_symbol)
+                raw_side = getattr(order_obj, "side", None)
+                side_str = (
+                    raw_side.value.lower()
+                    if isinstance(raw_side, OrderSide)
+                    else (str(raw_side).lower() if raw_side is not None else fallback_side_raw)
+                )
+                if side_str == "sell":
+                    resolved_side = OrderSide.SELL
+                elif side_str == "buy":
+                    resolved_side = OrderSide.BUY
+                else:
+                    logger.warning(
+                        "Skipping position mutation for reconciled order %s with unknown side.",
+                        key,
+                    )
+                    continue
+
+                req_qty = _safe_int(getattr(order_obj, "qty", None), fallback_qty)
+                reconciled.append(
+                    self._result_from_order(
+                        order_obj,
+                        symbol=order_symbol,
+                        side=resolved_side,
+                        requested_qty=req_qty,
+                        attempts=1,
+                    )
+                )
+        return reconciled
+
+    async def cancel_all_open_orders(self) -> bool:
+        """Cancel all working open orders and confirm terminal cancellation."""
+        confirmed, _ = await self.cancel_and_confirm_all_open_orders()
+        return confirmed
