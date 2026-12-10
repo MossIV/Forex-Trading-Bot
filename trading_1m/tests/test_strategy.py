@@ -1,0 +1,199 @@
+"""Unit tests for VWAP reclaim/rejection + RVOL strategy signals."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+from trading_1m.config import IndicatorConfig, SessionConfig, StrategyConfig
+from trading_1m.indicators import SessionIndicatorEngine
+from trading_1m.models import ManagedPosition, OptionSideType, SignalType
+from trading_1m.strategy import VwapReclaimRejectionStrategy
+
+from conftest import make_bar, make_et_dt
+
+
+def _feed_warmup(
+    engine: SessionIndicatorEngine,
+    strategy: VwapReclaimRejectionStrategy,
+    day: tuple[int, int, int] = (2026, 5, 11),
+    count: int = 20,
+    vwap: float = 500.0,
+    close: float = 499.5,
+) -> None:
+    y, m, d = day
+    for i in range(count):
+        # Alternate slightly around vwap so session VWAP standard deviation is non-degenerate.
+        bar_vwap = vwap + (0.4 if i % 2 == 0 else -0.4)
+        snap = engine.update(
+            make_bar(
+                make_et_dt(y, m, d, 9, 30 + i),
+                open_=close - 0.1,
+                high=close + 0.2,
+                low=close - 0.2,
+                close=close,
+                volume=1000.0,
+                vwap=bar_vwap,
+            )
+        )
+        assert snap is not None
+        sig = strategy.evaluate(snap, None)
+        assert sig.signal_type == SignalType.HOLD
+
+
+def test_vwap_reclaim_with_rvol_spike_emits_buy_call() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=20, rvol_min_periods=20), SessionConfig())
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(rvol_threshold=1.5, min_bars_since_open=20)
+    )
+    _feed_warmup(engine, strategy, close=499.5, vwap=500.0)
+
+    # Bar 21: bullish candle reclaiming above VWAP with 2.0x RVOL -> BUY_CALL
+    reclaim_snap = engine.update(
+        make_bar(
+            make_et_dt(2026, 5, 11, 9, 50),
+            open_=499.6,
+            high=500.8,
+            low=499.5,
+            close=500.6,
+            volume=2000.0,
+            vwap=500.1,
+        )
+    )
+    assert reclaim_snap is not None
+    sig = strategy.evaluate(reclaim_snap, None)
+    assert sig.signal_type == SignalType.BUY_CALL
+
+
+def test_vwap_rejection_with_rvol_spike_emits_buy_put() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=20, rvol_min_periods=20), SessionConfig())
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(rvol_threshold=1.5, min_bars_since_open=20)
+    )
+    _feed_warmup(engine, strategy, close=500.5, vwap=500.0)
+
+    # Bar 21: bearish candle rejecting below VWAP with 2.0x RVOL -> BUY_PUT
+    reject_snap = engine.update(
+        make_bar(
+            make_et_dt(2026, 5, 11, 9, 50),
+            open_=500.4,
+            high=500.5,
+            low=499.2,
+            close=499.4,
+            volume=2000.0,
+            vwap=499.9,
+        )
+    )
+    assert reject_snap is not None
+    sig = strategy.evaluate(reject_snap, None)
+    assert sig.signal_type == SignalType.BUY_PUT
+
+
+def test_low_rvol_blocks_reclaim_signal() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=20, rvol_min_periods=20), SessionConfig())
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(rvol_threshold=1.5, min_bars_since_open=20)
+    )
+    _feed_warmup(engine, strategy, close=499.5, vwap=500.0)
+
+    low_vol_snap = engine.update(
+        make_bar(
+            make_et_dt(2026, 5, 11, 9, 50),
+            open_=499.6,
+            high=500.8,
+            low=499.5,
+            close=500.6,
+            volume=1100.0,  # RVOL = 1.1 < 1.5
+            vwap=500.1,
+        )
+    )
+    assert low_vol_snap is not None
+    sig = strategy.evaluate(low_vol_snap, None)
+    assert sig.signal_type == SignalType.HOLD
+
+
+def test_exit_triggers_for_option_sl_tp_time_and_vwap_invalidation() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=5, rvol_min_periods=5), SessionConfig())
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(
+            rvol_threshold=1.2,
+            min_bars_since_open=5,
+            option_stop_loss_pct=0.15,
+            option_take_profit_pct=0.25,
+            max_hold_minutes=15,
+        )
+    )
+    _feed_warmup(engine, strategy, count=5, close=500.5, vwap=500.0)
+
+    entry_t = make_et_dt(2026, 5, 11, 9, 35)
+    snap = engine.update(
+        make_bar(entry_t, open_=500.4, high=500.8, low=500.3, close=500.7, volume=1000.0, vwap=500.2)
+    )
+    assert snap is not None
+
+    # 1. Option stop-loss
+    pos_sl = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=2,
+        entry_price=2.00,
+        entry_time=entry_t - timedelta(minutes=2),
+        current_price=1.65,  # -17.5% <= -15%
+    )
+    sig_sl = strategy.evaluate(snap, pos_sl)
+    assert sig_sl.signal_type == SignalType.EXIT
+    assert sig_sl.metadata["exit_type"] == "stop_loss"
+
+    # 2. Option take-profit
+    pos_tp = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=2,
+        entry_price=2.00,
+        entry_time=entry_t - timedelta(minutes=2),
+        current_price=2.55,  # +27.5% >= +25%
+    )
+    sig_tp = strategy.evaluate(snap, pos_tp)
+    assert sig_tp.signal_type == SignalType.EXIT
+    assert sig_tp.metadata["exit_type"] == "take_profit"
+
+    # 3. Max hold time
+    pos_time = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=2,
+        entry_price=2.00,
+        entry_time=entry_t - timedelta(minutes=20),
+        current_price=2.05,
+    )
+    sig_time = strategy.evaluate(snap, pos_time)
+    assert sig_time.signal_type == SignalType.EXIT
+    assert sig_time.metadata["exit_type"] == "time_stop"
+
+    # 4. Underlying VWAP invalidation
+    inv_snap = engine.update(
+        make_bar(
+            entry_t + timedelta(minutes=1),
+            open_=500.3,
+            high=500.4,
+            low=499.4,
+            close=499.5,
+            volume=1000.0,
+            vwap=500.1,
+        )
+    )
+    assert inv_snap is not None
+    pos_hold = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=2,
+        entry_price=2.00,
+        entry_time=entry_t,
+        current_price=1.95,
+    )
+    sig_inv = strategy.evaluate(inv_snap, pos_hold)
+    assert sig_inv.signal_type == SignalType.EXIT
+    assert sig_inv.metadata["exit_type"] == "stop_loss"

@@ -1,0 +1,679 @@
+"""Unit tests for OptionsExecutor contract selection, limit order replace, and retries."""
+
+from __future__ import annotations
+
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+from alpaca.common.exceptions import APIError
+from alpaca.trading.enums import AssetClass, ContractType, OrderSide, OrderStatus
+from alpaca.trading.requests import LimitOrderRequest, ReplaceOrderRequest
+
+from trading_1m.models import OptionQuote, OptionSideType
+from trading_1m.options_executor import OptionsExecutor, compute_limit_price
+from trading_1m.risk_manager import RiskManager
+
+
+def _make_contract(
+    symbol: str,
+    *,
+    ctype: ContractType,
+    strike: float,
+    exp_date: date,
+    oi: str = "1200",
+    tradable: bool = True,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        symbol=symbol,
+        underlying_symbol="SPY",
+        type=ctype,
+        strike_price=strike,
+        expiration_date=exp_date,
+        open_interest=oi,
+        tradable=tradable,
+    )
+
+
+def _make_quote(bid: float, ask: float, bid_size: int = 10, ask_size: int = 10) -> SimpleNamespace:
+    return SimpleNamespace(
+        bid_price=bid,
+        ask_price=ask,
+        bid_size=bid_size,
+        ask_size=ask_size,
+        timestamp=None,
+    )
+
+
+class _FakeTradingClient:
+    def __init__(self, contracts: list[SimpleNamespace]) -> None:
+        self.contracts = contracts
+        self.get_contracts_calls = 0
+        self.submitted_orders: list[LimitOrderRequest] = []
+        self.replaced_orders: list[tuple[str, ReplaceOrderRequest]] = []
+        self.canceled_ids: list[str] = []
+        self.cancel_all_calls = 0
+        self.close_position_calls = 0
+        self.order_snapshots: dict[str, list[SimpleNamespace]] = {}
+        self.positions: list[SimpleNamespace] = []
+        self.error_on_contracts: list[Exception] = []
+
+    def get_option_contracts(self, _req):
+        self.get_contracts_calls += 1
+        if self.error_on_contracts:
+            raise self.error_on_contracts.pop(0)
+        return SimpleNamespace(option_contracts=self.contracts, next_page_token=None)
+
+    def submit_order(self, req: LimitOrderRequest):
+        assert isinstance(req, LimitOrderRequest), "Only LimitOrderRequest is allowed!"
+        self.submitted_orders.append(req)
+        oid = f"ord-{len(self.submitted_orders)}"
+        return SimpleNamespace(id=oid, status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None)
+
+    def get_order_by_id(self, order_id: str):
+        queue = self.order_snapshots.get(order_id, [])
+        if len(queue) > 1:
+            return queue.pop(0)
+        if queue:
+            return queue[0]
+        return SimpleNamespace(id=order_id, status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None)
+
+    def replace_order_by_id(self, order_id: str, order_data: ReplaceOrderRequest):
+        self.replaced_orders.append((order_id, order_data))
+        new_id = f"{order_id}-r{len(self.replaced_orders)}"
+        return SimpleNamespace(id=new_id, status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None)
+
+    def cancel_order_by_id(self, order_id: str):
+        self.canceled_ids.append(order_id)
+        self.order_snapshots[order_id] = [
+            SimpleNamespace(
+                id=order_id,
+                status=OrderStatus.CANCELED,
+                filled_qty="1",
+                filled_avg_price="2.02",
+            )
+        ]
+
+    def cancel_orders(self):
+        self.cancel_all_calls += 1
+        return []
+
+    def get_orders(self, _req=None):
+        return []
+
+    def get_all_positions(self):
+        return self.positions
+
+    def close_position(self, *_args, **_kwargs):
+        self.close_position_calls += 1
+        raise AssertionError("close_position() must never be used for options!")
+
+
+class _FakeOptionDataClient:
+    def __init__(self, quotes_by_symbol: dict[str, SimpleNamespace]) -> None:
+        self.quotes_by_symbol = quotes_by_symbol
+        self.quote_calls = 0
+
+    def get_option_latest_quote(self, req):
+        self.quote_calls += 1
+        return {
+            sym: self.quotes_by_symbol[sym]
+            for sym in req.symbol_or_symbols
+            if sym in self.quotes_by_symbol
+        }
+
+
+@pytest.mark.asyncio
+async def test_select_contract_filters_dte_strike_oi_spread_and_caches(bot_config) -> None:
+    session_day = date(2026, 5, 11)
+    next_day = date(2026, 5, 12)
+    contracts = [
+        # Illiquid (OI too low)
+        _make_contract("SPY260511C00500000_LOWOI", ctype=ContractType.CALL, strike=500.0, exp_date=session_day, oi="100"),
+        # Wide spread 500C
+        _make_contract("SPY260511C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=session_day, oi="2500"),
+        # Tight spread 499C (1-strike ITM)
+        _make_contract("SPY260511C00499000", ctype=ContractType.CALL, strike=499.0, exp_date=session_day, oi="1800"),
+        # 1DTE 500C
+        _make_contract("SPY260512C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=next_day, oi="3000"),
+    ]
+    quotes = {
+        "SPY260511C00500000": _make_quote(1.80, 2.20),  # spread 0.40 > max 0.10 -> rejected
+        "SPY260511C00499000": _make_quote(2.45, 2.51),  # spread 0.06, 2.4% -> accepted
+        "SPY260512C00500000": _make_quote(2.90, 2.96),
+    }
+
+    trading = _FakeTradingClient(contracts)
+    opt_data = _FakeOptionDataClient(quotes)
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+
+    selected = await executor.select_contract(OptionSideType.CALL, spot_price=500.2, session_date=session_day)
+    assert selected is not None
+    cand, quote = selected
+    assert cand.symbol == "SPY260511C00499000"
+    assert quote.mid_price == pytest.approx(2.48)
+    assert trading.get_contracts_calls == 1
+
+    # Second call same day hits cache
+    bot_config.options.target_dte = 1
+    selected_1dte = await executor.select_contract(OptionSideType.CALL, spot_price=500.2, session_date=session_day)
+    assert selected_1dte is not None
+    assert selected_1dte[0].symbol == "SPY260512C00500000"
+    assert trading.get_contracts_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_select_contract_itm1_ranking(bot_config) -> None:
+    session_day = date(2026, 5, 11)
+    bot_config.options.strike_selection = "ITM_1"
+    contracts = [
+        _make_contract("SPY260511P00500000", ctype=ContractType.PUT, strike=500.0, exp_date=session_day, oi="1500"),
+        _make_contract("SPY260511P00501000", ctype=ContractType.PUT, strike=501.0, exp_date=session_day, oi="1500"),
+    ]
+    quotes = {
+        "SPY260511P00500000": _make_quote(2.00, 2.04),
+        "SPY260511P00501000": _make_quote(2.60, 2.64),
+    }
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient(contracts),
+        option_data_client=_FakeOptionDataClient(quotes),
+    )
+    selected = await executor.select_contract(OptionSideType.PUT, spot_price=500.2, session_date=session_day)
+    assert selected is not None
+    # For PUT at spot 500.2, 501 is strictly ITM
+    assert selected[0].symbol == "SPY260511P00501000"
+
+
+@pytest.mark.asyncio
+async def test_execute_limit_order_replaces_on_timeout_and_fills(bot_config) -> None:
+    bot_config.options.slippage_offset = 0.01
+    bot_config.options.max_order_replaces = 2
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.poll_interval_seconds = 0.01
+
+    trading = _FakeTradingClient([])
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+    ]
+    trading.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.FILLED, filled_qty="2", filled_avg_price="2.02"),
+    ]
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)})
+
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+    res = await executor.execute_limit_order(
+        symbol="SPY260511C00500000",
+        qty=2,
+        side=OrderSide.BUY,
+    )
+
+    assert res.success is True
+    assert res.filled_qty == 2
+    assert res.avg_fill_price == pytest.approx(2.02)
+    assert res.attempts == 2
+    # First limit price = mid (2.01) + 0.01 = 2.02
+    assert trading.submitted_orders[0].limit_price == pytest.approx(2.02)
+    # Replace stepped limit price = mid (2.01) + 0.02 = 2.03
+    assert trading.replaced_orders[0][1].limit_price == pytest.approx(2.03)
+
+
+@pytest.mark.asyncio
+async def test_execute_limit_order_cancels_after_exhausted_replaces_with_partial_fill(bot_config) -> None:
+    bot_config.options.max_order_replaces = 1
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.poll_interval_seconds = 0.01
+
+    trading = _FakeTradingClient([])
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+    ]
+    trading.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.PARTIALLY_FILLED, filled_qty="1", filled_avg_price="2.02"),
+    ]
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)})
+
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+    res = await executor.execute_limit_order(
+        symbol="SPY260511C00500000",
+        qty=3,
+        side=OrderSide.BUY,
+    )
+
+    assert res.success is False
+    assert res.filled_qty == 1
+    assert res.avg_fill_price == pytest.approx(2.02)
+    assert trading.canceled_ids == ["ord-1-r1"]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_429_retries_and_recovers(bot_config) -> None:
+    bot_config.risk.rate_limit_max_retries = 2
+    http_err = SimpleNamespace(response=SimpleNamespace(status_code=429, headers={"Retry-After": "0.01"}))
+    rate_err = APIError("rate limited", http_error=http_err)
+
+    trading = _FakeTradingClient([
+        _make_contract("SPY260511C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=date(2026, 5, 11))
+    ])
+    trading.error_on_contracts = [rate_err]
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=trading,
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm,
+    )
+
+    cands = await executor.refresh_contract_cache(date(2026, 5, 11), 500.0)
+    assert len(cands) == 1
+    assert trading.get_contracts_calls == 2
+    assert rm.consecutive_api_errors == 0
+    assert rm.kill_switch_active is False
+
+
+@pytest.mark.asyncio
+async def test_flatten_all_positions_uses_limit_orders_only(bot_config) -> None:
+    trading = _FakeTradingClient([])
+    trading.positions = [
+        SimpleNamespace(symbol="SPY260511C00500000", qty="2", asset_class=AssetClass.US_OPTION),
+        SimpleNamespace(symbol="AAPL", qty="10", asset_class=AssetClass.US_EQUITY),  # ignored non-SPY option
+    ]
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="2", filled_avg_price="1.99"),
+    ]
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.02)})
+
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+    all_flat, results = await executor.flatten_all_positions()
+
+    assert all_flat is True
+    assert trading.cancel_all_calls == 1
+    assert trading.close_position_calls == 0
+    assert len(results) == 1
+    assert trading.submitted_orders[0].side == OrderSide.SELL
+    assert trading.submitted_orders[0].limit_price == pytest.approx(1.99)
+
+
+def test_compute_limit_price_respects_bbo_and_tick_size() -> None:
+    q = OptionQuote(symbol="SPY260511C00500000", bid_price=1.98, ask_price=2.04, bid_size=10, ask_size=10)
+    # mid = 2.01
+    assert compute_limit_price(q, OrderSide.BUY, 0.01) == pytest.approx(2.02)
+    assert compute_limit_price(q, OrderSide.BUY, 0.10) == pytest.approx(2.04)  # capped at ask
+    assert compute_limit_price(q, OrderSide.BUY, 0.01, aggressive=True) == pytest.approx(2.04)
+    assert compute_limit_price(q, OrderSide.SELL, 0.01) == pytest.approx(2.00)
+    assert compute_limit_price(q, OrderSide.SELL, 0.10) == pytest.approx(1.98)  # floored at bid
+    assert compute_limit_price(q, OrderSide.SELL, 0.01, aggressive=True) == pytest.approx(1.98)
+
+
+@pytest.mark.asyncio
+async def test_stopped_order_continues_polling_until_filled(bot_config) -> None:
+    trading = _FakeTradingClient([])
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.STOPPED, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.01"),
+    ]
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)})
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=1, side=OrderSide.BUY)
+    assert res.success is True
+    assert res.filled_qty == 1
+    assert res.avg_fill_price == pytest.approx(2.01)
+
+
+@pytest.mark.asyncio
+async def test_submit_timeout_does_not_replay_and_reconciles_client_order_id(bot_config) -> None:
+    class _AmbiguousSubmitTrading(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.submit_calls = 0
+
+        def submit_order(self, req: LimitOrderRequest):
+            self.submit_calls += 1
+            self.submitted_orders.append(req)
+            raise TimeoutError("gateway timeout after POST")
+
+        def get_order_by_client_id(self, client_id: str):
+            assert client_id == self.submitted_orders[0].client_order_id
+            filled = SimpleNamespace(
+                id="ord-recovered",
+                status=OrderStatus.FILLED,
+                filled_qty="2",
+                filled_avg_price="2.02",
+            )
+            self.order_snapshots["ord-recovered"] = [filled]
+            return filled
+
+    trading = _AmbiguousSubmitTrading()
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)})
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=2, side=OrderSide.BUY)
+    assert trading.submit_calls == 1
+    assert trading.submitted_orders[0].client_order_id.startswith("t1m-")
+    assert res.success is True
+    assert res.order_id == "ord-recovered"
+    assert res.filled_qty == 2
+
+
+@pytest.mark.asyncio
+async def test_reprice_respects_max_notional_usd_cap(bot_config) -> None:
+    bot_config.options.slippage_offset = 0.01
+    bot_config.options.max_order_replaces = 2
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.poll_interval_seconds = 0.01
+
+    class _RisingQuoteData:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_option_latest_quote(self, _req):
+            self.calls += 1
+            # Initial mid=2.48 -> limit=2.49 (4 contracts = $996 <= $1000)
+            # Reprice quote rises to mid=2.55 -> limit=2.57 (4 contracts = $1028 > $1000 -> cap to 3!)
+            if self.calls == 1:
+                return {"SPY260511C00500000": _make_quote(2.46, 2.50)}
+            return {"SPY260511C00500000": _make_quote(2.53, 2.57)}
+
+    trading = _FakeTradingClient([])
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+    ]
+    trading.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.FILLED, filled_qty="3", filled_avg_price="2.57"),
+    ]
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=trading,
+        option_data_client=_RisingQuoteData(),  # type: ignore[arg-type]
+    )
+
+    res = await executor.execute_limit_order(
+        symbol="SPY260511C00500000",
+        qty=4,
+        side=OrderSide.BUY,
+        max_notional_usd=1000.0,
+    )
+    assert res.success is True
+    assert res.filled_qty == 3
+    assert trading.replaced_orders[0][1].qty == 3
+    assert 3 * trading.replaced_orders[0][1].limit_price * 100.0 <= 1000.0
+
+
+@pytest.mark.asyncio
+async def test_rejected_replacement_reconciles_predecessor_fills(bot_config) -> None:
+    bot_config.options.max_order_replaces = 1
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.poll_interval_seconds = 0.01
+
+    trading = _FakeTradingClient([])
+    # Original order timed out during poll, then filled right as replace arrived;
+    # replacement is subsequently REJECTED with 0 fills.
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="2", filled_avg_price="1.99"),
+    ]
+    trading.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.REJECTED, filled_qty="0", filled_avg_price=None),
+    ]
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)})
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=2, side=OrderSide.SELL)
+    assert res.success is True
+    assert res.order_id == "ord-1"
+    assert res.filled_qty == 2
+    assert res.avg_fill_price == pytest.approx(1.99)
+
+
+@pytest.mark.asyncio
+async def test_pending_cancel_returns_unresolved_instead_of_unconfirmed_partial_fill(bot_config) -> None:
+    bot_config.options.max_order_replaces = 0
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.cancel_confirm_timeout_seconds = 0.03
+    bot_config.options.poll_interval_seconds = 0.01
+
+    class _PendingCancelTrading(_FakeTradingClient):
+        def cancel_order_by_id(self, order_id: str):
+            self.canceled_ids.append(order_id)
+            # Keep status as PENDING_CANCEL instead of transitioning to CANCELED
+
+    trading = _PendingCancelTrading([])
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.PENDING_CANCEL, filled_qty="1", filled_avg_price="2.00"),
+    ]
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=trading,
+        option_data_client=_FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)}),
+        risk_manager=rm,
+    )
+
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=4, side=OrderSide.SELL)
+    assert res.success is False
+    assert res.unresolved is True
+    assert res.filled_qty == 0
+    assert rm.has_unresolved_orders is True
+
+
+@pytest.mark.asyncio
+async def test_polling_failure_registers_unresolved_order(bot_config) -> None:
+    bot_config.risk.rate_limit_max_retries = 0
+
+    class _BrokenPollTrading(_FakeTradingClient):
+        def get_order_by_id(self, order_id: str):
+            raise ConnectionError("network lost during poll")
+
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_BrokenPollTrading([]),
+        option_data_client=_FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)}),
+        risk_manager=rm,
+    )
+
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=1, side=OrderSide.BUY)
+    assert res.unresolved is True
+    assert res.order_id == "ord-1"
+    assert "ord-1" in rm.unresolved_orders
+
+
+@pytest.mark.asyncio
+async def test_flatten_ignores_spyg_and_preserves_completed_fills_and_checks_bulk_cancel(bot_config) -> None:
+    class _MixedFlattenTrading(_FakeTradingClient):
+        def cancel_orders(self):
+            self.cancel_all_calls += 1
+            return [SimpleNamespace(id="open-1", status=200)]
+
+        def get_option_contract(self, symbol_or_id: str):
+            underlying = "SPYG" if symbol_or_id.startswith("SPYG") else "SPY"
+            return SimpleNamespace(symbol=symbol_or_id, underlying_symbol=underlying)
+
+    trading = _MixedFlattenTrading([])
+    trading.positions = [
+        SimpleNamespace(symbol="SPYG260511C00080000", qty="3", asset_class=AssetClass.US_OPTION),
+        SimpleNamespace(symbol="SPY260511C00500000", qty="2", asset_class=AssetClass.US_OPTION),
+        SimpleNamespace(symbol="SPY260511P00495000", qty="1", asset_class=AssetClass.US_OPTION),
+    ]
+    trading.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="2", filled_avg_price="1.99"),
+    ]
+    # Second position has invalid/missing quote -> fails, while first filled result must be preserved!
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.02)})
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_data)
+
+    all_flat, results = await executor.flatten_all_positions()
+    assert all_flat is False
+    # SPYG must not be touched; SPY260511C00500000 filled; SPY260511P00495000 failed
+    assert [r.symbol for r in results] == ["SPY260511C00500000", "SPY260511P00495000"]
+    assert results[0].filled_qty == 2
+    assert results[1].filled_qty == 0
+
+    # Bulk cancel failure prevents reporting flat
+    class _FailedBulkCancelTrading(_FakeTradingClient):
+        def cancel_orders(self):
+            return [SimpleNamespace(id="stuck-1", status=500)]
+
+        def get_orders(self, _req=None):
+            return [
+                SimpleNamespace(
+                    id="stuck-1",
+                    symbol="SPY260511C00500000",
+                    asset_class=AssetClass.US_OPTION,
+                )
+            ]
+
+    bot_config.options.cancel_confirm_timeout_seconds = 0.02
+    exec_stuck = OptionsExecutor(
+        bot_config,
+        trading_client=_FailedBulkCancelTrading([]),
+        option_data_client=opt_data,
+    )
+    all_flat_stuck, _ = await exec_stuck.flatten_all_positions()
+    assert all_flat_stuck is False
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_deadline_bounds_transport_timeout_and_retries(bot_config) -> None:
+    bot_config.options.http_timeout_seconds = 5.0
+    bot_config.risk.rate_limit_max_retries = 3
+    bot_config.risk.rate_limit_base_backoff_seconds = 1.0
+
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient([]),
+        option_data_client=_FakeOptionDataClient({}),
+    )
+    observed_timeouts: list[float | None] = []
+
+    def slow_or_failing():
+        observed_timeouts.append(getattr(executor._http_session._local, "timeout", None))
+        raise TimeoutError("simulated timeout")
+
+    import asyncio
+    deadline = asyncio.get_running_loop().time() + 0.08
+    with pytest.raises(TimeoutError):
+        await executor._call_with_retry("bounded_call", slow_or_failing, deadline=deadline)
+
+    assert len(observed_timeouts) >= 1
+    assert observed_timeouts[0] is not None
+    assert observed_timeouts[0] <= 0.10
+
+
+@pytest.mark.asyncio
+async def test_replaced_predecessor_and_partial_chain_aggregation(bot_config) -> None:
+    bot_config.options.max_order_replaces = 1
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.poll_interval_seconds = 0.01
+
+    # Case 1: ord-1 has status REPLACED with 1 fill; ord-1-r1 is CANCELED with 0 fills -> returns 1 fill cleanly.
+    trading1 = _FakeTradingClient([])
+    trading1.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.REPLACED, filled_qty="1", filled_avg_price="2.00"),
+    ]
+    trading1.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.CANCELED, filled_qty="0", filled_avg_price=None),
+    ]
+    opt_data = _FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)})
+    exec1 = OptionsExecutor(bot_config, trading_client=trading1, option_data_client=opt_data)
+    res1 = await exec1.execute_limit_order(symbol="SPY260511C00500000", qty=3, side=OrderSide.BUY)
+    assert res1.unresolved is False
+    assert res1.filled_qty == 1
+    assert res1.avg_fill_price == pytest.approx(2.00)
+
+    # Case 2: ord-1 has 1 fill @ 2.00 (REPLACED) and ord-1-r1 has 2 fills @ 2.06 (CANCELED) -> 3 fills @ 2.04 VWAP.
+    trading2 = _FakeTradingClient([])
+    trading2.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.REPLACED, filled_qty="1", filled_avg_price="2.00"),
+    ]
+    trading2.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.CANCELED, filled_qty="2", filled_avg_price="2.06"),
+    ]
+    exec2 = OptionsExecutor(bot_config, trading_client=trading2, option_data_client=opt_data)
+    res2 = await exec2.execute_limit_order(symbol="SPY260511C00500000", qty=3, side=OrderSide.BUY)
+    assert res2.success is True
+    assert res2.filled_qty == 3
+    assert res2.avg_fill_price == pytest.approx(2.04)
+
+
+@pytest.mark.asyncio
+async def test_scoped_cancel_preserves_sibling_equity_orders_and_clears_recovered_failures(bot_config) -> None:
+    bot_config.options.cancel_confirm_timeout_seconds = 0.05
+    bot_config.options.poll_interval_seconds = 0.01
+
+    class _MixedOpenOrdersTrading(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.open_polls = 0
+
+        def get_orders(self, _req=None):
+            self.open_polls += 1
+            if self.open_polls == 1:
+                return [
+                    SimpleNamespace(id="tlt-1", symbol="TLT", asset_class=AssetClass.US_EQUITY),
+                    SimpleNamespace(id="spy-opt-1", symbol="SPY260511C00500000", asset_class=AssetClass.US_OPTION),
+                ]
+            # Only TLT remains open on second poll -> SPY option cancel succeeded!
+            return [SimpleNamespace(id="tlt-1", symbol="TLT", asset_class=AssetClass.US_EQUITY)]
+
+        def cancel_order_by_id(self, order_id: str):
+            self.canceled_ids.append(order_id)
+            raise RuntimeError("transient cancel response glitch, though cancel landed")
+
+    trading = _MixedOpenOrdersTrading()
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=_FakeOptionDataClient({}))
+    confirmed, remaining = await executor.cancel_and_confirm_all_open_orders()
+
+    assert confirmed is True
+    assert remaining == []
+    assert trading.cancel_all_calls == 0  # must NOT bulk-cancel TLT
+    assert trading.canceled_ids == ["spy-opt-1"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_unresolved_orders_uses_actual_broker_symbol_and_side(bot_config) -> None:
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.register_unresolved_order("ord-sell-1", symbol="SPY", side="unknown", qty=0, order_id="ord-sell-1")
+    rm.register_unresolved_order("ord-unk-2", symbol="SPY", side="unknown", qty=0, order_id="ord-unk-2")
+
+    trading = _FakeTradingClient([])
+    trading.order_snapshots["ord-sell-1"] = [
+        SimpleNamespace(
+            id="ord-sell-1",
+            symbol="SPY260511C00500000",
+            side=OrderSide.SELL,
+            qty="2",
+            status=OrderStatus.FILLED,
+            filled_qty="2",
+            filled_avg_price="2.35",
+        )
+    ]
+    trading.order_snapshots["ord-unk-2"] = [
+        SimpleNamespace(
+            id="ord-unk-2",
+            symbol="SPY260511C00500000",
+            side=None,
+            qty="1",
+            status=OrderStatus.FILLED,
+            filled_qty="1",
+            filled_avg_price="2.10",
+        )
+    ]
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=trading,
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm,
+    )
+    reconciled = await executor.reconcile_unresolved_orders()
+    assert len(reconciled) == 1
+    assert reconciled[0].symbol == "SPY260511C00500000"
+    assert reconciled[0].side == "sell"
+    assert reconciled[0].filled_qty == 2
+    assert rm.has_unresolved_orders is False

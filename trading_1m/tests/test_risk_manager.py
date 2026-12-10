@@ -1,0 +1,226 @@
+"""Unit tests for RiskManager daily loss, sizing, cooldown, kill-switch, and 15:30 ET flatten."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+
+from trading_1m.config import RiskConfig, SessionConfig
+from trading_1m.models import ExecutionResult, ManagedPosition, OptionSideType
+from trading_1m.risk_manager import RiskManager
+
+from conftest import make_et_dt, utc_dt
+
+
+class _FakeFlattenableExecutor:
+    def __init__(self, *, succeed: bool = True) -> None:
+        self.succeed = succeed
+        self.calls = 0
+
+    async def flatten_all_positions(self) -> tuple[bool, list[ExecutionResult]]:
+        self.calls += 1
+        if self.succeed:
+            return True, [
+                ExecutionResult(
+                    success=True,
+                    symbol="SPY260511C00500000",
+                    side="sell",
+                    requested_qty=2,
+                    filled_qty=2,
+                    avg_fill_price=1.80,
+                    order_id="flat-1",
+                    status="filled",
+                    attempts=1,
+                )
+            ]
+        return False, []
+
+
+def test_1530_et_flatten_trigger_across_est_and_edt_dst() -> None:
+    rm = RiskManager(RiskConfig(), SessionConfig())
+
+    # EDT (UTC-4): 15:30 ET == 19:30 UTC
+    assert rm.should_flatten(utc_dt(2026, 7, 15, 19, 29, 59)) is False
+    assert rm.should_flatten(utc_dt(2026, 7, 15, 19, 30, 0)) is True
+
+    # EST (UTC-5): 15:30 ET == 20:30 UTC
+    assert rm.should_flatten(utc_dt(2026, 1, 15, 20, 29, 59)) is False
+    assert rm.should_flatten(utc_dt(2026, 1, 15, 20, 30, 0)) is True
+
+
+@pytest.mark.asyncio
+async def test_enforce_flatten_idempotent_and_retries_on_failure() -> None:
+    rm = RiskManager(RiskConfig(), SessionConfig())
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol="SPY260511C00500000",
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+            current_price=1.80,
+        )
+    )
+
+    failing_exec = _FakeFlattenableExecutor(succeed=False)
+    assert await rm.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 30), failing_exec) is False
+    assert rm.flattened_today is False
+    assert len(rm.open_positions) == 1
+
+    passing_exec = _FakeFlattenableExecutor(succeed=True)
+    assert await rm.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 30, 5), passing_exec) is True
+    assert rm.flattened_today is True
+    assert len(rm.open_positions) == 0
+    assert rm.realized_pnl_usd == pytest.approx(-40.0)  # (1.80 - 2.00) * 2 * 100
+
+    # Subsequent calls on same day are idempotent no-ops
+    assert await rm.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 31), passing_exec) is True
+    assert passing_exec.calls == 1
+
+
+def test_position_sizing_cutoff_cooldown_and_daily_loss_kill_switch() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            max_daily_loss_usd=300.0,
+            max_position_size_usd=1000.0,
+            max_concurrent_positions=1,
+            cooldown_after_stopout_seconds=300,
+            max_consecutive_api_errors=3,
+        ),
+        SessionConfig(),
+    )
+
+    t_ok = make_et_dt(2026, 5, 11, 10, 15)
+    # $2.40 option -> $240/contract -> floor(1000 / 240) = 4 contracts
+    allowed, qty, _ = rm.check_entry_allowed(t_ok, 2.40)
+    assert allowed is True
+    assert qty == 4
+
+    # Option too expensive for max_position_size_usd
+    allowed_exp, qty_exp, reason_exp = rm.check_entry_allowed(t_ok, 12.00)
+    assert allowed_exp is False
+    assert qty_exp == 0
+    assert "exceeds" in reason_exp
+
+    # Entry cutoff at 15:15 ET
+    allowed_late, _, _ = rm.check_entry_allowed(make_et_dt(2026, 5, 11, 15, 15), 2.00)
+    assert allowed_late is False
+
+    # Stop-out cooldown + daily loss limit
+    pos = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=2,
+        entry_price=2.50,
+        entry_time=t_ok,
+    )
+    rm.record_position_opened(pos)
+    # Blocked by max concurrent positions
+    allowed_conc, _, _ = rm.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 16), 2.00)
+    assert allowed_conc is False
+
+    # Close at $1.50 -> -$200 realized + stop-out cooldown (300s)
+    pnl1 = rm.record_position_closed(
+        pos.symbol,
+        exit_price=1.50,
+        exit_time=make_et_dt(2026, 5, 11, 10, 20),
+        is_stop_out=True,
+    )
+    assert pnl1 == pytest.approx(-200.0)
+    assert rm.kill_switch_active is False
+
+    # During cooldown -> blocked
+    allowed_cd, _, reason_cd = rm.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 22), 2.00)
+    assert allowed_cd is False
+    assert "cooldown" in reason_cd.lower()
+
+    # After cooldown -> allowed
+    allowed_post_cd, _, _ = rm.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 26), 2.00)
+    assert allowed_post_cd is True
+
+    # Another -$120 loss pushes realized PnL to -$320 <= -$300 -> trips kill switch
+    pos2 = ManagedPosition(
+        symbol="SPY260511P00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.PUT,
+        qty=2,
+        entry_price=2.00,
+        entry_time=make_et_dt(2026, 5, 11, 10, 27),
+    )
+    rm.record_position_opened(pos2)
+    rm.record_position_closed(
+        pos2.symbol,
+        exit_price=1.40,
+        exit_time=make_et_dt(2026, 5, 11, 10, 30),
+        is_stop_out=True,
+    )
+    assert rm.kill_switch_active is True
+    allowed_ks, _, _ = rm.check_entry_allowed(make_et_dt(2026, 5, 11, 11, 0), 2.00)
+    assert allowed_ks is False
+
+
+def test_consecutive_api_errors_trip_kill_switch() -> None:
+    rm = RiskManager(RiskConfig(max_consecutive_api_errors=3), SessionConfig())
+    assert rm.record_api_error("quote") is False
+    assert rm.record_api_error("quote") is False
+    rm.record_api_success()
+    assert rm.consecutive_api_errors == 0
+    assert rm.record_api_error("submit") is False
+    assert rm.record_api_error("submit") is False
+    assert rm.record_api_error("submit") is True
+    assert rm.kill_switch_active is True
+
+
+def test_same_day_restart_restores_pnl_kill_switch_and_unresolved_orders(tmp_path) -> None:
+    state_path = tmp_path / "risk_state.json"
+    cfg = RiskConfig(
+        max_daily_loss_usd=300.0,
+        max_position_size_usd=1000.0,
+        state_file=str(state_path),
+    )
+
+    rm1 = RiskManager(cfg, SessionConfig())
+    rm1.reset_session(date(2026, 5, 11))
+    pos = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=2,
+        entry_price=2.50,
+        entry_time=make_et_dt(2026, 5, 11, 10, 0),
+    )
+    rm1.record_position_opened(pos)
+    rm1.record_position_closed(
+        pos.symbol,
+        exit_price=0.90,
+        exit_time=make_et_dt(2026, 5, 11, 10, 15),
+        is_stop_out=True,
+    )
+    assert rm1.realized_pnl_usd == pytest.approx(-320.0)
+    assert rm1.kill_switch_active is True
+
+    # Simulate same-day process restart
+    rm2 = RiskManager(cfg, SessionConfig())
+    rm2.reset_session(date(2026, 5, 11))
+    assert rm2.realized_pnl_usd == pytest.approx(-320.0)
+    assert rm2.kill_switch_active is True
+    allowed, _, _ = rm2.check_entry_allowed(make_et_dt(2026, 5, 11, 11, 0), 1.50)
+    assert allowed is False
+
+    # Unresolved orders also block new entries across restarts
+    rm3 = RiskManager(RiskConfig(state_file=str(tmp_path / "risk_state_2.json")), SessionConfig())
+    rm3.reset_session(date(2026, 5, 11))
+    rm3.register_unresolved_order("ord-99", symbol="SPY260511C00500000", side="buy", qty=1)
+    rm3_reloaded = RiskManager(RiskConfig(state_file=str(tmp_path / "risk_state_2.json")), SessionConfig())
+    allowed_unres, _, reason_unres = rm3_reloaded.check_entry_allowed(make_et_dt(2026, 5, 11, 11, 5), 1.50)
+    assert allowed_unres is False
+    assert "unresolved" in reason_unres.lower()
+
+    # Next trading day resets intraday realized PnL (while explicit clear_kill_switch clears kill switch)
+    rm2.reset_session(date(2026, 5, 12), clear_kill_switch=True)
+    assert rm2.realized_pnl_usd == pytest.approx(0.0)
+    assert rm2.kill_switch_active is False
