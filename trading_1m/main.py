@@ -1,0 +1,761 @@
+"""Async event loop orchestrator, structured logging, and CLI entrypoint."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import re
+import signal
+import sys
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from alpaca.data.historical.stock import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+from alpaca.trading.enums import OrderSide
+
+# Support running both as `python -m trading_1m.main` and `python main.py` inside trading_1m/.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from trading_1m.config import BotConfig, LoggingConfig, load_config
+    from trading_1m.data_stream import MarketDataStream
+    from trading_1m.indicators import SessionIndicatorEngine
+    from trading_1m.models import (
+        ET_TZ,
+        BarData,
+        ManagedPosition,
+        OptionSideType,
+        SignalType,
+        to_et,
+    )
+    from trading_1m.options_executor import OptionsExecutor, _configure_sdk_client, compute_limit_price
+    from trading_1m.risk_manager import RiskManager
+    from trading_1m.strategy import BaseStrategy, VwapReclaimRejectionStrategy
+else:
+    from .config import BotConfig, LoggingConfig, load_config
+    from .data_stream import MarketDataStream
+    from .indicators import SessionIndicatorEngine
+    from .models import (
+        ET_TZ,
+        BarData,
+        ManagedPosition,
+        OptionSideType,
+        SignalType,
+        to_et,
+    )
+    from .options_executor import OptionsExecutor, _configure_sdk_client, compute_limit_price
+    from .risk_manager import RiskManager
+    from .strategy import BaseStrategy, VwapReclaimRejectionStrategy
+
+logger = logging.getLogger("trading_1m")
+
+_OCC_SIDE_RE = re.compile(r"^[A-Z]{1,6}\d{6}([CP])\d{8}$")
+
+
+def setup_logging(cfg: LoggingConfig) -> logging.Logger:
+    """Configure structured console + rotating file logging."""
+    pkg_logger = logging.getLogger("trading_1m")
+    pkg_logger.setLevel(getattr(logging, cfg.level, logging.INFO))
+    pkg_logger.handlers.clear()
+    pkg_logger.propagate = False
+
+    fmt = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(fmt)
+    pkg_logger.addHandler(console_handler)
+
+    log_path = Path(cfg.log_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=cfg.max_bytes,
+        backupCount=cfg.backup_count,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(fmt)
+    pkg_logger.addHandler(file_handler)
+    return pkg_logger
+
+
+class TradingBot:
+    """Coordinates 1m SPY streaming, indicators, strategy, risk, and options execution."""
+
+    def __init__(
+        self,
+        config: BotConfig,
+        *,
+        dry_run: bool = False,
+        indicators: SessionIndicatorEngine | None = None,
+        strategy: BaseStrategy | None = None,
+        risk_manager: RiskManager | None = None,
+        executor: OptionsExecutor | None = None,
+        data_stream: MarketDataStream | None = None,
+        stock_data_client: StockHistoricalDataClient | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.config = config
+        self.dry_run = dry_run
+        self._clock = clock or (lambda: datetime.now(ET_TZ))
+
+        self.indicators = indicators or SessionIndicatorEngine(
+            indicator_config=config.indicators,
+            session_config=config.session,
+        )
+        self.strategy = strategy or VwapReclaimRejectionStrategy(config.strategy)
+        self.risk_manager = risk_manager or RiskManager(
+            risk_config=config.risk,
+            session_config=config.session,
+        )
+        self.executor = executor or OptionsExecutor(
+            config,
+            risk_manager=self.risk_manager,
+        )
+        self.data_stream = data_stream or MarketDataStream(
+            config,
+            on_bar=self.handle_bar,
+            on_fatal_disconnect=self.risk_manager.trigger_kill_switch,
+        )
+
+        if stock_data_client is not None:
+            self.stock_data_client: StockHistoricalDataClient | None = stock_data_client
+        else:
+            api_key = config.broker.api_key_id.get_secret_value()
+            secret_key = config.broker.api_secret_key.get_secret_value()
+            if api_key and secret_key:
+                client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
+                _configure_sdk_client(client, self.executor._http_session)
+                self.stock_data_client = client
+            else:
+                self.stock_data_client = None
+
+        self._bar_lock = asyncio.Lock()
+        self._cache_lock = asyncio.Lock()
+        self._last_cached_date: date | None = None
+
+    def _sync_session_state(self, session_date: date) -> None:
+        """Pure in-memory session date sync without network I/O."""
+        if self.risk_manager.session_date is None or session_date > self.risk_manager.session_date:
+            self.risk_manager.reset_session(session_date)
+            self.strategy.on_session_reset(session_date)
+
+    async def _ensure_contract_cache(self, bar: BarData) -> None:
+        """Warm the daily option contract cache outside _bar_lock so flatten is never blocked."""
+        if self.dry_run or self._last_cached_date == bar.session_date:
+            return
+        if self.risk_manager.should_flatten(bar.timestamp) or self.risk_manager.flattened_today:
+            return
+        async with self._cache_lock:
+            if self._last_cached_date == bar.session_date:
+                return
+            if self.risk_manager.should_flatten(bar.timestamp) or self.risk_manager.flattened_today:
+                return
+            try:
+                await self.executor.refresh_contract_cache(bar.session_date, bar.close)
+                self._last_cached_date = bar.session_date
+            except Exception as exc:
+                logger.warning("Contract cache refresh failed for %s: %s", bar.session_date, exc)
+
+    async def seed_session_indicators(self, now_et: datetime | None = None) -> int:
+        """Backfill completed regular-session 1m bars from 09:30 ET on mid-session startup."""
+        ts_et = to_et(now_et or self._clock())
+        t = ts_et.timetz().replace(tzinfo=None)
+        if (
+            not (self.config.session.market_open < t < self.config.session.market_close)
+            or self.indicators.session_date == ts_et.date()
+        ):
+            return 0
+        if self.stock_data_client is None:
+            logger.debug("Skipping session backfill: no StockHistoricalDataClient configured.")
+            return 0
+
+        session_open_dt = datetime.combine(ts_et.date(), self.config.session.market_open, tzinfo=ET_TZ)
+        # End strictly before the currently forming minute so WebSocket bar delivery isn't deduped away.
+        end_dt = ts_et.replace(second=0, microsecond=0) - timedelta(microseconds=1)
+        if end_dt < session_open_dt:
+            return 0
+
+        req = StockBarsRequest(
+            symbol_or_symbols=self.config.broker.symbol,
+            timeframe=TimeFrame.Minute,
+            start=session_open_dt,
+            end=end_dt,
+            feed=self.config.broker.data_feed.to_alpaca_feed(),
+        )
+        try:
+            resp = await self.executor._call_with_retry(
+                "get_stock_bars",
+                self.stock_data_client.get_stock_bars,
+                req,
+            )
+        except Exception as exc:
+            logger.warning("Failed to seed session bars from %s ET: %s", session_open_dt, exc)
+            return 0
+
+        raw_bars: Any = None
+        data_map = getattr(resp, "data", None)
+        if isinstance(data_map, dict):
+            raw_bars = data_map.get(self.config.broker.symbol)
+        elif isinstance(resp, dict):
+            raw_bars = resp.get(self.config.broker.symbol)
+
+        if not raw_bars:
+            return 0
+
+        normalized: list[BarData] = []
+        for item in raw_bars:
+            bar = self.data_stream._to_bar_data(item)
+            if bar.session_date == ts_et.date() and self.indicators.is_in_session(bar.timestamp):
+                normalized.append(bar)
+        normalized.sort(key=lambda b: b.timestamp)
+
+        seeded = 0
+        self._sync_session_state(ts_et.date())
+        for bar in normalized:
+            self.data_stream.seed_bar(bar)
+            snap = self.indicators.update(bar)
+            if snap is not None:
+                self.strategy.seed_snapshot(snap)
+                seeded += 1
+
+        logger.info("Seeded %d regular-session bars for %s into indicators.", seeded, ts_et.date())
+        return seeded
+
+    def _infer_option_side(self, symbol: str) -> OptionSideType:
+        match = _OCC_SIDE_RE.match(symbol.upper())
+        if match and match.group(1) == "P":
+            return OptionSideType.PUT
+        return OptionSideType.CALL
+
+    async def reconcile_broker_positions(
+        self,
+        *,
+        now_et: datetime | None = None,
+        trip_kill_switch_on_error: bool = False,
+    ) -> None:
+        """Reconcile unresolved orders and synchronize open broker option positions into RiskManager."""
+        if self.dry_run:
+            return
+        ts_et = to_et(now_et or self._clock())
+
+        try:
+            reconciled_orders = await self.executor.reconcile_unresolved_orders()
+            for res in reconciled_orders:
+                if res.filled_qty <= 0:
+                    continue
+                fill_price = res.avg_fill_price or 0.0
+                if (
+                    res.side.lower() == "buy"
+                    and res.symbol not in self.risk_manager.open_positions
+                    and await self.executor.is_target_option_position_async(
+                        SimpleNamespace(symbol=res.symbol, asset_class="us_option")
+                    )
+                ):
+                    entry_time = self.risk_manager.get_persisted_entry_time(res.symbol) or ts_et
+                    self.risk_manager.record_position_opened(
+                        ManagedPosition(
+                            symbol=res.symbol,
+                            underlying_symbol=self.config.broker.symbol,
+                            contract_type=self._infer_option_side(res.symbol),
+                            qty=res.filled_qty,
+                            entry_price=fill_price,
+                            entry_time=entry_time,
+                            current_price=fill_price,
+                            entry_order_id=res.order_id,
+                        )
+                    )
+                elif res.side.lower() == "sell" and res.symbol in self.risk_manager.open_positions:
+                    self.risk_manager.record_partial_exit(
+                        res.symbol,
+                        filled_qty=res.filled_qty,
+                        exit_price=fill_price,
+                        exit_time=ts_et,
+                        is_stop_out=False,
+                    )
+
+            positions = await self.executor._call_with_retry(
+                "get_all_positions",
+                self.executor.trading_client.get_all_positions,
+            )
+            broker_symbols: set[str] = set()
+            for pos in positions or []:
+                if not await self.executor.is_target_option_position_async(pos):
+                    continue
+                qty_raw = int(float(str(getattr(pos, "qty", 0))))
+                if qty_raw == 0:
+                    continue
+                sym = str(pos.symbol)
+                broker_symbols.add(sym)
+                entry_px = float(str(getattr(pos, "avg_entry_price", 0.0) or 0.0))
+                curr_px_raw = getattr(pos, "current_price", None)
+                curr_px = float(str(curr_px_raw)) if curr_px_raw is not None else entry_px
+
+                if sym not in self.risk_manager.open_positions:
+                    restored_entry = self.risk_manager.get_persisted_entry_time(sym) or ts_et
+                    self.risk_manager.record_position_opened(
+                        ManagedPosition(
+                            symbol=sym,
+                            underlying_symbol=self.config.broker.symbol,
+                            contract_type=self._infer_option_side(sym),
+                            qty=abs(qty_raw),
+                            entry_price=entry_px,
+                            entry_time=restored_entry,
+                            current_price=curr_px,
+                        )
+                    )
+                    logger.warning(
+                        "Reconciled existing broker option position %s x%d @ %.2f into RiskManager.",
+                        sym,
+                        abs(qty_raw),
+                        entry_px,
+                    )
+                else:
+                    tracked = self.risk_manager.open_positions[sym]
+                    tracked.qty = abs(qty_raw)
+                    tracked.current_price = curr_px
+
+            for local_sym in list(self.risk_manager.open_positions.keys()):
+                if local_sym not in broker_symbols:
+                    self.risk_manager.remove_externally_closed_position(local_sym)
+                    logger.warning(
+                        "Pruned local position %s absent from broker positions.",
+                        local_sym,
+                    )
+        except Exception as exc:
+            logger.error("Broker position reconciliation failed: %s", exc)
+            if trip_kill_switch_on_error:
+                self.risk_manager.trigger_kill_switch(
+                    f"Startup broker position reconciliation failed: {exc}"
+                )
+
+    async def _refresh_position_mark(self, position: ManagedPosition) -> None:
+        if self.dry_run:
+            return
+        try:
+            quotes = await self.executor.get_latest_quotes([position.symbol])
+            quote = quotes.get(position.symbol)
+            if quote is not None and quote.is_valid:
+                position.current_price = quote.mid_price
+        except Exception as exc:
+            logger.debug("Failed to refresh mark quote for %s: %s", position.symbol, exc)
+
+    async def _handle_exit(
+        self,
+        position: ManagedPosition,
+        exit_time: datetime,
+        reason: str,
+        is_stop_out: bool,
+    ) -> None:
+        if self.dry_run:
+            realized = self.risk_manager.record_position_closed(
+                position.symbol,
+                exit_price=position.mark_price,
+                exit_time=exit_time,
+                is_stop_out=is_stop_out,
+            )
+            logger.info(
+                "[DRY-RUN] EXIT %s x%d | reason=%s | est_pnl=$%.2f",
+                position.symbol,
+                position.qty,
+                reason,
+                realized,
+            )
+            return
+
+        res = await self.executor.execute_limit_order(
+            symbol=position.symbol,
+            qty=position.qty,
+            side=OrderSide.SELL,
+            urgent=is_stop_out,
+        )
+        if res.unresolved:
+            logger.error(
+                "EXIT order unresolved for %s (status=%s): %s. Awaiting broker reconciliation.",
+                position.symbol,
+                res.status,
+                res.reason,
+            )
+            return
+
+        if res.filled_qty > 0:
+            fill_price = res.avg_fill_price if res.avg_fill_price is not None else position.mark_price
+            if res.filled_qty >= position.qty:
+                realized = self.risk_manager.record_position_closed(
+                    position.symbol,
+                    exit_price=fill_price,
+                    exit_time=exit_time,
+                    is_stop_out=is_stop_out,
+                )
+                logger.info(
+                    "EXIT FILLED %s x%d @ %.2f | pnl=$%.2f | reason=%s",
+                    position.symbol,
+                    res.filled_qty,
+                    fill_price,
+                    realized,
+                    reason,
+                )
+            else:
+                realized = self.risk_manager.record_partial_exit(
+                    position.symbol,
+                    filled_qty=res.filled_qty,
+                    exit_price=fill_price,
+                    exit_time=exit_time,
+                    is_stop_out=is_stop_out,
+                )
+                logger.warning(
+                    "PARTIAL EXIT %s filled %d/%d @ %.2f | pnl=$%.2f | remaining=%d",
+                    position.symbol,
+                    res.filled_qty,
+                    res.requested_qty,
+                    fill_price,
+                    realized,
+                    position.qty,
+                )
+        else:
+            logger.error("EXIT order failed for %s (%s): %s", position.symbol, res.status, res.reason)
+
+    async def _handle_entry(self, side_type: OptionSideType, bar: BarData, reason: str) -> None:
+        # Pre-flight risk check avoids unnecessary option chain/quote API calls when gated.
+        pre_ok, _, pre_reason = self.risk_manager.check_entry_allowed(bar.timestamp, 0.01)
+        if not pre_ok:
+            logger.info("Entry blocked by RiskManager (%s): %s", side_type.value, pre_reason)
+            return
+
+        if self.dry_run:
+            est_price = 1.50
+            allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(bar.timestamp, est_price)
+            if not allowed:
+                logger.info("[DRY-RUN] Entry blocked (%s): %s", side_type.value, risk_reason)
+                return
+            sim_symbol = f"{bar.symbol}{bar.session_date:%y%m%d}{'C' if side_type == OptionSideType.CALL else 'P'}{int(round(bar.close * 1000)):08d}"
+            self.risk_manager.record_position_opened(
+                ManagedPosition(
+                    symbol=sim_symbol,
+                    underlying_symbol=bar.symbol,
+                    contract_type=side_type,
+                    qty=qty,
+                    entry_price=est_price,
+                    entry_time=bar.timestamp,
+                    current_price=est_price,
+                )
+            )
+            logger.info("[DRY-RUN] BUY_%s %s x%d @ %.2f | %s", side_type.value, sim_symbol, qty, est_price, reason)
+            return
+
+        selection = await self.executor.select_contract(side_type, bar.close, bar.session_date)
+        if selection is None:
+            logger.info("No liquid %s contract found at spot %.2f; skipping entry.", side_type.value, bar.close)
+            return
+
+        candidate, quote = selection
+        limit_price = compute_limit_price(
+            quote,
+            OrderSide.BUY,
+            self.config.options.slippage_offset,
+            tick_size=self.config.options.option_tick_size,
+        )
+        allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(bar.timestamp, limit_price)
+        if not allowed:
+            logger.info("Entry blocked by RiskManager (%s): %s", candidate.symbol, risk_reason)
+            return
+
+        res = await self.executor.execute_limit_order(
+            symbol=candidate.symbol,
+            qty=qty,
+            side=OrderSide.BUY,
+            initial_quote=quote,
+            max_notional_usd=self.config.risk.max_position_size_usd,
+        )
+        if res.filled_qty > 0:
+            fill_price = res.avg_fill_price if res.avg_fill_price is not None else limit_price
+            self.risk_manager.record_position_opened(
+                ManagedPosition(
+                    symbol=candidate.symbol,
+                    underlying_symbol=bar.symbol,
+                    contract_type=side_type,
+                    qty=res.filled_qty,
+                    entry_price=fill_price,
+                    entry_time=bar.timestamp,
+                    current_price=fill_price,
+                    entry_order_id=res.order_id,
+                )
+            )
+            logger.info(
+                "ENTRY FILLED %s x%d/%d @ %.2f (status=%s) | %s",
+                candidate.symbol,
+                res.filled_qty,
+                qty,
+                fill_price,
+                res.status,
+                reason,
+            )
+        elif res.unresolved:
+            logger.error(
+                "Entry order unresolved for %s (status=%s): %s",
+                candidate.symbol,
+                res.status,
+                res.reason,
+            )
+        else:
+            logger.info(
+                "Entry limit order unfilled for %s (status=%s): %s",
+                candidate.symbol,
+                res.status,
+                res.reason,
+            )
+
+    async def handle_bar(self, bar: BarData) -> None:
+        """Process one incoming 1m bar through flatten guard, indicators, strategy, and execution."""
+        need_cache_warm = False
+        async with self._bar_lock:
+            self._sync_session_state(bar.session_date)
+
+            # Enforce mandatory 15:30 ET flatten BEFORE any optional contract discovery.
+            if self.risk_manager.should_flatten(bar.timestamp):
+                await self.risk_manager.enforce_flatten_if_due(
+                    bar.timestamp,
+                    self.executor,
+                    dry_run=self.dry_run,
+                )
+                self.indicators.update(bar)
+                return
+
+            snapshot = self.indicators.update(bar)
+            if snapshot is None:
+                return
+            if self.risk_manager.flattened_today:
+                return
+
+            has_open = bool(self.risk_manager.open_positions)
+            if not has_open and self.risk_manager.kill_switch_active:
+                return
+
+            for pos in list(self.risk_manager.open_positions.values()):
+                await self._refresh_position_mark(pos)
+
+            if (
+                not self.dry_run
+                and not self.risk_manager.kill_switch_active
+                and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
+                and self._last_cached_date != bar.session_date
+            ):
+                need_cache_warm = True
+
+        # Warm daily contract cache outside _bar_lock so watchdog 15:30 ET flatten is never blocked.
+        if need_cache_warm:
+            await self._ensure_contract_cache(bar)
+
+        async with self._bar_lock:
+            if self.risk_manager.should_flatten(bar.timestamp):
+                await self.risk_manager.enforce_flatten_if_due(
+                    bar.timestamp,
+                    self.executor,
+                    dry_run=self.dry_run,
+                )
+                return
+            if self.risk_manager.flattened_today:
+                return
+
+            if self.risk_manager.open_positions and self.risk_manager.check_daily_loss_breached():
+                for pos in list(self.risk_manager.open_positions.values()):
+                    await self._handle_exit(
+                        pos,
+                        bar.timestamp,
+                        "Max daily loss limit breached (including unrealized PnL)",
+                        is_stop_out=True,
+                    )
+                return
+
+            # Always evaluate exits for all open positions, even if kill switch is active.
+            for pos in list(self.risk_manager.open_positions.values()):
+                sig = self.strategy.evaluate(snapshot, pos)
+                logger.debug(
+                    "BAR %s pos=%s close=%.2f vwap=%.2f signal=%s (%s)",
+                    bar.timestamp.strftime("%H:%M"),
+                    pos.symbol,
+                    bar.close,
+                    snapshot.vwap,
+                    sig.signal_type.value,
+                    sig.reason,
+                )
+                if sig.signal_type == SignalType.EXIT:
+                    is_stop_out = sig.metadata.get("exit_type") == "stop_loss"
+                    await self._handle_exit(pos, bar.timestamp, sig.reason, is_stop_out)
+
+            if (
+                not self.risk_manager.kill_switch_active
+                and not self.risk_manager.flattened_today
+                and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
+            ):
+                sig = self.strategy.evaluate(snapshot, None)
+                logger.debug(
+                    "BAR %s close=%.2f vwap=%.2f rvol=%s signal=%s (%s)",
+                    bar.timestamp.strftime("%H:%M"),
+                    bar.close,
+                    snapshot.vwap,
+                    f"{snapshot.rvol:.2f}" if snapshot.rvol is not None else "None",
+                    sig.signal_type.value,
+                    sig.reason,
+                )
+                if sig.signal_type == SignalType.BUY_CALL:
+                    await self._handle_entry(OptionSideType.CALL, bar, sig.reason)
+                elif sig.signal_type == SignalType.BUY_PUT:
+                    await self._handle_entry(OptionSideType.PUT, bar, sig.reason)
+
+    async def watchdog_tick(self, now_et: datetime | None = None) -> None:
+        """Single watchdog check enforcing 15:30 ET flatten and unresolved order reconciliation."""
+        ts_et = to_et(now_et or self._clock())
+        async with self._bar_lock:
+            self._sync_session_state(ts_et.date())
+            if not self.dry_run and self.risk_manager.has_unresolved_orders:
+                await self.reconcile_broker_positions(now_et=ts_et)
+            if self.risk_manager.should_flatten(ts_et):
+                await self.risk_manager.enforce_flatten_if_due(
+                    ts_et,
+                    self.executor,
+                    dry_run=self.dry_run,
+                )
+
+    async def _watchdog_loop(self, shutdown_event: asyncio.Event) -> None:
+        interval = self.config.watchdog_interval_seconds
+        while not shutdown_event.is_set():
+            try:
+                await self.watchdog_tick()
+            except Exception as exc:
+                logger.exception("Watchdog tick failed: %s", exc)
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                continue
+
+    async def run(self, shutdown_event: asyncio.Event | None = None) -> None:
+        """Seed session indicators, reconcile broker state, run stream & watchdog, and reconcile on exit."""
+        event = shutdown_event or asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        registered_loop_signals: list[signal.Signals] = []
+        previous_sync_handlers: dict[signal.Signals, Any] = {}
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+            if sig is None:
+                continue
+            try:
+                loop.add_signal_handler(sig, event.set)
+                registered_loop_signals.append(sig)
+            except (NotImplementedError, RuntimeError):
+                try:
+                    previous_sync_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(event.set))
+                except (ValueError, OSError, RuntimeError):
+                    pass
+
+        logger.info(
+            "Starting SPY 1m bot | mode=%s | feed=%s | dry_run=%s | flatten=%s ET",
+            "PAPER" if self.config.broker.paper else "LIVE",
+            self.config.broker.data_feed.value,
+            self.dry_run,
+            self.config.session.flatten_time.strftime("%H:%M"),
+        )
+
+        now_et = to_et(self._clock())
+        self._sync_session_state(now_et.date())
+        await self.seed_session_indicators(now_et=now_et)
+        if not self.dry_run:
+            await self.reconcile_broker_positions(now_et=now_et, trip_kill_switch_on_error=True)
+
+        stream_task = asyncio.create_task(self.data_stream.run(event), name="market-data-stream")
+        watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
+
+        try:
+            await asyncio.gather(stream_task, watchdog_task)
+        except asyncio.CancelledError:
+            event.set()
+            stream_task.cancel()
+            watchdog_task.cancel()
+            await asyncio.gather(stream_task, watchdog_task, return_exceptions=True)
+        finally:
+            for sig in registered_loop_signals:
+                try:
+                    loop.remove_signal_handler(sig)
+                except Exception:
+                    pass
+            for sig, prev_handler in previous_sync_handlers.items():
+                try:
+                    signal.signal(sig, prev_handler)
+                except Exception:
+                    pass
+            if not self.dry_run:
+                try:
+                    confirmed, remaining = await self.executor.cancel_and_confirm_all_open_orders()
+                    if not confirmed:
+                        for oid in remaining:
+                            self.risk_manager.register_unresolved_order(
+                                oid,
+                                symbol=self.config.broker.symbol,
+                                side="unknown",
+                                qty=0,
+                                order_id=oid,
+                            )
+                except Exception as exc:
+                    logger.warning("Failed to confirm cancel of open orders during shutdown: %s", exc)
+                await self.reconcile_broker_positions()
+            logger.info("SPY 1m bot shut down cleanly.")
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Asynchronous SPY 1-minute VWAP/RVOL Options Trading Bot (alpaca-py)",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=str,
+        default=None,
+        help="Optional path to .env file (defaults to trading_1m/.env if present).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Stream live bars and evaluate signals without submitting real option orders.",
+    )
+    return parser
+
+
+async def async_main(argv: list[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    env_path = args.env_file
+    if env_path is None:
+        default_env = Path(__file__).resolve().parent / ".env"
+        if default_env.exists():
+            env_path = str(default_env)
+
+    config = load_config(env_path, require_credentials=True)
+    setup_logging(config.logging)
+
+    bot = TradingBot(config, dry_run=args.dry_run)
+    shutdown_event = asyncio.Event()
+    try:
+        await bot.run(shutdown_event)
+    except KeyboardInterrupt:
+        shutdown_event.set()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        return asyncio.run(async_main(argv))
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
