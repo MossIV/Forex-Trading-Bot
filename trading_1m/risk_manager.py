@@ -1,0 +1,485 @@
+"""Risk guardrails, persistent daily state, API kill-switch, and 15:30 ET flatten."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Protocol
+
+from .config import RiskConfig, SessionConfig
+from .models import ExecutionResult, ManagedPosition, to_et
+
+logger = logging.getLogger(__name__)
+
+
+class FlattenableExecutor(Protocol):
+    """Protocol for an executor capable of flattening all open option positions."""
+
+    async def flatten_all_positions(self) -> tuple[bool, list[ExecutionResult]]: ...
+
+
+class RiskManager:
+    """Enforces daily loss limits, sizing, cooldowns, persistent state, and 15:30 ET flatten."""
+
+    def __init__(
+        self,
+        risk_config: RiskConfig | None = None,
+        session_config: SessionConfig | None = None,
+        *,
+        state_file: str | Path | None = None,
+    ) -> None:
+        self.risk_config = risk_config or RiskConfig()
+        self.session_config = session_config or SessionConfig()
+        resolved_state = state_file if state_file is not None else self.risk_config.state_file
+        self._state_path: Path | None = Path(resolved_state) if resolved_state else None
+
+        self._session_date: date | None = None
+        self._realized_pnl_usd: float = 0.0
+        self._open_positions: dict[str, ManagedPosition] = {}
+        self._cooldown_until: datetime | None = None
+        self._flattened_today: bool = False
+        self._kill_switch_active: bool = False
+        self._kill_switch_reason: str | None = None
+        self._consecutive_api_errors: int = 0
+        self._unresolved_orders: dict[str, dict[str, Any]] = {}
+        self._position_entry_times: dict[str, str] = {}
+
+        if self._state_path is not None and self._state_path.exists():
+            self._load_state()
+
+    @property
+    def session_date(self) -> date | None:
+        return self._session_date
+
+    @property
+    def realized_pnl_usd(self) -> float:
+        return self._realized_pnl_usd
+
+    @property
+    def open_positions(self) -> dict[str, ManagedPosition]:
+        return self._open_positions
+
+    @property
+    def total_unrealized_pnl_usd(self) -> float:
+        return sum(pos.unrealized_pnl_usd for pos in self._open_positions.values())
+
+    @property
+    def daily_pnl_usd(self) -> float:
+        return self._realized_pnl_usd + self.total_unrealized_pnl_usd
+
+    @property
+    def flattened_today(self) -> bool:
+        return self._flattened_today
+
+    @property
+    def kill_switch_active(self) -> bool:
+        return self._kill_switch_active
+
+    @property
+    def kill_switch_reason(self) -> str | None:
+        return self._kill_switch_reason
+
+    @property
+    def consecutive_api_errors(self) -> int:
+        return self._consecutive_api_errors
+
+    @property
+    def cooldown_until(self) -> datetime | None:
+        return self._cooldown_until
+
+    @property
+    def unresolved_orders(self) -> dict[str, dict[str, Any]]:
+        return dict(self._unresolved_orders)
+
+    @property
+    def has_unresolved_orders(self) -> bool:
+        return bool(self._unresolved_orders)
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "session_date": self._session_date.isoformat() if self._session_date else None,
+            "realized_pnl_usd": self._realized_pnl_usd,
+            "cooldown_until": self._cooldown_until.isoformat() if self._cooldown_until else None,
+            "flattened_today": self._flattened_today,
+            "kill_switch_active": self._kill_switch_active,
+            "kill_switch_reason": self._kill_switch_reason,
+            "consecutive_api_errors": self._consecutive_api_errors,
+            "unresolved_orders": self._unresolved_orders,
+            "position_entry_times": self._position_entry_times,
+        }
+        tmp_path = self._state_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self._state_path)
+
+    def _load_state(self) -> None:
+        assert self._state_path is not None
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            self._session_date = (
+                date.fromisoformat(raw["session_date"]) if raw.get("session_date") else None
+            )
+            self._realized_pnl_usd = float(raw.get("realized_pnl_usd", 0.0))
+            self._cooldown_until = (
+                to_et(datetime.fromisoformat(raw["cooldown_until"]))
+                if raw.get("cooldown_until")
+                else None
+            )
+            self._flattened_today = bool(raw.get("flattened_today", False))
+            self._kill_switch_active = bool(raw.get("kill_switch_active", False))
+            self._kill_switch_reason = raw.get("kill_switch_reason")
+            self._consecutive_api_errors = int(raw.get("consecutive_api_errors", 0))
+            self._unresolved_orders = dict(raw.get("unresolved_orders") or {})
+            self._position_entry_times = dict(raw.get("position_entry_times") or {})
+            logger.info(
+                "Loaded persisted risk state (session=%s realized_pnl=$%.2f flattened=%s kill_switch=%s unresolved=%d)",
+                self._session_date,
+                self._realized_pnl_usd,
+                self._flattened_today,
+                self._kill_switch_active,
+                len(self._unresolved_orders),
+            )
+        except Exception as exc:
+            logger.error("Failed to load risk state file %s: %s", self._state_path, exc)
+            self._kill_switch_active = True
+            self._kill_switch_reason = f"Corrupted risk state file: {exc}"
+
+    def reset_session(self, session_date: date, *, clear_kill_switch: bool = False) -> None:
+        """Reset intraday counters only when advancing to a genuinely new trading day.
+
+        Same-day restarts preserve restored realized PnL, cooldowns, flatten state,
+        kill-switch state, and unresolved orders.
+        """
+        if self._session_date == session_date:
+            if clear_kill_switch:
+                self._kill_switch_active = False
+                self._kill_switch_reason = None
+                self._save_state()
+            return
+        if self._session_date is not None and session_date < self._session_date:
+            return
+
+        self._session_date = session_date
+        self._realized_pnl_usd = 0.0
+        self._cooldown_until = None
+        self._flattened_today = False
+        self._consecutive_api_errors = 0
+        self._position_entry_times.clear()
+        if clear_kill_switch:
+            self._kill_switch_active = False
+            self._kill_switch_reason = None
+        self._save_state()
+
+    def register_unresolved_order(
+        self,
+        order_key: str,
+        *,
+        symbol: str,
+        side: str,
+        qty: int,
+        client_order_id: str | None = None,
+        order_id: str | None = None,
+    ) -> None:
+        """Record an order whose terminal outcome is unconfirmed pending broker reconciliation."""
+        self._unresolved_orders[order_key] = {
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "client_order_id": client_order_id,
+            "order_id": order_id,
+        }
+        self._save_state()
+
+    def clear_unresolved_order(self, order_key: str) -> None:
+        """Remove an order from unresolved tracking once reconciled."""
+        if order_key in self._unresolved_orders:
+            self._unresolved_orders.pop(order_key, None)
+            self._save_state()
+
+    def trigger_kill_switch(self, reason: str) -> None:
+        """Latch the kill switch, blocking all new entries."""
+        if not self._kill_switch_active:
+            logger.critical("KILL SWITCH ACTIVATED: %s", reason)
+        self._kill_switch_active = True
+        self._kill_switch_reason = reason
+        self._save_state()
+
+    def record_api_success(self) -> None:
+        """Reset consecutive API error counter after a healthy API call."""
+        if self._consecutive_api_errors != 0:
+            self._consecutive_api_errors = 0
+            self._save_state()
+
+    def record_api_error(self, context: str) -> bool:
+        """Increment consecutive API error count and trip kill switch if threshold reached."""
+        self._consecutive_api_errors += 1
+        logger.warning(
+            "API error #%d/%d during %s",
+            self._consecutive_api_errors,
+            self.risk_config.max_consecutive_api_errors,
+            context,
+        )
+        if self._consecutive_api_errors >= self.risk_config.max_consecutive_api_errors:
+            self.trigger_kill_switch(
+                f"Consecutive API errors reached {self._consecutive_api_errors} ({context})"
+            )
+            return True
+        self._save_state()
+        return False
+
+    def should_flatten(self, now_et: datetime) -> bool:
+        """Return True when mandatory 15:30 ET flatten window is active and not yet completed."""
+        ts_et = to_et(now_et)
+        if self._flattened_today:
+            return False
+        t = ts_et.timetz().replace(tzinfo=None)
+        return t >= self.session_config.flatten_time
+
+    async def enforce_flatten_if_due(
+        self,
+        now_et: datetime,
+        executor: FlattenableExecutor,
+        *,
+        dry_run: bool = False,
+    ) -> bool:
+        """Cancel open orders and close all positions once 15:30 ET arrives.
+
+        Returns True only if flatten completed and all orders/positions are confirmed flat.
+        """
+        ts_et = to_et(now_et)
+        if self._flattened_today:
+            return True
+        if not self.should_flatten(ts_et):
+            return False
+
+        logger.warning(
+            "Mandatory 0DTE flatten triggered at %s ET (cutoff %s).",
+            ts_et.strftime("%H:%M:%S"),
+            self.session_config.flatten_time.strftime("%H:%M"),
+        )
+
+        if dry_run:
+            for symbol in list(self._open_positions.keys()):
+                pos = self._open_positions.get(symbol)
+                if pos is not None:
+                    self.record_position_closed(
+                        symbol,
+                        exit_price=pos.mark_price,
+                        exit_time=ts_et,
+                        is_stop_out=False,
+                    )
+            self._flattened_today = True
+            self._save_state()
+            return True
+
+        all_flat, results = await executor.flatten_all_positions()
+        has_unresolved = any(r.unresolved for r in results)
+        for res in results:
+            if res.filled_qty > 0 and res.symbol in self._open_positions:
+                pos = self._open_positions[res.symbol]
+                exit_price = res.avg_fill_price if res.avg_fill_price is not None else pos.mark_price
+                self.record_partial_exit(
+                    res.symbol,
+                    filled_qty=res.filled_qty,
+                    exit_price=exit_price,
+                    exit_time=ts_et,
+                    is_stop_out=False,
+                )
+
+        if all_flat and not has_unresolved and not self.has_unresolved_orders:
+            self._open_positions.clear()
+            self._position_entry_times.clear()
+            self._flattened_today = True
+            self._save_state()
+            logger.info("Mandatory 15:30 ET flatten completed; all positions and orders confirmed flat.")
+            return True
+
+        self._save_state()
+        logger.error("Mandatory flatten incomplete or unresolved orders remain. Will retry.")
+        return False
+
+    def compute_contract_qty(self, option_limit_price: float) -> int:
+        """Compute integer contract count fitting inside max_position_size_usd."""
+        if option_limit_price <= 0.0:
+            return 0
+        contract_cost_usd = option_limit_price * 100.0
+        return int(self.risk_config.max_position_size_usd // contract_cost_usd)
+
+    def check_entry_allowed(
+        self,
+        now_et: datetime,
+        option_limit_price: float,
+    ) -> tuple[bool, int, str]:
+        """Validate all pre-trade risk checks and return (allowed, qty, reason)."""
+        ts_et = to_et(now_et)
+        if self._session_date is None or ts_et.date() > self._session_date:
+            self.reset_session(ts_et.date())
+
+        if self._kill_switch_active:
+            return False, 0, f"Kill switch active: {self._kill_switch_reason}"
+
+        if self.has_unresolved_orders:
+            return False, 0, "Unresolved broker orders pending reconciliation."
+
+        if self._flattened_today:
+            return False, 0, "Trading halted for the day after mandatory flatten."
+
+        t = ts_et.timetz().replace(tzinfo=None)
+        if not self.session_config.include_extended_hours and t < self.session_config.market_open:
+            return False, 0, f"Pre-market entry blocked ({t} < {self.session_config.market_open})."
+
+        if t >= self.session_config.flatten_time:
+            return False, 0, f"Flatten window active ({t} >= {self.session_config.flatten_time})."
+
+        if t >= self.session_config.entry_cutoff_time:
+            return (
+                False,
+                0,
+                f"Past entry cutoff ({t} >= {self.session_config.entry_cutoff_time}).",
+            )
+
+        if self._cooldown_until is not None and ts_et < self._cooldown_until:
+            remaining = (self._cooldown_until - ts_et).total_seconds()
+            return False, 0, f"Stop-out cooldown active ({remaining:.0f}s remaining)."
+
+        if len(self._open_positions) >= self.risk_config.max_concurrent_positions:
+            return (
+                False,
+                0,
+                f"Max concurrent positions reached ({len(self._open_positions)}/{self.risk_config.max_concurrent_positions}).",
+            )
+
+        if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
+            self.trigger_kill_switch(
+                f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
+            )
+            return False, 0, f"Max daily loss limit breached (${self.daily_pnl_usd:.2f})."
+
+        qty = self.compute_contract_qty(option_limit_price)
+        if qty < 1:
+            return (
+                False,
+                0,
+                (
+                    f"Option cost ${option_limit_price * 100.0:.2f} exceeds "
+                    f"max_position_size_usd ${self.risk_config.max_position_size_usd:.2f}."
+                ),
+            )
+
+        return True, qty, "OK"
+
+    def get_persisted_entry_time(self, symbol: str) -> datetime | None:
+        """Return persisted ET entry_time for symbol across same-day restarts, if any."""
+        raw = self._position_entry_times.get(symbol)
+        if not raw:
+            return None
+        try:
+            return to_et(datetime.fromisoformat(raw))
+        except Exception:
+            return None
+
+    def check_daily_loss_breached(self) -> bool:
+        """Return True (and trip kill switch) if realized + unrealized PnL breaches limit."""
+        if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
+            self.trigger_kill_switch(
+                f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
+            )
+            return True
+        return False
+
+    def record_position_opened(self, position: ManagedPosition) -> None:
+        """Track a newly opened option position and persist its entry_time."""
+        self._open_positions[position.symbol] = position
+        iso_entry = position.entry_time.isoformat()
+        if self._position_entry_times.get(position.symbol) != iso_entry:
+            self._position_entry_times[position.symbol] = iso_entry
+            self._save_state()
+
+    def remove_externally_closed_position(self, symbol: str) -> ManagedPosition | None:
+        """Remove a position no longer present at the broker without submitting an exit."""
+        pos = self._open_positions.pop(symbol, None)
+        changed = pos is not None or (symbol in self._position_entry_times)
+        self._position_entry_times.pop(symbol, None)
+        if changed:
+            self._save_state()
+        return pos
+
+    def record_partial_exit(
+        self,
+        symbol: str,
+        *,
+        filled_qty: int,
+        exit_price: float,
+        exit_time: datetime,
+        is_stop_out: bool,
+    ) -> float:
+        """Record a partial exit, reducing tracked quantity and updating daily PnL/cooldown."""
+        ts_et = to_et(exit_time)
+        pos = self._open_positions.get(symbol)
+        if pos is None or filled_qty <= 0:
+            return 0.0
+        if filled_qty >= pos.qty:
+            return self.record_position_closed(
+                symbol,
+                exit_price=exit_price,
+                exit_time=ts_et,
+                is_stop_out=is_stop_out,
+            )
+        realized = (exit_price - pos.entry_price) * filled_qty * 100.0
+        self._realized_pnl_usd += realized
+        pos.qty -= filled_qty
+
+        if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
+            self._cooldown_until = ts_et + timedelta(
+                seconds=self.risk_config.cooldown_after_stopout_seconds
+            )
+
+        if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
+            self.trigger_kill_switch(
+                f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
+            )
+        else:
+            self._save_state()
+        return realized
+
+    def record_position_closed(
+        self,
+        symbol: str,
+        *,
+        exit_price: float,
+        exit_time: datetime,
+        is_stop_out: bool,
+    ) -> float:
+        """Remove closed position, realize PnL, and enforce cooldown/daily loss limits."""
+        ts_et = to_et(exit_time)
+        pos = self._open_positions.pop(symbol, None)
+        if pos is None:
+            return 0.0
+
+        self._position_entry_times.pop(symbol, None)
+
+        realized = (exit_price - pos.entry_price) * pos.qty * 100.0
+        self._realized_pnl_usd += realized
+
+        if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
+            self._cooldown_until = ts_et + timedelta(
+                seconds=self.risk_config.cooldown_after_stopout_seconds
+            )
+            logger.info(
+                "Stop-out cooldown active until %s ET.",
+                self._cooldown_until.strftime("%H:%M:%S"),
+            )
+
+        if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
+            self.trigger_kill_switch(
+                f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
+            )
+        else:
+            self._save_state()
+
+        return realized
