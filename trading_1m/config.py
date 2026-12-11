@@ -92,12 +92,25 @@ class SessionConfig(BaseModel):
             )
         return self
 
+    def max_session_bars(self) -> int:
+        """Return the maximum number of 1-minute bars fitting inside one session."""
+        if self.include_extended_hours:
+            return 1440
+        open_secs = (
+            self.market_open.hour * 3600 + self.market_open.minute * 60 + self.market_open.second
+        )
+        close_secs = (
+            self.market_close.hour * 3600 + self.market_close.minute * 60 + self.market_close.second
+        )
+        total_secs = max(60, close_secs - open_secs)
+        return max(1, (total_secs + 59) // 60)
+
 
 class IndicatorConfig(BaseModel):
     """Parameters for session-anchored VWAP bands and RVOL."""
 
     rvol_window: int = Field(default=20, ge=2, le=390)
-    rvol_min_periods: int = Field(default=20, ge=1, le=390)
+    rvol_min_periods: int = Field(default=20, ge=1, le=389)
     band_multipliers: tuple[float, float] = Field(default=(1.0, 2.0))
 
     @model_validator(mode="after")
@@ -155,13 +168,13 @@ class OptionsExecutionConfig(BaseModel):
 class RiskConfig(BaseModel):
     """Hard daily loss, position sizing, cooldown, and API error guardrails."""
 
-    max_daily_loss_usd: float = Field(default=300.0, gt=0.0)
-    max_position_size_usd: float = Field(default=1000.0, gt=0.0)
+    max_daily_loss_usd: float = Field(default=300.0, gt=0.0, allow_inf_nan=False)
+    max_position_size_usd: float = Field(default=1000.0, gt=0.0, allow_inf_nan=False)
     max_concurrent_positions: int = Field(default=1, ge=1, le=20)
     cooldown_after_stopout_seconds: int = Field(default=300, ge=0)
     max_consecutive_api_errors: int = Field(default=5, ge=1)
     rate_limit_max_retries: int = Field(default=4, ge=0, le=10)
-    rate_limit_base_backoff_seconds: float = Field(default=1.0, gt=0.0)
+    rate_limit_base_backoff_seconds: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     state_file: str | None = Field(default=None)
 
 
@@ -213,6 +226,16 @@ class BotConfig(BaseModel):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     watchdog_interval_seconds: float = Field(default=5.0, gt=0.0)
 
+    @model_validator(mode="after")
+    def _validate_session_rvol(self) -> BotConfig:
+        max_prior_bars = self.session.max_session_bars() - 1
+        if self.indicators.rvol_min_periods > max_prior_bars:
+            raise ValueError(
+                f"rvol_min_periods ({self.indicators.rvol_min_periods}) cannot exceed "
+                f"max prior bars in configured session ({max_prior_bars})."
+            )
+        return self
+
 
 def _parse_bool(raw: str) -> bool:
     val = raw.strip().lower()
@@ -245,9 +268,10 @@ def load_config(
     file_values: dict[str, str] = {}
     if env_file is not None:
         env_path = Path(env_file)
-        if env_path.exists():
-            raw_map = dotenv_values(env_path)
-            file_values = {k: v for k, v in raw_map.items() if v is not None}
+        if not env_path.is_file():
+            raise FileNotFoundError(f"Configured env file does not exist: {env_path}")
+        raw_map = dotenv_values(env_path)
+        file_values = {k: v for k, v in raw_map.items() if v is not None}
 
     def get_env(key: str) -> str | None:
         if key in os.environ:

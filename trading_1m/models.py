@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
+import math
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -129,9 +130,11 @@ class OptionQuote:
 
     @property
     def is_valid(self) -> bool:
-        """Return True when quote has positive two-sided markets."""
+        """Return True when quote has finite positive two-sided markets."""
         return (
-            self.bid_price > 0.0
+            math.isfinite(self.bid_price)
+            and math.isfinite(self.ask_price)
+            and self.bid_price > 0.0
             and self.ask_price >= self.bid_price
             and self.bid_size > 0
             and self.ask_size > 0
