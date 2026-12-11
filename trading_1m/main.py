@@ -9,7 +9,7 @@ import re
 import signal
 import sys
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,7 +34,13 @@ if __package__ in (None, ""):
         SignalType,
         to_et,
     )
-    from trading_1m.options_executor import OptionsExecutor, _configure_sdk_client, compute_limit_price
+    from trading_1m.options_executor import (
+        OptionsExecutor,
+        _AbortRequestedError,
+        _await_or_abort,
+        _configure_sdk_client,
+        compute_limit_price,
+    )
     from trading_1m.risk_manager import RiskManager, build_state_context
     from trading_1m.strategy import BaseStrategy, VwapReclaimRejectionStrategy
 else:
@@ -49,7 +55,13 @@ else:
         SignalType,
         to_et,
     )
-    from .options_executor import OptionsExecutor, _configure_sdk_client, compute_limit_price
+    from .options_executor import (
+        OptionsExecutor,
+        _AbortRequestedError,
+        _await_or_abort,
+        _configure_sdk_client,
+        compute_limit_price,
+    )
     from .risk_manager import RiskManager, build_state_context
     from .strategy import BaseStrategy, VwapReclaimRejectionStrategy
 
@@ -135,6 +147,8 @@ class TradingBot:
             on_bar=self.handle_bar,
             on_fatal_disconnect=self.risk_manager.trigger_kill_switch,
             clock=self._clock,
+            session_schedule_provider=self._ensure_session_schedule,
+            gap_recovery_handler=self.backfill_bar_gap,
         )
 
         if stock_data_client is not None:
@@ -153,6 +167,25 @@ class TradingBot:
         self._cache_lock = asyncio.Lock()
         self._last_cached_date: date | None = None
         self._flatten_abort_event = asyncio.Event()
+        self._schedule_checked_date: date | None = None
+        self._schedule_cache: dict[date, tuple[time, time] | None] = {}
+
+    async def _ensure_session_schedule(self, session_date: date) -> tuple[time, time] | None | str:
+        """Fetch broker calendar for session_date and sync RiskManager cutoff/flatten times."""
+        if self._schedule_checked_date == session_date and session_date in self._schedule_cache:
+            return self._schedule_cache[session_date]
+        sched = await self.executor.get_session_calendar(session_date)
+        if sched == "unavailable":
+            return "unavailable"
+        self._schedule_checked_date = session_date
+        self._schedule_cache[session_date] = sched
+        if isinstance(sched, tuple):
+            self.risk_manager.set_session_schedule(
+                session_date,
+                market_open=sched[0],
+                market_close=sched[1],
+            )
+        return sched
 
     def _sync_session_state(self, session_date: date) -> None:
         """Pure in-memory session date sync without network I/O."""
@@ -178,6 +211,73 @@ class TradingBot:
             except Exception as exc:
                 logger.warning("Contract cache refresh failed for %s: %s", bar.session_date, exc)
 
+    async def _fetch_raw_session_bars(
+        self,
+        start_dt: datetime,
+        end_dt: datetime,
+    ) -> Any:
+        """Fetch raw historical 1m bars in [start_dt, end_dt] from Alpaca."""
+        assert self.stock_data_client is not None
+        req = StockBarsRequest(
+            symbol_or_symbols=self.config.broker.symbol,
+            timeframe=TimeFrame.Minute,
+            start=start_dt,
+            end=end_dt,
+            feed=self.config.broker.data_feed.to_alpaca_feed(),
+        )
+        resp = await self.executor._call_with_retry(
+            "get_stock_bars",
+            self.stock_data_client.get_stock_bars,
+            req,
+        )
+        data_map = getattr(resp, "data", None)
+        if isinstance(data_map, dict):
+            return data_map.get(self.config.broker.symbol)
+        if isinstance(resp, dict):
+            return resp.get(self.config.broker.symbol)
+        return None
+
+    def _normalize_session_bars(self, session_date: date, raw_bars: Any) -> list[BarData]:
+        """Normalize, filter to session, and chronologically sort raw 1m bars."""
+        if not raw_bars:
+            return []
+        normalized: list[BarData] = []
+        for item in raw_bars:
+            bar = self.data_stream._to_bar_data(item)
+            if bar.session_date == session_date and self.indicators.is_in_session(bar.timestamp):
+                normalized.append(bar)
+        normalized.sort(key=lambda b: b.timestamp)
+        return normalized
+
+    async def backfill_bar_gap(self, after_minute: datetime, before_minute: datetime) -> bool:
+        """Backfill missing bars strictly between after_minute and before_minute without generating orders."""
+        if self.stock_data_client is None:
+            return True
+        start_dt = after_minute + timedelta(minutes=1)
+        end_dt = before_minute - timedelta(microseconds=1)
+        if end_dt < start_dt:
+            return True
+        session_date = to_et(after_minute).date()
+        try:
+            raw_bars = await self._fetch_raw_session_bars(start_dt, end_dt)
+        except Exception as exc:
+            logger.warning(
+                "Failed to backfill gap bars [%s .. %s]: %s",
+                start_dt.isoformat(),
+                end_dt.isoformat(),
+                exc,
+            )
+            return False
+
+        bars = self._normalize_session_bars(session_date, raw_bars)
+        self._sync_session_state(session_date)
+        for bar in bars:
+            self.data_stream.seed_bar(bar)
+            snap = self.indicators.update(bar)
+            if snap is not None:
+                self.strategy.seed_snapshot(snap)
+        return True
+
     async def seed_session_indicators(self, now_et: datetime | None = None) -> int:
         """Backfill completed regular-session 1m bars from 09:30 ET on mid-session startup."""
         ts_et = to_et(now_et or self._clock())
@@ -197,39 +297,16 @@ class TradingBot:
         if end_dt < session_open_dt:
             return 0
 
-        req = StockBarsRequest(
-            symbol_or_symbols=self.config.broker.symbol,
-            timeframe=TimeFrame.Minute,
-            start=session_open_dt,
-            end=end_dt,
-            feed=self.config.broker.data_feed.to_alpaca_feed(),
-        )
         try:
-            resp = await self.executor._call_with_retry(
-                "get_stock_bars",
-                self.stock_data_client.get_stock_bars,
-                req,
-            )
+            raw_bars = await self._fetch_raw_session_bars(session_open_dt, end_dt)
         except Exception as exc:
             logger.warning("Failed to seed session bars from %s ET: %s", session_open_dt, exc)
             return 0
 
-        raw_bars: Any = None
-        data_map = getattr(resp, "data", None)
-        if isinstance(data_map, dict):
-            raw_bars = data_map.get(self.config.broker.symbol)
-        elif isinstance(resp, dict):
-            raw_bars = resp.get(self.config.broker.symbol)
+        normalized = self._normalize_session_bars(ts_et.date(), raw_bars)
 
-        if not raw_bars:
+        if not normalized:
             return 0
-
-        normalized: list[BarData] = []
-        for item in raw_bars:
-            bar = self.data_stream._to_bar_data(item)
-            if bar.session_date == ts_et.date() and self.indicators.is_in_session(bar.timestamp):
-                normalized.append(bar)
-        normalized.sort(key=lambda b: b.timestamp)
 
         seeded = 0
         self._sync_session_state(ts_et.date())
@@ -442,6 +519,7 @@ class TradingBot:
                 sym = str(pos.symbol)
                 exclusive_control = self.config.broker.exclusive_target_control
                 owned_qty = self.risk_manager.owned_position_qty(sym) if not exclusive_control else abs(qty_raw)
+                direction = 1 if qty_raw > 0 else -1
                 if (
                     not exclusive_control
                     and sym not in self.risk_manager.open_positions
@@ -452,8 +530,15 @@ class TradingBot:
                         sym,
                     )
                     continue
+                if not exclusive_control and direction != self.risk_manager.get_owned_direction(sym):
+                    logger.warning(
+                        "Skipping shared-account position %s because broker direction (%+d) differs from bot-owned direction (%+d).",
+                        sym,
+                        direction,
+                        self.risk_manager.get_owned_direction(sym),
+                    )
+                    continue
                 broker_symbols.add(sym)
-                direction = 1 if qty_raw > 0 else -1
                 entry_px = float(str(getattr(pos, "avg_entry_price", 0.0) or 0.0))
                 curr_px_raw = getattr(pos, "current_price", None)
                 curr_px = float(str(curr_px_raw)) if curr_px_raw is not None else entry_px
@@ -475,7 +560,17 @@ class TradingBot:
                                 qty_raw,
                             )
                         continue
-                    if entry_px <= 0.0 and self.risk_manager.has_unresolved_order_for_symbol(sym, side="buy"):
+                    if not exclusive_control:
+                        persisted_basis = self.risk_manager.get_owned_entry_price(sym)
+                        if persisted_basis is not None and persisted_basis > 0.0:
+                            adopt_entry_px = persisted_basis
+                        elif abs(qty_raw) > owned_qty:
+                            adopt_entry_px = 0.0
+                        else:
+                            adopt_entry_px = entry_px
+                    else:
+                        adopt_entry_px = entry_px
+                    if adopt_entry_px <= 0.0 and self.risk_manager.has_unresolved_order_for_symbol(sym, side="buy"):
                         logger.warning(
                             "Deferring adoption of %s pending broker fill pricing.",
                             sym,
@@ -489,19 +584,20 @@ class TradingBot:
                             underlying_symbol=self.config.broker.symbol,
                             contract_type=self._infer_option_side(sym),
                             qty=adopt_qty,
-                            entry_price=entry_px,
+                            entry_price=adopt_entry_px,
                             entry_time=restored_entry,
                             current_price=curr_px,
                             direction=direction,
                         ),
                         set_owned_qty=adopt_qty if not exclusive_control else None,
+                        preserve_owned_basis=not exclusive_control,
                     )
                     logger.warning(
                         "Reconciled existing broker option position %s x%d (dir=%+d) @ %.2f into RiskManager.",
                         sym,
                         adopt_qty,
                         direction,
-                        entry_px,
+                        adopt_entry_px,
                     )
                 else:
                     tracked = self.risk_manager.open_positions[sym]
@@ -535,16 +631,25 @@ class TradingBot:
                 )
             return False
 
-    async def _refresh_position_mark(self, position: ManagedPosition) -> None:
-        if self.dry_run:
-            return
+    async def _fetch_position_marks(self, symbols: list[str]) -> dict[str, float]:
+        """Fetch mark quotes outside _bar_lock, aborting immediately on flatten signal."""
+        if self.dry_run or not symbols:
+            return {}
         try:
-            quotes = await self.executor.get_latest_quotes([position.symbol])
-            quote = quotes.get(position.symbol)
-            if quote is not None and quote.is_valid:
-                position.current_price = quote.mid_price
+            quotes = await _await_or_abort(
+                self.executor.get_latest_quotes(symbols),
+                self._flatten_abort_event,
+            )
+        except _AbortRequestedError:
+            return {}
         except Exception as exc:
-            logger.debug("Failed to refresh mark quote for %s: %s", position.symbol, exc)
+            logger.debug("Failed to refresh mark quotes for %s: %s", symbols, exc)
+            return {}
+        marks: dict[str, float] = {}
+        for sym, quote in quotes.items():
+            if quote is not None and quote.is_valid:
+                marks[sym] = quote.mid_price
+        return marks
 
     async def _handle_exit(
         self,
@@ -814,12 +919,16 @@ class TradingBot:
 
     async def handle_bar(self, bar: BarData) -> None:
         """Process one incoming 1m bar: flatten guard, indicators, risk exits, cache, entries."""
-        need_cache_warm = False
+        if not self.dry_run and bar.session_date != self._schedule_checked_date:
+            await self._ensure_session_schedule(bar.session_date)
+
+        mark_symbols: list[str] = []
+        snapshot = None
         async with self._bar_lock:
             self._sync_session_state(bar.session_date)
             now_et = to_et(self._clock())
 
-            # Enforce mandatory 15:30 ET flatten BEFORE any optional contract discovery.
+            # Enforce mandatory flatten BEFORE any optional contract discovery.
             flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
             if self.risk_manager.should_flatten(flatten_ts):
                 await self.risk_manager.enforce_flatten_if_due(
@@ -837,9 +946,37 @@ class TradingBot:
             has_open = bool(self.risk_manager.open_positions)
             if not has_open and self.risk_manager.kill_switch_active:
                 return
+            if has_open and not self.dry_run:
+                mark_symbols = list(self.risk_manager.open_positions.keys())
 
-            for pos in list(self.risk_manager.open_positions.values()):
-                await self._refresh_position_mark(pos)
+        # Refresh option marks outside _bar_lock so watchdog flatten is never blocked.
+        fresh_marks: dict[str, float] = {}
+        if (
+            mark_symbols
+            and not self._flatten_abort_event.is_set()
+            and not self.risk_manager.should_flatten(to_et(self._clock()))
+        ):
+            fresh_marks = await self._fetch_position_marks(mark_symbols)
+
+        need_cache_warm = False
+        async with self._bar_lock:
+            now_et = to_et(self._clock())
+            flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
+            if self.risk_manager.should_flatten(flatten_ts) or self._flatten_abort_event.is_set():
+                if self.risk_manager.should_flatten(flatten_ts):
+                    await self.risk_manager.enforce_flatten_if_due(
+                        flatten_ts,
+                        self.executor,
+                        dry_run=self.dry_run,
+                    )
+                return
+            if self.risk_manager.flattened_today:
+                return
+
+            for sym, mid_px in fresh_marks.items():
+                pos = self.risk_manager.open_positions.get(sym)
+                if pos is not None:
+                    pos.current_price = mid_px
 
             # Evaluate daily-loss and strategy exits BEFORE any optional contract discovery.
             if self.risk_manager.open_positions and self.risk_manager.check_daily_loss_breached():
@@ -871,12 +1008,13 @@ class TradingBot:
                 not self.dry_run
                 and not self.risk_manager.kill_switch_active
                 and not self.risk_manager.flattened_today
+                and not getattr(self.data_stream, "history_degraded", False)
                 and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
                 and not self.executor.cache_covers_spot(bar.session_date, bar.close)
             ):
                 need_cache_warm = True
 
-        # Warm/refresh contract cache outside _bar_lock so watchdog 15:30 ET flatten is never blocked.
+        # Warm/refresh contract cache outside _bar_lock so watchdog flatten is never blocked.
         if need_cache_warm:
             await self._ensure_contract_cache(bar)
 
@@ -893,6 +1031,7 @@ class TradingBot:
             if (
                 not self.risk_manager.kill_switch_active
                 and not self.risk_manager.flattened_today
+                and not getattr(self.data_stream, "history_degraded", False)
                 and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
             ):
                 sig = self.strategy.evaluate(snapshot, None, now_et=now_et)
@@ -911,8 +1050,11 @@ class TradingBot:
                     await self._handle_entry(OptionSideType.PUT, bar, sig.reason)
 
     async def watchdog_tick(self, now_et: datetime | None = None) -> None:
-        """Single watchdog check giving 15:30 ET flatten strict priority over reconciliation."""
+        """Single watchdog check giving mandatory flatten strict priority over reconciliation."""
         pre_ts = to_et(now_et or self._clock())
+        if not self.dry_run and pre_ts.date() != self._schedule_checked_date:
+            await self._ensure_session_schedule(pre_ts.date())
+            pre_ts = to_et(now_et or self._clock())
         if self.risk_manager.should_flatten(pre_ts):
             self._flatten_abort_event.set()
 
@@ -1010,11 +1152,66 @@ class TradingBot:
 
             now_et = to_et(self._clock())
             self._sync_session_state(now_et.date())
-            await self.seed_session_indicators(now_et=now_et)
             if not self.dry_run:
-                await self.reconcile_broker_positions(now_et=now_et, trip_kill_switch_on_error=True)
+                await self._ensure_session_schedule(now_et.date())
+            now_et = to_et(self._clock())
+
+            if self.risk_manager.should_flatten(now_et):
+                if not self.dry_run:
+                    await self.reconcile_broker_positions(
+                        now_et=now_et,
+                        trip_kill_switch_on_error=True,
+                    )
+                await self.risk_manager.enforce_flatten_if_due(
+                    now_et,
+                    self.executor,
+                    dry_run=self.dry_run,
+                )
+            elif not self.dry_run:
+                await self.reconcile_broker_positions(
+                    now_et=now_et,
+                    trip_kill_switch_on_error=True,
+                )
+
+            if hasattr(self.data_stream, "start_buffering"):
+                self.data_stream.start_buffering()
 
             stream_task = asyncio.create_task(self.data_stream.run(event), name="market-data-stream")
+            seed_now = to_et(self._clock())
+            if not self.risk_manager.should_flatten(seed_now) and not self.risk_manager.flattened_today:
+                await self.seed_session_indicators(now_et=seed_now)
+
+            if hasattr(self.data_stream, "flush_buffered_bars"):
+                async def _fill_startup_gap(buffered_bars: list[BarData]) -> None:
+                    last_ts = self.indicators.last_minute
+                    if buffered_bars:
+                        first_buf = buffered_bars[0].minute_key
+                        if last_ts is not None and (first_buf - last_ts) > timedelta(minutes=1):
+                            ok = await self.backfill_bar_gap(last_ts, first_buf)
+                            if not ok:
+                                self.data_stream._history_degraded = True
+                        elif last_ts is None and self.stock_data_client is not None:
+                            open_dt = datetime.combine(
+                                buffered_bars[0].session_date,
+                                self.config.session.market_open,
+                                tzinfo=ET_TZ,
+                            )
+                            if (first_buf - open_dt) >= timedelta(minutes=1):
+                                ok = await self.backfill_bar_gap(
+                                    open_dt - timedelta(minutes=1),
+                                    first_buf,
+                                )
+                                if not ok:
+                                    self.data_stream._history_degraded = True
+                    else:
+                        cur_min = to_et(self._clock()).replace(second=0, microsecond=0)
+                        if last_ts is not None and (cur_min - last_ts) > timedelta(minutes=1):
+                            ok = await self.backfill_bar_gap(last_ts, cur_min)
+                            if not ok:
+                                self.data_stream._history_degraded = True
+
+                await self.data_stream.flush_buffered_bars(on_before_flush=_fill_startup_gap)
+
             watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
             trading_started = True
 
@@ -1038,6 +1235,15 @@ class TradingBot:
             tasks_to_await = [t for t in (stream_task, watchdog_task) if t is not None]
             if tasks_to_await:
                 await asyncio.gather(*tasks_to_await, return_exceptions=True)
+        except BaseException:
+            event.set()
+            for task in (stream_task, watchdog_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            tasks_to_await = [t for t in (stream_task, watchdog_task) if t is not None]
+            if tasks_to_await:
+                await asyncio.gather(*tasks_to_await, return_exceptions=True)
+            raise
         finally:
             for sig in registered_loop_signals:
                 try:
@@ -1061,10 +1267,9 @@ class TradingBot:
                     )
                     if not confirmed:
                         clean_shutdown = False
-                        has_unscoped = any(not remaining_symbols.get(oid) for oid in remaining)
-                        if remaining and not has_unscoped:
-                            for oid in remaining:
-                                scoped_sym = remaining_symbols[oid]
+                        for oid in remaining:
+                            scoped_sym = remaining_symbols.get(oid)
+                            if scoped_sym:
                                 self.risk_manager.register_unresolved_order(
                                     oid,
                                     symbol=scoped_sym,
@@ -1072,6 +1277,15 @@ class TradingBot:
                                     qty=0,
                                     order_id=oid,
                                     unscoped=False,
+                                )
+                            else:
+                                self.risk_manager.register_unresolved_order(
+                                    oid,
+                                    symbol=self.config.broker.symbol,
+                                    side=remaining_sides.get(oid, "unknown"),
+                                    qty=0,
+                                    order_id=oid,
+                                    unscoped=True,
                                 )
                 except Exception as exc:
                     clean_shutdown = False
