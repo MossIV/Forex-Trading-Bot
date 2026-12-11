@@ -254,10 +254,13 @@ def _configure_sdk_client(client: Any, session: _TimeoutSession) -> None:
 def _call_with_thread_timeout(
     session: _TimeoutSession,
     timeout: float | None,
+    before_dispatch: Callable[[], bool] | None,
     fn: Callable[..., T],
     *args: Any,
     **kwargs: Any,
 ) -> T:
+    if before_dispatch is not None and not before_dispatch():
+        raise _SubmissionAbortedError("Pre-dispatch guard blocked broker call.")
     session.set_thread_timeout(timeout)
     try:
         return fn(*args, **kwargs)
@@ -308,6 +311,7 @@ class OptionsExecutor:
         self._cache_strike_max: float | None = None
         self._symbol_to_underlying: dict[str, str] = {}
         self._inflight_tasks: set[asyncio.Task[Any]] = set()
+        self._inflight_meta: dict[asyncio.Task[Any], dict[str, Any]] = {}
         self._broker_mutation_attempted: bool = False
 
     @property
@@ -317,6 +321,7 @@ class OptionsExecutor:
 
     def _on_inflight_done(self, task: asyncio.Task[Any]) -> None:
         self._inflight_tasks.discard(task)
+        self._inflight_meta.pop(task, None)
         if not task.cancelled():
             task.exception()
 
@@ -336,17 +341,26 @@ class OptionsExecutor:
         except OSError as exc:
             logger.error("Failed to persist API error count (%s): %s", context, exc)
 
-    async def drain_inflight_tasks(self, timeout: float = 5.0) -> None:
-        """Wait briefly for any shielded in-flight broker mutation calls to finish."""
+    async def drain_inflight_tasks(self, timeout: float = 5.0) -> list[dict[str, Any]]:
+        """Wait briefly for shielded in-flight mutations; return metadata for any still running."""
         pending = [t for t in self._inflight_tasks if not t.done()]
         if not pending:
-            return
+            return []
         _, still_pending = await asyncio.wait(pending, timeout=timeout)
         if still_pending:
             logger.warning(
                 "Timed out draining %d in-flight broker tasks; keeping tracked.",
                 len(still_pending),
             )
+            pending_meta: list[dict[str, Any]] = []
+            for task in still_pending:
+                meta = self._inflight_meta.get(task)
+                if meta is not None:
+                    pending_meta.append(dict(meta))
+                else:
+                    pending_meta.append({"context": "unknown_inflight_mutation"})
+            return pending_meta
+        return []
 
     async def _call_with_retry(
         self,
@@ -357,6 +371,7 @@ class OptionsExecutor:
         deadline: float | None = None,
         track_inflight: bool = False,
         before_attempt: Callable[[], bool] | None = None,
+        inflight_metadata: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> T:
         max_retries = self.config.risk.rate_limit_max_retries
@@ -387,6 +402,7 @@ class OptionsExecutor:
                         _call_with_thread_timeout,
                         self._http_session,
                         http_timeout,
+                        before_attempt,
                         fn,
                         *args,
                         **kwargs,
@@ -394,6 +410,10 @@ class OptionsExecutor:
                 )
                 if track_inflight:
                     self._inflight_tasks.add(worker_task)
+                    if inflight_metadata is not None:
+                        self._inflight_meta[worker_task] = dict(inflight_metadata)
+                    else:
+                        self._inflight_meta[worker_task] = {"context": context}
                     worker_task.add_done_callback(self._on_inflight_done)
 
                 if deadline is not None:
@@ -727,6 +747,8 @@ class OptionsExecutor:
         reason: str = "",
         unresolved: bool = False,
         order_chain: list[str] | tuple[str, ...] | None = None,
+        position_entry_price: float | None = None,
+        position_direction: int = 1,
     ) -> ExecutionResult:
         status = _normalize_order_status(getattr(order_obj, "status", "unknown"))
         filled_qty = _safe_int(getattr(order_obj, "filled_qty", 0), 0)
@@ -753,6 +775,8 @@ class OptionsExecutor:
             unresolved=unresolved,
             filled_at=filled_at,
             order_chain=tuple(order_chain or ()),
+            position_entry_price=position_entry_price,
+            position_direction=position_direction,
         )
 
     def _record_unresolved(
@@ -799,6 +823,8 @@ class OptionsExecutor:
             attempts=attempts,
             reason=reason,
             unresolved=True,
+            position_entry_price=entry_price,
+            position_direction=direction,
         )
 
     async def _reconcile_order_chain(
@@ -811,6 +837,8 @@ class OptionsExecutor:
         requested_qty: int,
         attempts: int,
         deadline: float | None = None,
+        position_entry_price: float | None = None,
+        position_direction: int = 1,
     ) -> tuple[str | None, ExecutionResult | None]:
         """Reconcile fills across a replacement chain without double-counting.
 
@@ -896,6 +924,8 @@ class OptionsExecutor:
             attempts=attempts,
             filled_at=raw_filled_at if isinstance(raw_filled_at, datetime) else None,
             order_chain=tuple(order_chain),
+            position_entry_price=position_entry_price,
+            position_direction=position_direction,
         )
 
     async def _cancel_and_await_terminal(
@@ -1036,6 +1066,8 @@ class OptionsExecutor:
                             requested_qty=requested_qty,
                             attempts=attempts,
                             deadline=cancel_deadline,
+                            position_entry_price=entry_price,
+                            position_direction=direction,
                         )
                     except Exception as exc:
                         return self._record_unresolved(
@@ -1096,6 +1128,8 @@ class OptionsExecutor:
                     attempts=attempts,
                     reason="Timed out waiting for full fill" if filled_qty < requested_qty else "",
                     order_chain=order_chain,
+                    position_entry_price=entry_price,
+                    position_direction=direction,
                 )
 
             remaining = cancel_deadline - loop.time()
@@ -1166,7 +1200,24 @@ class OptionsExecutor:
         opt_cfg = self.config.options
         quote = initial_quote
         if quote is None:
-            quotes = await self.get_latest_quotes([symbol])
+            try:
+                quotes = await _await_or_abort(self.get_latest_quotes([symbol]), abort_event)
+            except _AbortRequestedError:
+                return ExecutionResult(
+                    success=False,
+                    symbol=symbol,
+                    side=side.value,
+                    requested_qty=qty,
+                    filled_qty=0,
+                    avg_fill_price=None,
+                    order_id=None,
+                    status="aborted_before_submit",
+                    attempts=0,
+                    reason="Execution aborted before initial quote completed.",
+                    unresolved=False,
+                    position_entry_price=position_entry_price,
+                    position_direction=position_direction,
+                )
             quote = quotes.get(symbol)
         if quote is None or not quote.is_valid:
             return ExecutionResult(
@@ -1180,6 +1231,8 @@ class OptionsExecutor:
                 status="no_valid_quote",
                 attempts=0,
                 reason=f"No valid quote available for {symbol}.",
+                position_entry_price=position_entry_price,
+                position_direction=position_direction,
             )
 
         current_limit = compute_limit_price(
@@ -1204,10 +1257,12 @@ class OptionsExecutor:
                     status="rejected_notional_cap",
                     attempts=0,
                     reason=f"Initial limit ${current_limit * 100.0:.2f} exceeds cap ${max_notional_usd:.2f}.",
+                    position_entry_price=position_entry_price,
+                    position_direction=position_direction,
                 )
             target_qty = min(target_qty, capped_qty)
 
-        client_order_id = f"t1m-{uuid4().hex[:20]}"
+        client_order_id = f"{self.config.broker.client_order_id_prefix}{uuid4().hex[:20]}"
         order_req = LimitOrderRequest(
             symbol=symbol,
             qty=target_qty,
@@ -1217,6 +1272,22 @@ class OptionsExecutor:
             client_order_id=client_order_id,
         )
 
+        def _can_submit_now() -> bool:
+            if can_submit is not None and not can_submit():
+                return False
+            if should_abort is not None and should_abort():
+                return False
+            if abort_event is not None and abort_event.is_set():
+                return False
+            return True
+
+        def _can_replace_now() -> bool:
+            if should_abort is not None and should_abort():
+                return False
+            if abort_event is not None and abort_event.is_set():
+                return False
+            return True
+
         order: Any = None
         try:
             order = await self._call_with_retry(
@@ -1225,7 +1296,18 @@ class OptionsExecutor:
                 order_req,
                 allow_retry=False,
                 track_inflight=True,
-                before_attempt=can_submit,
+                before_attempt=_can_submit_now,
+                inflight_metadata={
+                    "order_key": client_order_id,
+                    "symbol": symbol,
+                    "side": side.value,
+                    "qty": target_qty,
+                    "client_order_id": client_order_id,
+                    "is_stop_out": is_stop_out,
+                    "entry_price": position_entry_price,
+                    "direction": position_direction,
+                    "is_exit": is_exit,
+                },
             )
         except _SubmissionAbortedError as abort_exc:
             return ExecutionResult(
@@ -1240,6 +1322,8 @@ class OptionsExecutor:
                 attempts=0,
                 reason=str(abort_exc),
                 unresolved=False,
+                position_entry_price=position_entry_price,
+                position_direction=position_direction,
             )
         except Exception as submit_exc:
             status_code = _extract_status_code(submit_exc) if isinstance(submit_exc, APIError) else None
@@ -1359,6 +1443,8 @@ class OptionsExecutor:
                                     requested_qty=target_qty,
                                     attempts=attempts,
                                     deadline=deadline,
+                                    position_entry_price=position_entry_price,
+                                    position_direction=position_direction,
                                 )
                                 if resume_id is not None:
                                     current_order_id = resume_id
@@ -1374,6 +1460,8 @@ class OptionsExecutor:
                                 requested_qty=target_qty,
                                 attempts=attempts,
                                 order_chain=order_chain,
+                                position_entry_price=position_entry_price,
+                                position_direction=position_direction,
                             )
 
                         remaining = deadline - loop.time()
@@ -1473,6 +1561,20 @@ class OptionsExecutor:
                         allow_retry=False,
                         deadline=replace_deadline,
                         track_inflight=True,
+                        before_attempt=_can_replace_now,
+                        inflight_metadata={
+                            "order_key": current_order_id,
+                            "symbol": symbol,
+                            "side": side.value,
+                            "qty": new_qty,
+                            "client_order_id": client_order_id,
+                            "order_id": current_order_id,
+                            "is_stop_out": is_stop_out,
+                            "entry_price": position_entry_price,
+                            "direction": position_direction,
+                            "order_chain": list(order_chain),
+                            "is_exit": is_exit,
+                        },
                     )
                     new_order_id = str(replaced.id)
                     known_successors[current_order_id] = new_order_id
@@ -1482,6 +1584,8 @@ class OptionsExecutor:
                     target_qty = new_qty
                     latest_order = replaced
                     attempts += 1
+                except _SubmissionAbortedError:
+                    break
                 except APIError:
                     latest_order = await self._fetch_order_snapshot(
                         current_order_id,
@@ -1527,6 +1631,8 @@ class OptionsExecutor:
                                 requested_qty=target_qty,
                                 attempts=attempts,
                                 deadline=replace_deadline,
+                                position_entry_price=position_entry_price,
+                                position_direction=position_direction,
                             )
                             if resume_id is not None:
                                 current_order_id = resume_id
@@ -1541,6 +1647,8 @@ class OptionsExecutor:
                             requested_qty=target_qty,
                             attempts=attempts,
                             order_chain=order_chain,
+                            position_entry_price=position_entry_price,
+                            position_direction=position_direction,
                         )
                     raise
         except Exception as exc:
@@ -1685,13 +1793,33 @@ class OptionsExecutor:
 
         return all_orders, False
 
+    def is_bot_owned_order(self, order: Any) -> bool:
+        """Return True if an order belongs to this bot under current ownership rules."""
+        if self.config.broker.exclusive_target_control:
+            return True
+        prefix = self.config.broker.client_order_id_prefix
+        coid = str(getattr(order, "client_order_id", "") or "")
+        if coid.startswith(prefix):
+            return True
+        oid = str(getattr(order, "id", "") or "")
+        if self.risk_manager is not None and oid:
+            for info in self.risk_manager.unresolved_orders.values():
+                if info.get("order_id") == oid or oid in (info.get("order_chain") or []):
+                    return True
+                cid = str(info.get("client_order_id") or "")
+                if cid and cid == coid:
+                    return True
+        return False
+
     async def cancel_and_confirm_all_open_orders_detailed(
         self,
     ) -> tuple[bool, list[str], dict[str, str], dict[str, str]]:
         """Cancel all target open orders using complete pagination.
 
         Returns ``(confirmed, remaining_ids, remaining_order_symbols, remaining_order_sides)``.
-        Refuses to call account-wide ``cancel_orders()`` when open-order listing is absent.
+        Refuses to call account-wide ``cancel_orders()`` when open-order listing is absent,
+        never persists unrelated non-target orders on lookup errors, and never falls back to a
+        stale completed poll after a later poll fails or times out.
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.options.cancel_confirm_timeout_seconds
@@ -1704,15 +1832,14 @@ class OptionsExecutor:
 
         order_ids_to_verify: list[str] = []
         failed_ids: set[str] = set()
-        open_orders, scan_complete = await self._list_all_open_orders(deadline=deadline)
+        try:
+            open_orders, scan_complete = await self._list_all_open_orders(deadline=deadline)
+        except Exception as exc:
+            logger.error("Initial open-order listing failed during cancellation: %s", exc)
+            return False, [], {}, {}
         if not scan_complete:
             logger.error("Open-order scan incomplete; refusing to assume all target orders cancelled.")
-            return (
-                False,
-                [str(getattr(o, "id", "")) for o in open_orders if getattr(o, "id", None)],
-                {},
-                {},
-            )
+            return False, [], {}, {}
 
         target_open: list[Any] = []
         try:
@@ -1721,16 +1848,11 @@ class OptionsExecutor:
                     o,
                     deadline=deadline,
                     fail_closed_on_error=True,
-                ):
+                ) and self.is_bot_owned_order(o):
                     target_open.append(o)
         except Exception as exc:
             logger.error("Order scope classification failed within cancellation deadline: %s", exc)
-            return (
-                False,
-                [str(getattr(o, "id", "")) for o in open_orders if getattr(o, "id", None)],
-                {},
-                {},
-            )
+            return False, [], {}, {}
 
         if not target_open:
             return True, [], {}, {}
@@ -1755,30 +1877,24 @@ class OptionsExecutor:
                 failed_ids.add(oid)
 
         poll_interval = self.config.options.poll_interval_seconds
-        remaining_open: list[str] = list(order_ids_to_verify)
+        remaining_open: list[str] = []
         remaining_order_symbols: dict[str, str] = {}
         remaining_order_sides: dict[str, str] = {}
-        last_open: list[str] = list(order_ids_to_verify)
-        last_symbols: dict[str, str] = {}
-        last_sides: dict[str, str] = {}
-        has_completed_poll = False
 
         while True:
-            if has_completed_poll and loop.time() >= deadline:
-                return False, last_open, last_symbols, last_sides
             remaining_open = []
             remaining_order_symbols = {}
             remaining_order_sides = {}
             try:
                 open_orders, scan_complete = await self._list_all_open_orders(deadline=deadline)
                 if not scan_complete:
-                    return False, list(failed_ids) or order_ids_to_verify, {}, {}
+                    return False, [], {}, {}
                 for o in open_orders:
                     if await self.is_target_option_position_async(
                         o,
                         deadline=deadline,
                         fail_closed_on_error=True,
-                    ):
+                    ) and self.is_bot_owned_order(o):
                         oid = str(getattr(o, "id", ""))
                         sym = str(getattr(o, "symbol", "")).upper()
                         raw_side = getattr(o, "side", None)
@@ -1795,31 +1911,18 @@ class OptionsExecutor:
                             remaining_order_symbols[oid] = sym
                         if oid:
                             remaining_order_sides[oid] = side_norm
-                has_completed_poll = True
-                last_open = remaining_open
-                last_symbols = remaining_order_symbols
-                last_sides = remaining_order_sides
-            except (TimeoutError, asyncio.TimeoutError) as exc:
-                if has_completed_poll:
-                    logger.debug("Cancel confirmation poll reached deadline (%s); returning last verified scope.", exc)
-                    return False, last_open, last_symbols, last_sides
-                logger.warning("Cancel confirmation timed out before completing a poll: %s", exc)
-                return False, list(failed_ids) or order_ids_to_verify, {}, {}
             except Exception as exc:
                 logger.warning("Failed to list or classify open orders during cancel confirmation: %s", exc)
-                return False, list(failed_ids) or order_ids_to_verify, {}, {}
+                return False, [], {}, {}
 
             if not remaining_open:
                 return True, [], {}, {}
 
             left = deadline - loop.time()
-            if left <= 0.0:
-                break
-            await asyncio.sleep(min(poll_interval, left))
-            if deadline - loop.time() <= 0.0:
-                break
-
-        return False, remaining_open, remaining_order_symbols, remaining_order_sides
+            if left <= poll_interval + 0.03:
+                # Return this fresh, complete poll result before sleeping past deadline.
+                return False, remaining_open, remaining_order_symbols, remaining_order_sides
+            await asyncio.sleep(poll_interval)
 
     async def cancel_and_confirm_all_open_orders(self) -> tuple[bool, list[str]]:
         """Cancel target open orders and confirm terminal cancellation."""
@@ -1832,25 +1935,24 @@ class OptionsExecutor:
             await self.cancel_and_confirm_all_open_orders_detailed()
         )
         all_flat = confirmed_cancelled
-        has_unscoped = False
         if not confirmed_cancelled:
-            logger.error("Open orders remained uncanceled during flatten: %s", remaining_ids)
+            logger.error("Open orders remained uncanceled or scan was incomplete during flatten: %s", remaining_ids)
             has_unscoped = (not remaining_ids) or any(
                 not remaining_order_symbols.get(oid) for oid in remaining_ids
             )
-            if self.risk_manager is not None:
+            if self.risk_manager is not None and not has_unscoped:
                 for oid in remaining_ids:
-                    scoped_sym = remaining_order_symbols.get(oid)
+                    scoped_sym = remaining_order_symbols[oid]
                     self.risk_manager.register_unresolved_order(
                         oid,
-                        symbol=scoped_sym or self.config.broker.symbol,
+                        symbol=scoped_sym,
                         side=remaining_order_sides.get(oid, "unknown"),
                         qty=0,
                         order_id=oid,
-                        unscoped=not bool(scoped_sym),
+                        unscoped=False,
                     )
             if has_unscoped:
-                # Unscoped open orders remain; do not risk over-selling before cancellation confirms.
+                # Scan incomplete or unscoped open orders remain; fail closed without persisting unrelated blockers.
                 return False, []
 
         unconfirmed_symbols = {sym.upper() for sym in remaining_order_symbols.values() if sym}
@@ -1863,6 +1965,13 @@ class OptionsExecutor:
         target_positions = []
         for pos in positions or []:
             if await self.is_target_option_position_async(pos):
+                sym_upper = str(getattr(pos, "symbol", "")).upper()
+                if (
+                    not self.config.broker.exclusive_target_control
+                    and self.risk_manager is not None
+                    and not self.risk_manager.is_owned_position(sym_upper)
+                ):
+                    continue
                 target_positions.append(pos)
 
         if not target_positions:
@@ -2005,9 +2114,17 @@ class OptionsExecutor:
             while curr_status == OrderStatus.REPLACED:
                 next_id = getattr(curr_obj, "replaced_by", None)
                 if not next_id:
+                    curr_id_str = str(getattr(curr_obj, "id", ""))
+                    if curr_id_str in chain_ids:
+                        idx = chain_ids.index(curr_id_str)
+                        if idx + 1 < len(chain_ids):
+                            next_id = chain_ids[idx + 1]
+                if not next_id:
+                    still_working = True
                     break
                 next_id_str = str(next_id)
                 if next_id_str in visited:
+                    still_working = True
                     break
                 visited.add(next_id_str)
                 try:
@@ -2021,7 +2138,7 @@ class OptionsExecutor:
                     still_working = True
                     break
 
-            if still_working or curr_status not in _TERMINAL_ORDER_STATUSES:
+            if still_working or curr_status == OrderStatus.REPLACED or curr_status not in _TERMINAL_ORDER_STATUSES:
                 # Persist newly discovered successor ID/chain so future restarts track it directly.
                 latest_id = str(getattr(curr_obj, "id", order_id or ""))
                 if latest_id and latest_id != order_id:
@@ -2036,6 +2153,7 @@ class OptionsExecutor:
                         entry_price=info.get("entry_price"),
                         direction=int(info.get("direction", 1)),
                         order_chain=chain_ids,
+                        is_exit=bool(info.get("is_exit", False)),
                     )
                 continue
 
