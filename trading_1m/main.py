@@ -35,7 +35,7 @@ if __package__ in (None, ""):
         to_et,
     )
     from trading_1m.options_executor import OptionsExecutor, _configure_sdk_client, compute_limit_price
-    from trading_1m.risk_manager import RiskManager
+    from trading_1m.risk_manager import RiskManager, build_state_context
     from trading_1m.strategy import BaseStrategy, VwapReclaimRejectionStrategy
 else:
     from .config import BotConfig, LoggingConfig, load_config
@@ -50,7 +50,7 @@ else:
         to_et,
     )
     from .options_executor import OptionsExecutor, _configure_sdk_client, compute_limit_price
-    from .risk_manager import RiskManager
+    from .risk_manager import RiskManager, build_state_context
     from .strategy import BaseStrategy, VwapReclaimRejectionStrategy
 
 logger = logging.getLogger("trading_1m")
@@ -124,6 +124,7 @@ class TradingBot:
             self.risk_manager = RiskManager(
                 risk_config=config.risk,
                 session_config=config.session,
+                state_context=build_state_context(config.broker),
             )
         self.executor = executor or OptionsExecutor(
             config,
@@ -253,10 +254,10 @@ class TradingBot:
         *,
         now_et: datetime | None = None,
         trip_kill_switch_on_error: bool = False,
-    ) -> None:
+    ) -> bool:
         """Reconcile unresolved orders and synchronize open broker option positions into RiskManager."""
         if self.dry_run:
-            return
+            return True
         ts_et = to_et(now_et or self._clock())
 
         try:
@@ -304,8 +305,26 @@ class TradingBot:
                     if int(info.get("direction", 1)) == -1:
                         m_info["direction"] = -1
                     prev_res = matched_group["res"]
-                    if (prev_res.avg_fill_price is None and res.avg_fill_price is not None) or (
-                        res.filled_qty > prev_res.filled_qty
+                    prev_ids = set(prev_res.order_chain or ()) | (
+                        {str(prev_res.order_id)} if prev_res.order_id else set()
+                    )
+                    curr_ids = set(res.order_chain or ()) | (
+                        {str(res.order_id)} if res.order_id else set()
+                    )
+                    if res.filled_qty > prev_res.filled_qty:
+                        matched_group["res"] = res
+                    elif (
+                        res.filled_qty == prev_res.filled_qty
+                        and prev_res.avg_fill_price is None
+                        and res.avg_fill_price is not None
+                        and (not prev_ids or curr_ids >= prev_ids)
+                    ):
+                        matched_group["res"] = res
+                    elif (
+                        res.filled_qty == prev_res.filled_qty
+                        and (res.avg_fill_price is not None or prev_res.avg_fill_price is None)
+                        and len(curr_ids) > len(prev_ids)
+                        and curr_ids >= prev_ids
                     ):
                         matched_group["res"] = res
 
@@ -421,8 +440,10 @@ class TradingBot:
                 if qty_raw == 0:
                     continue
                 sym = str(pos.symbol)
+                exclusive_control = self.config.broker.exclusive_target_control
+                owned_qty = self.risk_manager.owned_position_qty(sym) if not exclusive_control else abs(qty_raw)
                 if (
-                    not self.config.broker.exclusive_target_control
+                    not exclusive_control
                     and sym not in self.risk_manager.open_positions
                     and not self.risk_manager.is_owned_position(sym)
                 ):
@@ -441,38 +462,61 @@ class TradingBot:
                     self.risk_manager.invalidate_flatten_for_live_exposure()
 
                 if sym not in self.risk_manager.open_positions:
+                    if not exclusive_control and owned_qty <= 0:
+                        if self.risk_manager.has_unresolved_order_for_symbol(sym, side="buy"):
+                            logger.warning(
+                                "Deferring adoption of %s pending bot BUY order reconciliation.",
+                                sym,
+                            )
+                        else:
+                            logger.error(
+                                "Refusing to adopt shared-account position %s with unattributed bot-owned quantity (broker qty=%d).",
+                                sym,
+                                qty_raw,
+                            )
+                        continue
                     if entry_px <= 0.0 and self.risk_manager.has_unresolved_order_for_symbol(sym, side="buy"):
                         logger.warning(
                             "Deferring adoption of %s pending broker fill pricing.",
                             sym,
                         )
                         continue
+                    adopt_qty = min(abs(qty_raw), owned_qty) if not exclusive_control else abs(qty_raw)
                     restored_entry = self.risk_manager.get_persisted_entry_time(sym) or ts_et
                     self.risk_manager.record_position_opened(
                         ManagedPosition(
                             symbol=sym,
                             underlying_symbol=self.config.broker.symbol,
                             contract_type=self._infer_option_side(sym),
-                            qty=abs(qty_raw),
+                            qty=adopt_qty,
                             entry_price=entry_px,
                             entry_time=restored_entry,
                             current_price=curr_px,
                             direction=direction,
-                        )
+                        ),
+                        set_owned_qty=adopt_qty if not exclusive_control else None,
                     )
                     logger.warning(
                         "Reconciled existing broker option position %s x%d (dir=%+d) @ %.2f into RiskManager.",
                         sym,
-                        abs(qty_raw),
+                        adopt_qty,
                         direction,
                         entry_px,
                     )
                 else:
                     tracked = self.risk_manager.open_positions[sym]
-                    tracked.qty = abs(qty_raw)
-                    tracked.direction = direction
-                    if entry_px > 0.0:
-                        tracked.entry_price = entry_px
+                    if exclusive_control:
+                        tracked.qty = abs(qty_raw)
+                        tracked.direction = direction
+                        if entry_px > 0.0:
+                            tracked.entry_price = entry_px
+                    else:
+                        cap_qty = owned_qty if owned_qty > 0 else tracked.qty
+                        tracked.qty = min(abs(qty_raw), cap_qty)
+                        if abs(qty_raw) <= owned_qty:
+                            tracked.direction = direction
+                            if entry_px > 0.0:
+                                tracked.entry_price = entry_px
                     tracked.current_price = curr_px
 
             for local_sym in list(self.risk_manager.open_positions.keys()):
@@ -482,12 +526,14 @@ class TradingBot:
                         "Pruned local position %s absent from broker positions.",
                         local_sym,
                     )
+            return True
         except Exception as exc:
             logger.error("Broker position reconciliation failed: %s", exc)
             if trip_kill_switch_on_error:
                 self.risk_manager.trigger_kill_switch(
                     f"Startup broker position reconciliation failed: {exc}"
                 )
+            return False
 
     async def _refresh_position_mark(self, position: ManagedPosition) -> None:
         if self.dry_run:
@@ -527,6 +573,7 @@ class TradingBot:
         if not self.dry_run and self.risk_manager.has_unresolved_order_for_symbol(
             position.symbol,
             side=exit_side.value,
+            include_accounting_only=False,
         ):
             logger.warning(
                 "Skipping duplicate %s exit for %s while an earlier exit order is unresolved.",
@@ -570,6 +617,7 @@ class TradingBot:
                     direction=position.direction,
                     order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
                     is_exit=True,
+                    broker_final=True,
                 )
                 logger.warning(
                     "EXIT fill %s x%d missing avg_fill_price; holding pending for broker accounting.",
@@ -666,6 +714,33 @@ class TradingBot:
             logger.info("Entry blocked by RiskManager (%s): %s", candidate.symbol, risk_reason)
             return
 
+        if not self.config.broker.exclusive_target_control:
+            try:
+                positions = await self.executor._call_with_retry(
+                    "get_all_positions",
+                    self.executor.trading_client.get_all_positions,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Skipping entry for %s: failed to verify shared-account broker positions (%s).",
+                    candidate.symbol,
+                    exc,
+                )
+                return
+            owned_qty = self.risk_manager.owned_position_qty(candidate.symbol)
+            for pos in positions or []:
+                if str(getattr(pos, "symbol", "")).upper() != candidate.symbol.upper():
+                    continue
+                broker_qty = int(float(str(getattr(pos, "qty", 0))))
+                if broker_qty < 0 or abs(broker_qty) > owned_qty:
+                    logger.warning(
+                        "Skipping entry for %s: external broker position detected on shared account (broker_qty=%d owned_qty=%d).",
+                        candidate.symbol,
+                        broker_qty,
+                        owned_qty,
+                    )
+                    return
+
         res = await self.executor.execute_limit_order(
             symbol=candidate.symbol,
             qty=qty,
@@ -689,6 +764,7 @@ class TradingBot:
                     direction=1,
                     order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
                     is_exit=False,
+                    broker_final=True,
                 )
                 logger.warning(
                     "ENTRY fill %s x%d missing avg_fill_price; holding pending for broker pricing.",
@@ -871,6 +947,32 @@ class TradingBot:
             except asyncio.TimeoutError:
                 continue
 
+    def _register_unresolved_mutations(self, mutations: list[dict[str, Any]]) -> int:
+        """Persist executor mutation metadata into RiskManager.unresolved_orders."""
+        registered = 0
+        for meta in mutations:
+            oid = meta.get("order_id")
+            coid = meta.get("client_order_id")
+            key = meta.get("order_key") or oid or coid
+            if not key:
+                continue
+            self.risk_manager.register_unresolved_order(
+                str(key),
+                symbol=str(meta.get("symbol") or self.config.broker.symbol),
+                side=str(meta.get("side") or "unknown"),
+                qty=int(meta.get("qty") or 0),
+                client_order_id=coid,
+                order_id=oid,
+                is_stop_out=bool(meta.get("is_stop_out", False)),
+                entry_price=meta.get("entry_price"),
+                direction=int(meta.get("direction", 1)),
+                order_chain=list(meta.get("order_chain") or []),
+                unscoped=not bool(meta.get("symbol")),
+                is_exit=bool(meta.get("is_exit", False)),
+            )
+            registered += 1
+        return registered
+
     async def run(self, shutdown_event: asyncio.Event | None = None) -> None:
         """Seed session indicators, reconcile broker state, run stream & watchdog, and reconcile on exit."""
         event = shutdown_event or asyncio.Event()
@@ -950,6 +1052,9 @@ class TradingBot:
             clean_shutdown = True
             if not self.dry_run and (trading_started or self.executor.has_broker_mutation):
                 pending_mutations = await self.executor.drain_inflight_tasks()
+                completed_unacked = self.executor.pop_completed_unacknowledged_mutations()
+                if completed_unacked:
+                    self._register_unresolved_mutations(completed_unacked)
                 try:
                     confirmed, remaining, remaining_symbols, remaining_sides = (
                         await self.executor.cancel_and_confirm_all_open_orders_detailed()
@@ -971,33 +1076,18 @@ class TradingBot:
                 except Exception as exc:
                     clean_shutdown = False
                     logger.warning("Failed to confirm cancel of open orders during shutdown: %s", exc)
-                await self.reconcile_broker_positions()
+                reconcile_ok = await self.reconcile_broker_positions()
+                if not reconcile_ok:
+                    clean_shutdown = False
                 if pending_mutations:
                     clean_shutdown = False
-                    for meta in pending_mutations:
-                        oid = meta.get("order_id")
-                        coid = meta.get("client_order_id")
-                        key = meta.get("order_key") or oid or coid
-                        if not key:
-                            continue
-                        self.risk_manager.register_unresolved_order(
-                            str(key),
-                            symbol=str(meta.get("symbol") or self.config.broker.symbol),
-                            side=str(meta.get("side") or "unknown"),
-                            qty=int(meta.get("qty") or 0),
-                            client_order_id=coid,
-                            order_id=oid,
-                            is_stop_out=bool(meta.get("is_stop_out", False)),
-                            entry_price=meta.get("entry_price"),
-                            direction=int(meta.get("direction", 1)),
-                            order_chain=list(meta.get("order_chain") or []),
-                            unscoped=not bool(meta.get("symbol")),
-                            is_exit=bool(meta.get("is_exit", False)),
-                        )
+                    self._register_unresolved_mutations(pending_mutations)
                     logger.error(
                         "Shutdown cleanup incomplete: %d broker mutation(s) remained in flight and were persisted for startup reconciliation.",
                         len(pending_mutations),
                     )
+                if self.risk_manager.has_unresolved_orders:
+                    clean_shutdown = False
             if clean_shutdown:
                 logger.info("SPY 1m bot shut down cleanly.")
             else:
