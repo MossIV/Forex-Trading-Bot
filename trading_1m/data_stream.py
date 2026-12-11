@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -30,14 +31,19 @@ class ManagedStockDataStream(StockDataStream):
         self,
         *args: Any,
         on_internal_disconnect: DisconnectHook | None = None,
+        auth_timeout_seconds: float = 15.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._on_internal_disconnect = on_internal_disconnect
+        self._auth_timeout_seconds = auth_timeout_seconds
 
     def set_disconnect_handler(self, handler: DisconnectHook) -> None:
         """Attach an async disconnect callback invoked on SDK-managed reconnects."""
         self._on_internal_disconnect = handler
+
+    async def _auth(self) -> None:
+        await asyncio.wait_for(super()._auth(), timeout=self._auth_timeout_seconds)
 
     async def _wait_before_reconnect(self, retries: int, run: Any) -> None:
         if getattr(run, "stopping", False):
@@ -57,6 +63,8 @@ def _default_stream_factory(config: BotConfig) -> ManagedStockDataStream:
         api_key=config.broker.api_key_id.get_secret_value(),
         secret_key=config.broker.api_secret_key.get_secret_value(),
         feed=config.broker.data_feed.to_alpaca_feed(),
+        data_timeout=config.reconnect.data_timeout_seconds,
+        auth_timeout_seconds=config.reconnect.auth_timeout_seconds,
     )
 
 
@@ -189,12 +197,14 @@ class MarketDataStream:
         return True
 
     def compute_backoff_delay(self, failure_attempt: int) -> float:
-        """Compute bounded exponential backoff delay with jitter."""
+        """Compute bounded exponential backoff delay with jitter without overflow."""
         rc = self.config.reconnect
-        base = min(
-            rc.max_delay_seconds,
-            rc.initial_delay_seconds * (rc.backoff_multiplier ** max(0, failure_attempt - 1)),
-        )
+        if rc.backoff_multiplier <= 1.0 or rc.max_delay_seconds <= rc.initial_delay_seconds:
+            base = min(rc.max_delay_seconds, rc.initial_delay_seconds)
+        else:
+            max_exp = math.log(rc.max_delay_seconds / rc.initial_delay_seconds, rc.backoff_multiplier)
+            exp = min(float(max(0, failure_attempt - 1)), max_exp)
+            base = min(rc.max_delay_seconds, rc.initial_delay_seconds * (rc.backoff_multiplier ** exp))
         if rc.jitter_fraction <= 0.0:
             return base
         jitter = random.uniform(0.0, rc.jitter_fraction * base)
@@ -269,19 +279,22 @@ class MarketDataStream:
         self._fatal_triggered = False
 
         while not shutdown_event.is_set() and not self._fatal_triggered:
-            stream = self._stream_factory(self.config)
-            self._active_stream = stream
-            set_handler = getattr(stream, "set_disconnect_handler", None)
-            if callable(set_handler):
-                set_handler(lambda reason: self._handle_internal_disconnect(reason, shutdown_event))
-
-            stream.subscribe_bars(self.handle_raw_bar, self.symbol)
-
-            run_task = asyncio.create_task(stream._run_forever(), name="alpaca-stock-stream")
-            shutdown_task = asyncio.create_task(shutdown_event.wait(), name="stream-shutdown-wait")
+            run_task: asyncio.Task[None] | None = None
+            shutdown_task: asyncio.Task[bool] | None = None
             started_at = asyncio.get_running_loop().time()
 
             try:
+                stream = self._stream_factory(self.config)
+                self._active_stream = stream
+                set_handler = getattr(stream, "set_disconnect_handler", None)
+                if callable(set_handler):
+                    set_handler(lambda reason: self._handle_internal_disconnect(reason, shutdown_event))
+
+                stream.subscribe_bars(self.handle_raw_bar, self.symbol)
+
+                run_task = asyncio.create_task(stream._run_forever(), name="alpaca-stock-stream")
+                shutdown_task = asyncio.create_task(shutdown_event.wait(), name="stream-shutdown-wait")
+
                 _, pending = await asyncio.wait(
                     {run_task, shutdown_task},
                     return_when=asyncio.FIRST_COMPLETED,
@@ -311,11 +324,25 @@ class MarketDataStream:
                 else:
                     self._consecutive_failures += 1
             except asyncio.CancelledError:
-                shutdown_task.cancel()
-                run_task.cancel()
+                if shutdown_task is not None:
+                    shutdown_task.cancel()
+                if run_task is not None:
+                    run_task.cancel()
                 await self._close_active_stream()
-                await asyncio.gather(run_task, shutdown_task, return_exceptions=True)
+                tasks_to_await = [t for t in (run_task, shutdown_task) if t is not None]
+                if tasks_to_await:
+                    await asyncio.gather(*tasks_to_await, return_exceptions=True)
                 raise
+            except Exception as setup_exc:
+                if shutdown_task is not None:
+                    shutdown_task.cancel()
+                if run_task is not None:
+                    run_task.cancel()
+                tasks_to_await = [t for t in (run_task, shutdown_task) if t is not None]
+                if tasks_to_await:
+                    await asyncio.gather(*tasks_to_await, return_exceptions=True)
+                logger.warning("StockDataStream setup/subscription failed: %s", setup_exc)
+                self._consecutive_failures += 1
             finally:
                 await self._close_active_stream()
 

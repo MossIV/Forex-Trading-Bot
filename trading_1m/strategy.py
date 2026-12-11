@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from datetime import date
+from datetime import date, datetime
 
 from .config import StrategyConfig
 from .models import (
@@ -12,7 +12,10 @@ from .models import (
     OptionSideType,
     Signal,
     SignalType,
+    to_et,
 )
+
+_PNL_BOUNDARY_EPS = 1e-9
 
 
 class BaseStrategy(ABC):
@@ -31,6 +34,8 @@ class BaseStrategy(ABC):
         self,
         snapshot: IndicatorSnapshot,
         position: ManagedPosition | None,
+        *,
+        now_et: datetime | None = None,
     ) -> Signal:
         """Evaluate the latest indicator snapshot and active position."""
 
@@ -74,13 +79,16 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
         self,
         snapshot: IndicatorSnapshot,
         position: ManagedPosition,
+        *,
+        now_et: datetime | None = None,
     ) -> Signal:
         bar = snapshot.bar
         cfg = self.config
+        eval_ts = to_et(now_et) if now_et is not None else bar.timestamp
 
         if position.current_price is not None:
             pnl_pct = position.unrealized_pnl_pct
-            if pnl_pct <= -cfg.option_stop_loss_pct:
+            if pnl_pct <= -cfg.option_stop_loss_pct + _PNL_BOUNDARY_EPS:
                 return Signal(
                     signal_type=SignalType.EXIT,
                     timestamp=bar.timestamp,
@@ -90,7 +98,7 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                     ),
                     metadata={"exit_type": "stop_loss", "pnl_pct": pnl_pct},
                 )
-            if pnl_pct >= cfg.option_take_profit_pct:
+            if pnl_pct >= cfg.option_take_profit_pct - _PNL_BOUNDARY_EPS:
                 return Signal(
                     signal_type=SignalType.EXIT,
                     timestamp=bar.timestamp,
@@ -101,7 +109,7 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                     metadata={"exit_type": "take_profit", "pnl_pct": pnl_pct},
                 )
 
-        held_seconds = (bar.timestamp - position.entry_time).total_seconds()
+        held_seconds = (eval_ts - position.entry_time).total_seconds()
         if held_seconds >= cfg.max_hold_minutes * 60:
             return Signal(
                 signal_type=SignalType.EXIT,
@@ -165,6 +173,8 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
         self,
         snapshot: IndicatorSnapshot,
         position: ManagedPosition | None,
+        *,
+        now_et: datetime | None = None,
     ) -> Signal:
         if self._session_date is None or snapshot.session_date != self._session_date:
             self.on_session_reset(snapshot.session_date)
@@ -172,7 +182,7 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
         self._advance_bar(snapshot)
 
         if position is not None:
-            return self._evaluate_exit(snapshot, position)
+            return self._evaluate_exit(snapshot, position, now_et=now_et)
 
         cfg = self.config
         bar = snapshot.bar

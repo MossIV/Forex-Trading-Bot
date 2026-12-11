@@ -100,6 +100,10 @@ class SessionIndicatorEngine:
             logger.debug("Ignoring stale bar from %s (current session %s)", bar_date, self._session_date)
             return None
 
+        if phase == "post" and self._rth_reset_done_for_date != bar_date:
+            logger.debug("Ignoring post-market bar at %s before an RTH baseline exists.", ts_et.isoformat())
+            return None
+
         minute_key = bar.minute_key
         if minute_key in self._seen_minutes:
             logger.debug("Ignoring duplicate bar for minute %s", minute_key.isoformat())
