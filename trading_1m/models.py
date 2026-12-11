@@ -168,9 +168,27 @@ class ManagedPosition:
     entry_time: datetime
     current_price: float | None = None
     entry_order_id: str | None = None
+    direction: int = 1
+    signal_timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
         self.entry_time = to_et(self.entry_time)
+        if self.direction not in (1, -1):
+            raise ValueError(f"ManagedPosition direction must be 1 or -1, got {self.direction}")
+        if self.signal_timestamp is not None:
+            self.signal_timestamp = to_et(self.signal_timestamp)
+
+    def merge_fill(self, added_qty: int, fill_price: float, fill_time: datetime) -> None:
+        """Merge an additional fill into the same contract using weighted-average cost basis."""
+        if added_qty <= 0:
+            return
+        total_qty = self.qty + added_qty
+        self.entry_price = ((self.entry_price * self.qty) + (fill_price * added_qty)) / total_qty
+        self.qty = total_qty
+        norm_time = to_et(fill_time)
+        if norm_time < self.entry_time:
+            self.entry_time = norm_time
+        self.current_price = fill_price
 
     @property
     def cost_basis_usd(self) -> float:
@@ -185,14 +203,14 @@ class ManagedPosition:
     @property
     def unrealized_pnl_usd(self) -> float:
         """Unrealized PnL in USD assuming 100 shares per contract."""
-        return (self.mark_price - self.entry_price) * self.qty * 100.0
+        return (self.mark_price - self.entry_price) * self.qty * 100.0 * self.direction
 
     @property
     def unrealized_pnl_pct(self) -> float:
         """Unrealized PnL fraction relative to entry price."""
         if self.entry_price <= 0.0:
             return 0.0
-        return (self.mark_price - self.entry_price) / self.entry_price
+        return ((self.mark_price - self.entry_price) / self.entry_price) * self.direction
 
 
 @dataclass(frozen=True)
@@ -210,3 +228,8 @@ class ExecutionResult:
     attempts: int
     reason: str = ""
     unresolved: bool = False
+    filled_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.filled_at is not None:
+            object.__setattr__(self, "filled_at", to_et(self.filled_at))

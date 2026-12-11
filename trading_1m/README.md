@@ -34,7 +34,7 @@ Asynchronous Python trading bot built natively on the official `alpaca-py` SDK (
 
 ### 1. Install Dependencies (Python 3.11+)
 
-From the repository root (or inside `trading_1m/`):
+Run these commands from the **repository root** (`Forex-Trading-Bot/`):
 
 ```powershell
 # Using uv into the existing .venv:
@@ -43,6 +43,12 @@ uv pip install --python .venv\Scripts\python.exe -r trading_1m\requirements.txt
 # Or with standard pip inside a fresh venv:
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r trading_1m\requirements.txt
+```
+
+Or if you are already inside `trading_1m/`:
+
+```powershell
+uv pip install --python ..\.venv\Scripts\python.exe -r requirements.txt
 ```
 
 ### 2. Configure Environment

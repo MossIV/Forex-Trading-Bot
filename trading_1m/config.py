@@ -171,6 +171,8 @@ class ReconnectConfig(BaseModel):
     backoff_multiplier: float = Field(default=2.0, ge=1.0)
     jitter_fraction: float = Field(default=0.2, ge=0.0, le=1.0)
     max_consecutive_failures: int = Field(default=10, ge=1)
+    data_timeout_seconds: float | None = Field(default=90.0, gt=0.0)
+    auth_timeout_seconds: float = Field(default=15.0, gt=0.0)
 
     @model_validator(mode="after")
     def _validate_delays(self) -> ReconnectConfig:
@@ -331,16 +333,27 @@ def load_config(
         cancel_confirm_timeout_seconds=opt_float("CANCEL_CONFIRM_TIMEOUT_SECONDS", 5.0),
     )
 
+    def opt_float_or_none(key: str, default: float | None) -> float | None:
+        raw = get_env(key)
+        if raw is None or raw == "":
+            return default
+        if raw.strip().lower() in {"none", "off", "null"}:
+            return None
+        return float(raw)
+
+    base_dir = Path(env_file).resolve().parent if env_file is not None else _PACKAGE_DIR
+
+    def resolve_path(raw: str | None, default_rel: Path) -> str | None:
+        if raw is None:
+            return str(base_dir / default_rel)
+        stripped = raw.strip()
+        if stripped.lower() in {"", "none", "off"}:
+            return None
+        p = Path(stripped)
+        return str(p if p.is_absolute() else (base_dir / p))
+
     raw_state_file = get_env("RISK_STATE_FILE")
-    state_file = (
-        None
-        if raw_state_file is not None and raw_state_file.strip().lower() in {"", "none", "off"}
-        else (
-            raw_state_file.strip()
-            if raw_state_file is not None
-            else str(_PACKAGE_DIR / "state" / "risk_state.json")
-        )
-    )
+    state_file = resolve_path(raw_state_file, Path("state") / "risk_state.json")
     risk = RiskConfig(
         max_daily_loss_usd=opt_float("MAX_DAILY_LOSS_USD", 300.0),
         max_position_size_usd=opt_float("MAX_POSITION_SIZE_USD", 1000.0),
@@ -350,9 +363,18 @@ def load_config(
         state_file=state_file,
     )
 
+    reconnect = ReconnectConfig(
+        data_timeout_seconds=opt_float_or_none("DATA_TIMEOUT_SECONDS", 90.0),
+        auth_timeout_seconds=opt_float("AUTH_TIMEOUT_SECONDS", 15.0),
+    )
+
+    raw_log_file = get_env("LOG_FILE")
+    resolved_log_file = resolve_path(raw_log_file, Path("logs") / "trading_1m.log") or str(
+        base_dir / "logs" / "trading_1m.log"
+    )
     logging_cfg = LoggingConfig(
         level=opt_str("LOG_LEVEL", "INFO"),
-        log_file=opt_str("LOG_FILE", str(_PACKAGE_DIR / "logs" / "trading_1m.log")),
+        log_file=resolved_log_file,
     )
 
     return BotConfig(
@@ -362,6 +384,7 @@ def load_config(
         strategy=strategy,
         options=options,
         risk=risk,
+        reconnect=reconnect,
         logging=logging_cfg,
         watchdog_interval_seconds=opt_float("WATCHDOG_INTERVAL_SECONDS", 5.0),
     )
