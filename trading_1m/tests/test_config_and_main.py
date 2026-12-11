@@ -7,12 +7,12 @@ from datetime import date, datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from alpaca.trading.enums import ContractType, OrderSide, OrderStatus
+from alpaca.trading.enums import AssetClass, ContractType, OrderSide, OrderStatus
 from pydantic import ValidationError
 
-from trading_1m.config import BrokerConfig, DataFeedChoice, load_config
+from trading_1m.config import BrokerConfig, DataFeedChoice, RiskConfig, load_config
 from trading_1m.main import TradingBot, setup_logging
-from trading_1m.models import OptionSideType
+from trading_1m.models import ManagedPosition, OptionSideType
 from trading_1m.options_executor import OptionsExecutor
 from trading_1m.risk_manager import RiskManager
 
@@ -1287,6 +1287,9 @@ async def test_main_round3_alias_dedup_shutdown_pending_and_ownership(bot_config
         dry_run=False,
         risk_manager=rm_shut,
         executor=exec_shut,
+        stock_data_client=SimpleNamespace(
+            get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})
+        ),  # type: ignore[arg-type]
         clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
     )
 
@@ -1347,3 +1350,373 @@ async def test_main_round3_alias_dedup_shutdown_pending_and_ownership(bot_config
     )
     await bot_foreign.reconcile_broker_positions()
     assert rm_foreign.open_positions == {}
+
+
+@pytest.mark.asyncio
+async def test_shared_account_overlap_coalesce_guard_and_state_context_isolation(bot_config, tmp_path, caplog) -> None:
+    import logging
+
+    sym = "SPY260511C00500000"
+
+    # 1. Shared-account overlap caps reconciled qty and blocks new entries into externally held contract
+    bot_config.broker.exclusive_target_control = False
+    bot_config.risk.max_concurrent_positions = 2
+    bot_config.risk.state_file = str(tmp_path / "rm_overlap.json")
+    rm_ov = RiskManager(bot_config.risk, bot_config.session)
+    rm_ov.reset_session(date(2026, 5, 11))
+    rm_ov.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    submitted: list[Any] = []
+    tr_ov = SimpleNamespace(
+        get_all_positions=lambda: [
+            SimpleNamespace(
+                symbol=sym,
+                qty="3",
+                avg_entry_price="2.50",
+                current_price="2.60",
+                asset_class=AssetClass.US_OPTION,
+                underlying_symbol="SPY",
+            )
+        ],
+        submit_order=lambda req: submitted.append(req) or SimpleNamespace(id="should-not-submit", status=OrderStatus.NEW),
+    )
+    bot_ov = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_ov,
+        executor=OptionsExecutor(
+            bot_config,
+            trading_client=tr_ov,  # type: ignore[arg-type]
+            option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+            risk_manager=rm_ov,
+        ),
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 5),
+    )
+    assert await bot_ov.reconcile_broker_positions() is True
+    assert rm_ov.open_positions[sym].qty == 1
+    assert rm_ov.open_positions[sym].entry_price == pytest.approx(2.00)
+
+    # Externally held contract without bot ownership is blocked before submit_order
+    sym_ext = "SPY260511C00501000"
+    tr_ov.get_all_positions = lambda: [
+        SimpleNamespace(
+            symbol=sym_ext,
+            qty="2",
+            avg_entry_price="2.00",
+            current_price="2.05",
+            asset_class=AssetClass.US_OPTION,
+            underlying_symbol="SPY",
+        )
+    ]
+    bot_ov.executor._cached_contracts = []
+    from trading_1m.models import OptionContractCandidate, OptionQuote
+
+    cand = OptionContractCandidate(
+        symbol=sym_ext,
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        strike_price=501.0,
+        expiration_date=date(2026, 5, 11),
+        dte=0,
+        open_interest=1000,
+    )
+    quote = OptionQuote(symbol=sym_ext, bid_price=1.98, ask_price=2.02, bid_size=10, ask_size=10)
+    bot_ov.executor.select_contract = lambda *_a, **_kw: asyncio.sleep(0, result=(cand, quote))  # type: ignore[method-assign]
+    bar = make_bar(make_et_dt(2026, 5, 11, 10, 6), open_=500.0, high=500.5, low=499.8, close=500.2, volume=1000.0, vwap=500.0)
+    with caplog.at_level(logging.WARNING, logger="trading_1m"):
+        await bot_ov._handle_entry(OptionSideType.CALL, bar, "test_external_overlap")
+    assert submitted == []
+    assert any("external broker position detected on shared account" in rec.message for rec in caplog.records)
+
+    # 2. Coalesced group never picks smaller priced successor alias over larger unpriced chain view
+    for reverse_order in (False, True):
+        rm_coal = RiskManager(RiskConfig(state_file=str(tmp_path / f"rm_coal_{reverse_order}.json")), bot_config.session)
+        rm_coal.reset_session(date(2026, 5, 11))
+        orders_map = {
+            "ord-prev": SimpleNamespace(
+                id="ord-prev",
+                symbol=sym,
+                side=OrderSide.SELL,
+                qty="2",
+                status=OrderStatus.FILLED,
+                filled_qty="2",
+                filled_avg_price=None,
+                replaced_by="ord-succ",
+                filled_at=make_et_dt(2026, 5, 11, 11, 0),
+            ),
+            "ord-succ": SimpleNamespace(
+                id="ord-succ",
+                symbol=sym,
+                side=OrderSide.SELL,
+                qty="1",
+                status=OrderStatus.FILLED,
+                filled_qty="1",
+                filled_avg_price="2.00",
+                replaced_by=None,
+                filled_at=make_et_dt(2026, 5, 11, 11, 0),
+            ),
+        }
+        if not reverse_order:
+            rm_coal.register_unresolved_order("k-prev", symbol=sym, side="sell", qty=2, order_id="ord-prev", entry_price=1.50, is_exit=True)
+            rm_coal.register_unresolved_order("k-succ", symbol=sym, side="sell", qty=1, order_id="ord-succ", entry_price=1.50, is_exit=True)
+        else:
+            rm_coal.register_unresolved_order("k-succ", symbol=sym, side="sell", qty=1, order_id="ord-succ", entry_price=1.50, is_exit=True)
+            rm_coal.register_unresolved_order("k-prev", symbol=sym, side="sell", qty=2, order_id="ord-prev", entry_price=1.50, is_exit=True)
+
+        bot_coal = TradingBot(
+            bot_config,
+            dry_run=False,
+            risk_manager=rm_coal,
+            executor=OptionsExecutor(
+                bot_config,
+                trading_client=SimpleNamespace(
+                    get_order_by_id=lambda oid: orders_map[oid],
+                    get_all_positions=lambda: [],
+                ),  # type: ignore[arg-type]
+                option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+                risk_manager=rm_coal,
+            ),
+            stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+            clock=lambda: make_et_dt(2026, 5, 11, 11, 5),
+        )
+        from trading_1m.models import ExecutionResult
+
+        async def _fake_reconcile(*, now_et=None):
+            pair_a = (
+                "k-prev",
+                ExecutionResult(
+                    success=True,
+                    symbol=sym,
+                    side="sell",
+                    requested_qty=2,
+                    filled_qty=2,
+                    avg_fill_price=None,
+                    order_id="ord-prev",
+                    status="filled",
+                    attempts=1,
+                    order_chain=("ord-prev", "ord-succ"),
+                ),
+                dict(rm_coal.unresolved_orders["k-prev"]),
+            )
+            pair_b = (
+                "k-succ",
+                ExecutionResult(
+                    success=True,
+                    symbol=sym,
+                    side="sell",
+                    requested_qty=1,
+                    filled_qty=1,
+                    avg_fill_price=2.00,
+                    order_id="ord-succ",
+                    status="filled",
+                    attempts=1,
+                    order_chain=("ord-succ",),
+                ),
+                dict(rm_coal.unresolved_orders["k-succ"]),
+            )
+            return [pair_b, pair_a] if reverse_order else [pair_a, pair_b]
+
+        bot_coal.executor.reconcile_unresolved_orders = _fake_reconcile  # type: ignore[method-assign]
+        assert await bot_coal.reconcile_broker_positions() is True
+        assert rm_coal.realized_pnl_usd == pytest.approx(0.0)
+        assert len(rm_coal.unresolved_orders) == 2
+
+    # 3. TradingBot state-context isolation across PAPER->LIVE / credential switch
+    shared_state = tmp_path / "shared_mode_state.json"
+    cfg_paper = bot_config.model_copy(deep=True)
+    cfg_paper.risk.state_file = str(shared_state)
+    cfg_paper.broker.paper = True
+    bot_paper = TradingBot(
+        cfg_paper,
+        dry_run=False,
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+    )
+    bot_paper.risk_manager.reset_session(date(2026, 5, 11))
+    bot_paper.risk_manager.record_fill_pnl(
+        sym,
+        filled_qty=1,
+        fill_price=4.00,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 10, 30),
+        is_stop_out=False,
+    )
+    assert bot_paper.risk_manager.realized_pnl_usd == pytest.approx(200.0)
+
+    cfg_live = cfg_paper.model_copy(deep=True)
+    cfg_live.broker.paper = False
+    cfg_live.broker.allow_live_trading = True
+    bot_live = TradingBot(
+        cfg_live,
+        dry_run=False,
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+    )
+    assert bot_live.risk_manager.realized_pnl_usd == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_reconciles_completed_fill_and_flags_failed_reconcile(bot_config, tmp_path, caplog) -> None:
+    import logging
+    import threading
+
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.02
+    bot_config.broker.exclusive_target_control = False
+    bot_config.risk.state_file = str(tmp_path / "rm_comp_shut.json")
+
+    sym = "SPY260511C00500000"
+    loop = asyncio.get_running_loop()
+    submit_started = asyncio.Event()
+    submit_release = threading.Event()
+    submitted_coids: list[str] = []
+
+    class _FillDuringDrainTrading:
+        def submit_order(self, req):
+            submitted_coids.append(req.client_order_id)
+            loop.call_soon_threadsafe(submit_started.set)
+            submit_release.wait(timeout=2.0)
+            return SimpleNamespace(
+                id="ord-filled-drain",
+                client_order_id=req.client_order_id,
+                symbol=sym,
+                side=OrderSide.BUY,
+                qty="1",
+                status=OrderStatus.FILLED,
+                filled_qty="1",
+                filled_avg_price="2.00",
+                filled_at=make_et_dt(2026, 5, 11, 10, 0),
+            )
+
+        def get_order_by_id(self, oid):
+            return SimpleNamespace(
+                id=oid,
+                symbol=sym,
+                side=OrderSide.BUY,
+                qty="1",
+                status=OrderStatus.FILLED,
+                filled_qty="1",
+                filled_avg_price="2.00",
+                filled_at=make_et_dt(2026, 5, 11, 10, 0),
+            )
+
+        def get_orders(self, _req=None):
+            return []
+
+        def get_all_positions(self):
+            return [
+                SimpleNamespace(
+                    symbol=sym,
+                    qty="1",
+                    avg_entry_price="2.00",
+                    current_price="2.05",
+                    asset_class=AssetClass.US_OPTION,
+                    underlying_symbol="SPY",
+                )
+            ]
+
+    rm_drain = RiskManager(bot_config.risk, bot_config.session)
+    rm_drain.reset_session(date(2026, 5, 11))
+    exec_drain = OptionsExecutor(
+        bot_config,
+        trading_client=_FillDuringDrainTrading(),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(
+            get_option_latest_quote=lambda _r: {
+                sym: SimpleNamespace(bid_price=1.98, ask_price=2.02, bid_size=10, ask_size=10, timestamp=None)
+            }
+        ),  # type: ignore[arg-type]
+        risk_manager=rm_drain,
+    )
+
+    # Intercept drain_inflight_tasks to release submit_order during drain so it finishes mid-drain
+    orig_drain = exec_drain.drain_inflight_tasks
+
+    async def _release_and_drain(timeout=1.0):
+        submit_release.set()
+        return await orig_drain(timeout=timeout)
+
+    exec_drain.drain_inflight_tasks = _release_and_drain  # type: ignore[method-assign]
+
+    bot_drain = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_drain,
+        executor=exec_drain,
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
+    )
+
+    inflight_buy: list[asyncio.Task[Any]] = []
+
+    class _CancelMidSubmitStream:
+        async def run(self, _ev: asyncio.Event) -> None:
+            t = asyncio.create_task(
+                exec_drain.execute_limit_order(symbol=sym, qty=1, side=OrderSide.BUY)
+            )
+            inflight_buy.append(t)
+            await asyncio.wait_for(submit_started.wait(), timeout=1.0)
+            # Cancel execute_limit_order before submit returns, then trigger shutdown
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+            return None
+
+    bot_drain.data_stream = _CancelMidSubmitStream()  # type: ignore[assignment]
+    bot_drain.config.watchdog_interval_seconds = 10.0
+    await bot_drain.run(asyncio.Event())
+
+    assert len(submitted_coids) == 1
+    assert rm_drain.is_owned_position(sym) is True
+    assert rm_drain.owned_position_qty(sym) == 1
+    assert rm_drain.open_positions[sym].qty == 1
+
+    # 2. Failed reconcile_broker_positions during shutdown reports incomplete cleanup
+    bot_config.risk.state_file = str(tmp_path / "rm_fail_rec.json")
+    rm_fail = RiskManager(bot_config.risk, bot_config.session)
+    rm_fail.reset_session(date(2026, 5, 11))
+
+    class _FailReconcileTrading:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_orders(self, _req=None):
+            return []
+
+        def get_all_positions(self):
+            self.calls += 1
+            if self.calls == 1:
+                return []
+            raise RuntimeError("shutdown positions failure")
+
+    exec_fail = OptionsExecutor(
+        bot_config,
+        trading_client=_FailReconcileTrading(),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+        risk_manager=rm_fail,
+    )
+    bot_fail = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_fail,
+        executor=exec_fail,
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
+    )
+
+    class _ImmediateExitStream:
+        async def run(self, _ev: asyncio.Event) -> None:
+            return None
+
+    bot_fail.data_stream = _ImmediateExitStream()  # type: ignore[assignment]
+    bot_fail.config.watchdog_interval_seconds = 10.0
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="trading_1m"):
+        await bot_fail.run(asyncio.Event())
+    assert any("incomplete broker cleanup" in rec.message for rec in caplog.records)

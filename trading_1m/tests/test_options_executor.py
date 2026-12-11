@@ -10,9 +10,11 @@ from alpaca.common.exceptions import APIError
 from alpaca.trading.enums import AssetClass, ContractType, OrderSide, OrderStatus
 from alpaca.trading.requests import LimitOrderRequest, ReplaceOrderRequest
 
-from trading_1m.models import OptionQuote, OptionSideType
+from trading_1m.models import ManagedPosition, OptionQuote, OptionSideType
 from trading_1m.options_executor import OptionsExecutor, compute_limit_price
 from trading_1m.risk_manager import RiskManager
+
+from conftest import make_et_dt
 
 
 def _make_contract(
@@ -1147,10 +1149,11 @@ async def test_executor_round3_abort_dispatch_cancel_and_ownership(bot_config) -
 
     # 2. Initial quote wait aborted before regular submit (while flatten submit ignores abort flags)
     abort_evt = asyncio.Event()
+    loop = asyncio.get_running_loop()
 
     class _AbortQuoteData:
         def get_option_latest_quote(self, _req):
-            abort_evt.set()
+            loop.call_soon_threadsafe(abort_evt.set)
             return {"SPY260511C00500000": _make_quote(1.98, 2.02)}
 
     tr_pre = _FakeTradingClient([])
@@ -1203,8 +1206,9 @@ async def test_executor_round3_abort_dispatch_cancel_and_ownership(bot_config) -
     assert tr_r429.canceled_ids == ["ord-1"]
 
     # 4. Poll 2 timeout in cancel_and_confirm fails closed (returns [], {}) so flatten won't double-sell
-    bot_config.options.cancel_confirm_timeout_seconds = 0.12
-    bot_config.options.poll_interval_seconds = 0.04
+    bot_config.options.cancel_confirm_timeout_seconds = 0.50
+    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.risk.rate_limit_max_retries = 0
 
     class _FailSecondPollTrading(_FakeTradingClient):
         def __init__(self) -> None:
@@ -1236,6 +1240,7 @@ async def test_executor_round3_abort_dispatch_cancel_and_ownership(bot_config) -
         option_data_client=_FakeOptionDataClient({"SPY260511P00495000": _make_quote(2.00, 2.04)}),
     )
     flat_f2, res_f2 = await exec_f2.flatten_all_positions()
+    assert tr_f2.calls == 3
     assert flat_f2 is False
     assert tr_f2.submitted_orders == []
     assert res_f2 == []
@@ -1287,3 +1292,109 @@ async def test_executor_round3_abort_dispatch_cancel_and_ownership(bot_config) -
     assert tr_own.canceled_ids == []
     assert tr_own.submitted_orders == []
     assert res_own == []
+
+
+@pytest.mark.asyncio
+async def test_accounting_pending_price_allows_residual_flatten_and_shared_account_qty_caps(bot_config, tmp_path) -> None:
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.max_order_replaces = 0
+    bot_config.options.poll_interval_seconds = 0.02
+    bot_config.risk.state_file = str(tmp_path / "exec_round4.json")
+
+    # 1. Terminal pending-price record must NOT block closing a broker-confirmed residual contract
+    rm_res = RiskManager(bot_config.risk, bot_config.session)
+    rm_res.reset_session(date(2026, 5, 11))
+    sym = "SPY260511C00500000"
+    rm_res.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm_res.register_unresolved_order(
+        "pending-price-ord-partial",
+        symbol=sym,
+        side="sell",
+        qty=1,
+        order_id="ord-partial",
+        entry_price=2.00,
+        direction=1,
+        is_exit=True,
+        broker_final=True,
+    )
+    tr_res = _FakeTradingClient([])
+    tr_res.positions = [
+        SimpleNamespace(symbol=sym, qty="1", avg_entry_price="2.00", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")
+    ]
+    tr_res.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.10")
+    ]
+    exec_res = OptionsExecutor(
+        bot_config,
+        trading_client=tr_res,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(2.08, 2.12)}),
+        risk_manager=rm_res,
+    )
+    done = await rm_res.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 30), exec_res)
+    assert len(tr_res.submitted_orders) == 1
+    assert int(tr_res.submitted_orders[0].qty) == 1
+    assert done is False  # pending-price-ord-partial still unresolved -> flattened_today remains False
+    assert rm_res.flattened_today is False
+
+    # 2. exclusive_target_control=False caps flatten close to bot-owned qty on overlapping contracts
+    bot_config.broker.exclusive_target_control = False
+    bot_config.risk.state_file = str(tmp_path / "exec_round4_cap.json")
+    rm_cap = RiskManager(bot_config.risk, bot_config.session)
+    rm_cap.reset_session(date(2026, 5, 11))
+    rm_cap.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    tr_cap = _FakeTradingClient([])
+    tr_cap.positions = [
+        SimpleNamespace(symbol=sym, qty="3", avg_entry_price="2.50", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")
+    ]
+    tr_cap.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.60")
+    ]
+    exec_cap = OptionsExecutor(
+        bot_config,
+        trading_client=tr_cap,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(2.58, 2.62)}),
+        risk_manager=rm_cap,
+    )
+    flat_cap, res_cap = await exec_cap.flatten_all_positions()
+    assert flat_cap is True
+    assert len(tr_cap.submitted_orders) == 1
+    assert int(tr_cap.submitted_orders[0].qty) == 1
+    assert res_cap[0].position_entry_price == pytest.approx(2.00)
+
+    # 3. exclusive_target_control=False refuses automated close when owned_position_qty is unattributed (0)
+    bot_config.risk.state_file = str(tmp_path / "exec_round4_unattr.json")
+    rm_unattr = RiskManager(bot_config.risk, bot_config.session)
+    rm_unattr.reset_session(date(2026, 5, 11))
+    rm_unattr._owned_position_symbols.add("SPY260511P00495000")
+    tr_unattr = _FakeTradingClient([])
+    tr_unattr.positions = [
+        SimpleNamespace(symbol="SPY260511P00495000", qty="2", avg_entry_price="2.00", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")
+    ]
+    exec_unattr = OptionsExecutor(
+        bot_config,
+        trading_client=tr_unattr,
+        option_data_client=_FakeOptionDataClient({"SPY260511P00495000": _make_quote(1.98, 2.02)}),
+        risk_manager=rm_unattr,
+    )
+    flat_unattr, res_unattr = await exec_unattr.flatten_all_positions()
+    assert flat_unattr is False
+    assert tr_unattr.submitted_orders == []
+    assert res_unattr == []

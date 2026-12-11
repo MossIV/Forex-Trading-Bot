@@ -6,9 +6,9 @@ from datetime import date
 
 import pytest
 
-from trading_1m.config import RiskConfig, SessionConfig
+from trading_1m.config import BrokerConfig, RiskConfig, SessionConfig
 from trading_1m.models import ExecutionResult, ManagedPosition, OptionSideType
-from trading_1m.risk_manager import RiskManager
+from trading_1m.risk_manager import RiskManager, build_state_context
 
 from conftest import make_et_dt, utc_dt
 
@@ -518,3 +518,114 @@ async def test_risk_manager_alias_coalescing_broker_dedup_and_untracked_flatten_
     assert done2 is True
     assert rm2.flattened_today is True
     assert rm2.realized_pnl_usd == pytest.approx(50.0)
+
+
+@pytest.mark.asyncio
+async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None:
+    import json
+
+    # 1. Ambiguous/unfilled BUY does not grant permanent ownership once cleared
+    sym = "SPY260511C00500000"
+    rm_buy = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_buy.json")), SessionConfig())
+    rm_buy.reset_session(date(2026, 5, 11))
+    rm_buy.register_unresolved_order("coid-buy-cancel", symbol=sym, side="buy", qty=1, is_exit=False)
+    assert rm_buy.is_owned_position(sym) is True
+    rm_buy.clear_unresolved_order("coid-buy-cancel")
+    assert rm_buy.is_owned_position(sym) is False
+    assert rm_buy.owned_position_qty(sym) == 0
+
+    # 2a. Partial fill with no local ManagedPosition keeps symbol owned & decrements owned_position_qty
+    state_partial = tmp_path / "rm_partial.json"
+    rm_p = RiskManager(RiskConfig(state_file=str(state_partial)), SessionConfig())
+    rm_p.reset_session(date(2026, 5, 11))
+    rm_p.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm_p_reload = RiskManager(RiskConfig(state_file=str(state_partial)), SessionConfig())
+    assert rm_p_reload.open_positions == {}
+    assert rm_p_reload.is_owned_position(sym) is True
+    assert rm_p_reload.owned_position_qty(sym) == 2
+
+    rm_p_reload.record_fill_pnl(
+        sym,
+        filled_qty=1,
+        fill_price=2.50,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 15, 30),
+        is_stop_out=False,
+    )
+    assert rm_p_reload.is_owned_position(sym) is True
+    assert rm_p_reload.owned_position_qty(sym) == 1
+
+    # 2b. Legacy state lacking owned_position_qtys retains ownership on untracked partial flatten fill
+    legacy_path = tmp_path / "rm_legacy.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "session_date": "2026-05-11",
+                "owned_position_symbols": ["SPY260511P00495000"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rm_legacy = RiskManager(RiskConfig(state_file=str(legacy_path)), SessionConfig())
+
+    class _PartialUntrackedFlatten:
+        async def flatten_all_positions(self):
+            return False, [
+                ExecutionResult(
+                    success=False,
+                    symbol="SPY260511P00495000",
+                    side="sell",
+                    requested_qty=2,
+                    filled_qty=1,
+                    avg_fill_price=2.10,
+                    order_id="flat-legacy-1",
+                    status="canceled",
+                    attempts=1,
+                )
+            ]
+
+    flat_done = await rm_legacy.enforce_flatten_if_due(
+        make_et_dt(2026, 5, 11, 15, 30),
+        _PartialUntrackedFlatten(),
+    )
+    assert flat_done is False
+    assert rm_legacy.is_owned_position("SPY260511P00495000") is True
+
+    # 3. Persisted state is isolated by non-secret state_context fingerprint
+    ctx_path = tmp_path / "rm_ctx.json"
+    paper_ctx = build_state_context(BrokerConfig(api_key_id="raw-key-alpha", api_secret_key="sec-alpha", paper=True))
+    live_ctx = build_state_context(BrokerConfig(api_key_id="raw-key-alpha", api_secret_key="sec-alpha", paper=False, allow_live_trading=True))
+    other_acct_ctx = build_state_context(BrokerConfig(api_key_id="raw-key-beta", api_secret_key="sec-beta", paper=True))
+
+    rm_paper = RiskManager(RiskConfig(state_file=str(ctx_path)), SessionConfig(), state_context=paper_ctx)
+    rm_paper.reset_session(date(2026, 5, 11))
+    rm_paper.record_fill_pnl(
+        sym,
+        filled_qty=1,
+        fill_price=7.00,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 11, 0),
+        is_stop_out=False,
+    )
+    assert rm_paper.realized_pnl_usd == pytest.approx(500.0)
+    assert "raw-key-alpha" not in ctx_path.read_text(encoding="utf-8")
+
+    # Switching PAPER->LIVE or switching API key ignores paper gains/flatten flags
+    rm_live = RiskManager(RiskConfig(state_file=str(ctx_path)), SessionConfig(), state_context=live_ctx)
+    assert rm_live.realized_pnl_usd == pytest.approx(0.0)
+    rm_other = RiskManager(RiskConfig(state_file=str(ctx_path)), SessionConfig(), state_context=other_acct_ctx)
+    assert rm_other.realized_pnl_usd == pytest.approx(0.0)
+    # Matching paper context restores state cleanly
+    rm_same = RiskManager(RiskConfig(state_file=str(ctx_path)), SessionConfig(), state_context=paper_ctx)
+    assert rm_same.realized_pnl_usd == pytest.approx(500.0)
