@@ -8,19 +8,19 @@ import math
 import random
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 
 from alpaca.data.live.stock import StockDataStream
 
 from .config import BotConfig
-from .models import BarData, to_et
+from .models import ET_TZ, BarData, to_et
 
 logger = logging.getLogger(__name__)
 
 BarHandler = Callable[[BarData], Awaitable[None]]
 FatalDisconnectCallback = Callable[[str], None]
-DisconnectHook = Callable[[str], Awaitable[bool]]
+DisconnectHook = Callable[..., Awaitable[bool]]
 StreamFactory = Callable[[BotConfig], Any]
 
 
@@ -37,6 +37,7 @@ class ManagedStockDataStream(StockDataStream):
         super().__init__(*args, **kwargs)
         self._on_internal_disconnect = on_internal_disconnect
         self._auth_timeout_seconds = auth_timeout_seconds
+        self._last_disconnect_was_stale = False
 
     def set_disconnect_handler(self, handler: DisconnectHook) -> None:
         """Attach an async disconnect callback invoked on SDK-managed reconnects."""
@@ -45,13 +46,30 @@ class ManagedStockDataStream(StockDataStream):
     async def _auth(self) -> None:
         await asyncio.wait_for(super()._auth(), timeout=self._auth_timeout_seconds)
 
+    async def _consume(self, run: Any = None) -> bool:
+        self._last_disconnect_was_stale = False
+        stale = await super()._consume(run)
+        self._last_disconnect_was_stale = bool(stale)
+        return stale
+
     async def _wait_before_reconnect(self, retries: int, run: Any) -> None:
         if getattr(run, "stopping", False):
             return
+        was_stale = self._last_disconnect_was_stale
+        self._last_disconnect_was_stale = False
         if self._on_internal_disconnect is not None:
-            should_continue = await self._on_internal_disconnect(
-                f"StockDataStream SDK reconnect (attempt={retries})"
+            reason = (
+                f"StockDataStream data inactivity timeout (attempt={retries})"
+                if was_stale
+                else f"StockDataStream SDK reconnect (attempt={retries})"
             )
+            try:
+                should_continue = await self._on_internal_disconnect(
+                    reason,
+                    is_data_timeout=was_stale,
+                )
+            except TypeError:
+                should_continue = await self._on_internal_disconnect(reason)
             if not should_continue:
                 self.stop()
             return
@@ -78,12 +96,14 @@ class MarketDataStream:
         *,
         on_fatal_disconnect: FatalDisconnectCallback | None = None,
         stream_factory: StreamFactory | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
         self.symbol = config.broker.symbol
         self.on_bar = on_bar
         self.on_fatal_disconnect = on_fatal_disconnect
         self._stream_factory = stream_factory or _default_stream_factory
+        self._clock = clock or (lambda: datetime.now(ET_TZ))
 
         self._window: deque[BarData] = deque(maxlen=config.session.rolling_window_size)
         self._session_date: date | None = None
@@ -92,6 +112,15 @@ class MarketDataStream:
         self._consecutive_failures: int = 0
         self._fatal_triggered: bool = False
         self._active_stream: Any | None = None
+
+    def _is_market_active(self, now_et: datetime) -> bool:
+        ts_et = to_et(now_et)
+        if ts_et.weekday() >= 5:
+            return False
+        t = ts_et.timetz().replace(tzinfo=None)
+        if self.config.session.include_extended_hours:
+            return time(4, 0) <= t < time(20, 0)
+        return self.config.session.market_open <= t < self.config.session.market_close
 
     @property
     def bars(self) -> list[BarData]:
@@ -214,10 +243,25 @@ class MarketDataStream:
         self,
         reason: str,
         shutdown_event: asyncio.Event,
+        *,
+        is_data_timeout: bool = False,
     ) -> bool:
         """Record an SDK-handled disconnect, apply backoff, and enforce max_consecutive_failures."""
         if shutdown_event.is_set():
             return False
+
+        if is_data_timeout and not self._is_market_active(self._clock()):
+            delay = self.compute_backoff_delay(1)
+            logger.info(
+                "%s occurred while market is closed; resetting stream without counting fatal failure (backoff %.2fs).",
+                reason,
+                delay,
+            )
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
+                return False
+            except asyncio.TimeoutError:
+                return not shutdown_event.is_set()
 
         rc = self.config.reconnect
         self._consecutive_failures += 1
@@ -288,7 +332,13 @@ class MarketDataStream:
                 self._active_stream = stream
                 set_handler = getattr(stream, "set_disconnect_handler", None)
                 if callable(set_handler):
-                    set_handler(lambda reason: self._handle_internal_disconnect(reason, shutdown_event))
+                    set_handler(
+                        lambda reason, is_data_timeout=False: self._handle_internal_disconnect(
+                            reason,
+                            shutdown_event,
+                            is_data_timeout=is_data_timeout,
+                        )
+                    )
 
                 stream.subscribe_bars(self.handle_raw_bar, self.symbol)
 

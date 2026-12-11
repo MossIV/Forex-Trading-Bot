@@ -229,6 +229,7 @@ class ExecutionResult:
     reason: str = ""
     unresolved: bool = False
     filled_at: datetime | None = None
+    order_chain: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.filled_at is not None:
