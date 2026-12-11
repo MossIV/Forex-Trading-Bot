@@ -41,14 +41,21 @@ def test_config_live_trading_guard_and_secret_masking(tmp_path, monkeypatch) -> 
     )
     monkeypatch.setenv("APCA_API_KEY_ID", "env-override-key")
     monkeypatch.delenv("APCA_API_SECRET_KEY", raising=False)
+    for var in ("DATA_FEED", "MAX_DAILY_LOSS_USD", "RISK_STATE_FILE", "LOG_FILE", "PAPER", "ALLOW_LIVE_TRADING"):
+        monkeypatch.delenv(var, raising=False)
 
     loaded = load_config(env_file, require_credentials=True)
     assert loaded.broker.api_key_id.get_secret_value() == "env-override-key"
     assert loaded.broker.api_secret_key.get_secret_value() == "file-secret"
     assert loaded.broker.data_feed is DataFeedChoice.SIP
     assert loaded.risk.max_daily_loss_usd == pytest.approx(450.0)
-    assert loaded.risk.state_file is not None and "trading_1m" in loaded.risk.state_file
-    assert "trading_1m" in loaded.logging.log_file
+    assert loaded.risk.state_file == str(tmp_path / "state" / "risk_state.json")
+    assert loaded.logging.log_file == str(tmp_path / "logs" / "trading_1m.log")
+
+    # Without env_file, defaults resolve inside trading_1m/ package directory regardless of CWD
+    default_cfg = load_config(None, require_credentials=False)
+    assert default_cfg.risk.state_file is not None and "trading_1m" in default_cfg.risk.state_file
+    assert "trading_1m" in default_cfg.logging.log_file
 
 
 @pytest.mark.asyncio
@@ -137,16 +144,19 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
             await shutdown_event.wait()
 
     setup_logging(bot_config.logging)
+    current_clock = [make_et_dt(2026, 5, 11, 9, 30)]
     bot = TradingBot(
         bot_config,
         dry_run=False,
         risk_manager=rm,
         executor=executor,
         data_stream=_NoopStream(),  # type: ignore[arg-type]
+        clock=lambda: current_clock[0],
     )
 
     # 1. Warmup 5 bars below VWAP (with realistic dispersion so 2-sigma band is meaningful)
     for i in range(5):
+        current_clock[0] = make_et_dt(2026, 5, 11, 9, 30 + i, 59)
         await bot.handle_bar(
             make_bar(
                 make_et_dt(2026, 5, 11, 9, 30 + i),
@@ -161,6 +171,7 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
     assert len(rm.open_positions) == 0
 
     # 2. Bar 6: VWAP reclaim with 2.0x RVOL -> BUY_CALL entry
+    current_clock[0] = make_et_dt(2026, 5, 11, 9, 36, 1)
     await bot.handle_bar(
         make_bar(
             make_et_dt(2026, 5, 11, 9, 35),
@@ -181,6 +192,7 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
     # 3. Option quote rallies +30% -> next bar triggers option take-profit EXIT
     opt_data.bid = 2.58
     opt_data.ask = 2.62
+    current_clock[0] = make_et_dt(2026, 5, 11, 9, 37, 1)
     await bot.handle_bar(
         make_bar(
             make_et_dt(2026, 5, 11, 9, 36),
@@ -198,7 +210,7 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
     # 4. Watchdog tick at 15:30 ET triggers flatten even with no incoming bar
     await bot.watchdog_tick(now_et=make_et_dt(2026, 5, 11, 15, 30))
     assert rm.flattened_today is True
-    assert trading.cancel_all_calls == 1
+    assert trading.cancel_all_calls == 0
 
 
 @pytest.mark.asyncio
@@ -208,12 +220,20 @@ async def test_trading_bot_run_graceful_shutdown_cancels_orders(bot_config) -> N
     class _MockTrading:
         def __init__(self) -> None:
             self.cancel_all_calls = 0
+            self.canceled_ids = []
+            self.open_polls = 0
 
         def cancel_orders(self):
             self.cancel_all_calls += 1
             return []
 
+        def cancel_order_by_id(self, oid: str):
+            self.canceled_ids.append(oid)
+
         def get_orders(self, _req=None):
+            self.open_polls += 1
+            if self.open_polls == 1:
+                return [SimpleNamespace(id="opt-shut-1", symbol="SPY260511C00500000", asset_class="us_option")]
             return []
 
         def get_all_positions(self):
@@ -255,7 +275,8 @@ async def test_trading_bot_run_graceful_shutdown_cancels_orders(bot_config) -> N
 
     await asyncio.gather(bot.run(shutdown), stop_soon())
     assert stream.stopped is True
-    assert trading.cancel_all_calls == 1
+    assert trading.canceled_ids == ["opt-shut-1"]
+    assert trading.cancel_all_calls == 0
 
 
 @pytest.mark.asyncio
@@ -352,16 +373,19 @@ async def test_1530_flatten_runs_before_contract_discovery_and_without_429_block
         def __init__(self) -> None:
             self.contract_calls = 0
             self.cancel_calls = 0
+            self.open_polls = 0
 
         def get_option_contracts(self, _req):
             self.contract_calls += 1
             return SimpleNamespace(option_contracts=[], next_page_token=None)
 
-        def cancel_orders(self):
+        def cancel_order_by_id(self, _oid: str):
             self.cancel_calls += 1
-            return []
 
         def get_orders(self, _req=None):
+            self.open_polls += 1
+            if self.open_polls == 1:
+                return [SimpleNamespace(id="opt-1530", symbol="SPY260511C00500000", asset_class="us_option")]
             return []
 
         def get_all_positions(self):
@@ -375,7 +399,13 @@ async def test_1530_flatten_runs_before_contract_discovery_and_without_429_block
         option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
         risk_manager=rm,
     )
-    bot = TradingBot(bot_config, dry_run=False, risk_manager=rm, executor=executor)
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=executor,
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 30, 1),
+    )
 
     await bot.handle_bar(make_bar(make_et_dt(2026, 5, 11, 15, 30), close=500.0))
     assert rm.flattened_today is True
@@ -503,7 +533,13 @@ async def test_kill_switch_still_allows_exits_and_unrealized_daily_loss_exits_po
         option_data_client=_QuoteData(1.38, 1.42),  # type: ignore[arg-type]
         risk_manager=rm,
     )
-    bot = TradingBot(bot_config, dry_run=False, risk_manager=rm, executor=executor)
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=executor,
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 5),
+    )
     await bot.handle_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=500.0))
 
     assert len(trading.orders) == 1
@@ -671,12 +707,21 @@ async def test_multi_position_exits_and_mid_entry_cancellation_on_shutdown(bot_c
         option_data_client=_MultiQuoteData(),  # type: ignore[arg-type]
         risk_manager=rm,
     )
-    bot_multi = TradingBot(bot_config, dry_run=False, risk_manager=rm, executor=exec_multi)
+    bot_multi = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=exec_multi,
+        clock=lambda: make_et_dt(2026, 5, 11, 9, 45),
+    )
     await bot_multi.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 45), close=500.0))
     assert [r.symbol for r in trading_multi.submitted] == ["SPY260511C00500000"]
     assert list(rm.open_positions.keys()) == ["SPY260511P00495000"]
 
-    # Part B: Task cancelled mid-execute_limit_order still reconciles filled position on shutdown
+    # Part B: Task cancelled mid-execute_limit_order (synchronized via polling_started event)
+    loop = asyncio.get_running_loop()
+    polling_started = asyncio.Event()
+
     class _SlowFillTrading:
         def __init__(self) -> None:
             self.filled_at_broker = False
@@ -686,6 +731,7 @@ async def test_multi_position_exits_and_mid_entry_cancellation_on_shutdown(bot_c
             return SimpleNamespace(id="ord-inflight", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None)
 
         def get_order_by_id(self, oid: str):
+            loop.call_soon_threadsafe(polling_started.set)
             return SimpleNamespace(id=oid, status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None)
 
         def cancel_orders(self):
@@ -740,7 +786,157 @@ async def test_multi_position_exits_and_mid_entry_cancellation_on_shutdown(bot_c
     bot_int.config.options.order_timeout_seconds = 5.0
 
     run_task = asyncio.create_task(bot_int.run(asyncio.Event()))
-    await asyncio.sleep(0.03)
+    await asyncio.wait_for(polling_started.wait(), timeout=2.0)
     run_task.cancel()
     await run_task
     assert "SPY260511C00501000" in rm_int.open_positions
+
+
+@pytest.mark.asyncio
+async def test_live_clock_cutoff_filled_at_merge_dry_run_isolation_and_fatal_stream(bot_config, tmp_path) -> None:
+    bot_config.indicators.rvol_window = 5
+    bot_config.indicators.rvol_min_periods = 5
+    bot_config.strategy.min_bars_since_open = 5
+    bot_config.strategy.rvol_threshold = 1.5
+    bot_config.risk.max_concurrent_positions = 2
+    bot_config.risk.state_file = str(tmp_path / "live_state.json")
+
+    # 1. Dry-run at 15:30 ET must NOT write flattened_today to the live state file
+    bot_dry = TradingBot(bot_config, dry_run=True, clock=lambda: make_et_dt(2026, 5, 11, 15, 30))
+    await bot_dry.watchdog_tick(now_et=make_et_dt(2026, 5, 11, 15, 30))
+    assert bot_dry.risk_manager.flattened_today is True
+    assert not (tmp_path / "live_state.json").exists()
+
+    # 2. Live clock >= 15:15 ET blocks 15:14 bar entry cutoff
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(date(2026, 5, 11))
+    bot_cutoff = TradingBot(
+        bot_config,
+        dry_run=True,
+        risk_manager=rm,
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 15, 5),
+    )
+    for i in range(5):
+        await bot_cutoff.handle_bar(
+            make_bar(
+                make_et_dt(2026, 5, 11, 15, 9 + i),
+                open_=499.4,
+                high=499.7,
+                low=499.2,
+                close=499.5,
+                volume=1000.0,
+                vwap=500.0 + (0.4 if i % 2 == 0 else -0.4),
+            )
+        )
+    await bot_cutoff.handle_bar(
+        make_bar(
+            make_et_dt(2026, 5, 11, 15, 14),
+            open_=499.6,
+            high=500.8,
+            low=499.5,
+            close=500.6,
+            volume=2500.0,
+            vwap=500.1,
+        )
+    )
+    assert len(rm.open_positions) == 0
+
+    # 3. Spot moving outside cached strike window refreshes contract cache; broker filled_at sets entry_time;
+    #    second entry in same contract merges qty & weighted-average basis rather than overwriting.
+    fill_t1 = make_et_dt(2026, 5, 11, 9, 36, 12)
+    fill_t2 = make_et_dt(2026, 5, 11, 9, 38, 15)
+
+    class _ContractRefreshTrading:
+        def __init__(self) -> None:
+            self.contract_queries = 0
+            self.orders = []
+
+        def get_option_contracts(self, _req):
+            self.contract_queries += 1
+            strike = 500.0 if self.contract_queries == 1 else 520.0
+            return SimpleNamespace(
+                option_contracts=[
+                    SimpleNamespace(
+                        symbol="SPY260511C00500000",
+                        underlying_symbol="SPY",
+                        type=ContractType.CALL,
+                        strike_price=strike,
+                        expiration_date=date(2026, 5, 11),
+                        open_interest="2000",
+                        tradable=True,
+                    )
+                ],
+                next_page_token=None,
+            )
+
+        def submit_order(self, req):
+            self.orders.append(req)
+            oid = f"ord-{len(self.orders)}"
+            ft = fill_t1 if len(self.orders) == 1 else fill_t2
+            px = "2.00" if len(self.orders) == 1 else "2.20"
+            return SimpleNamespace(id=oid, status=OrderStatus.FILLED, filled_qty="2", filled_avg_price=px, filled_at=ft)
+
+        def get_order_by_id(self, oid: str):
+            idx = int(oid.split("-")[1]) - 1
+            ft = fill_t1 if idx == 0 else fill_t2
+            px = "2.00" if idx == 0 else "2.20"
+            return SimpleNamespace(id=oid, status=OrderStatus.FILLED, filled_qty="2", filled_avg_price=px, filled_at=ft)
+
+    class _QuoteData:
+        def get_option_latest_quote(self, req):
+            return {
+                sym: SimpleNamespace(bid_price=1.98, ask_price=2.02, bid_size=10, ask_size=10, timestamp=None)
+                for sym in req.symbol_or_symbols
+            }
+
+    tr = _ContractRefreshTrading()
+    rm_merge = RiskManager(bot_config.risk, bot_config.session)
+    exec_merge = OptionsExecutor(
+        bot_config,
+        trading_client=tr,  # type: ignore[arg-type]
+        option_data_client=_QuoteData(),  # type: ignore[arg-type]
+        risk_manager=rm_merge,
+    )
+    bot_merge = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_merge,
+        executor=exec_merge,
+        clock=lambda: make_et_dt(2026, 5, 11, 9, 36),
+    )
+    await exec_merge.refresh_contract_cache(date(2026, 5, 11), 500.0)
+    assert exec_merge.cache_covers_spot(date(2026, 5, 11), 500.0) is True
+    assert exec_merge.cache_covers_spot(date(2026, 5, 11), 520.0) is False  # outside 500 +/- 3%
+
+    await bot_merge._handle_entry(
+        OptionSideType.CALL,
+        make_bar(make_et_dt(2026, 5, 11, 9, 35), close=500.0),
+        "first entry",
+    )
+    await bot_merge._handle_entry(
+        OptionSideType.CALL,
+        make_bar(make_et_dt(2026, 5, 11, 9, 37), close=520.0),
+        "second entry",
+    )
+    assert tr.contract_queries == 2
+    pos_merged = rm_merge.open_positions["SPY260511C00500000"]
+    assert pos_merged.qty == 4
+    assert pos_merged.entry_price == pytest.approx(2.10)
+    assert pos_merged.entry_time == fill_t1
+
+    # 4. Fatal stream failure cancels watchdog and surfaces RuntimeError to caller
+    class _FatalStream:
+        _fatal_triggered = True
+
+        async def run(self, _shutdown_event: asyncio.Event) -> None:
+            return None
+
+    bot_fatal = TradingBot(
+        bot_config,
+        dry_run=True,
+        data_stream=_FatalStream(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
+    )
+    bot_fatal.config.watchdog_interval_seconds = 10.0
+    with pytest.raises(RuntimeError, match="max consecutive failures"):
+        await asyncio.wait_for(bot_fatal.run(asyncio.Event()), timeout=2.0)

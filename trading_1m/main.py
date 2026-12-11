@@ -112,10 +112,19 @@ class TradingBot:
             session_config=config.session,
         )
         self.strategy = strategy or VwapReclaimRejectionStrategy(config.strategy)
-        self.risk_manager = risk_manager or RiskManager(
-            risk_config=config.risk,
-            session_config=config.session,
-        )
+        if risk_manager is not None:
+            self.risk_manager = risk_manager
+        elif dry_run:
+            # Keep dry-run state strictly isolated from live/paper persistent state files.
+            self.risk_manager = RiskManager(
+                risk_config=config.risk.model_copy(update={"state_file": None}),
+                session_config=config.session,
+            )
+        else:
+            self.risk_manager = RiskManager(
+                risk_config=config.risk,
+                session_config=config.session,
+            )
         self.executor = executor or OptionsExecutor(
             config,
             risk_manager=self.risk_manager,
@@ -149,13 +158,13 @@ class TradingBot:
             self.strategy.on_session_reset(session_date)
 
     async def _ensure_contract_cache(self, bar: BarData) -> None:
-        """Warm the daily option contract cache outside _bar_lock so flatten is never blocked."""
-        if self.dry_run or self._last_cached_date == bar.session_date:
+        """Warm/refresh the daily option contract cache outside _bar_lock so flatten is never blocked."""
+        if self.dry_run or self.executor.cache_covers_spot(bar.session_date, bar.close):
             return
         if self.risk_manager.should_flatten(bar.timestamp) or self.risk_manager.flattened_today:
             return
         async with self._cache_lock:
-            if self._last_cached_date == bar.session_date:
+            if self.executor.cache_covers_spot(bar.session_date, bar.close):
                 return
             if self.risk_manager.should_flatten(bar.timestamp) or self.risk_manager.flattened_today:
                 return
@@ -248,39 +257,75 @@ class TradingBot:
         ts_et = to_et(now_et or self._clock())
 
         try:
-            reconciled_orders = await self.executor.reconcile_unresolved_orders()
-            for res in reconciled_orders:
-                if res.filled_qty <= 0:
+            reconciled_orders = await self.executor.reconcile_unresolved_orders(now_et=ts_et)
+            for key, res, info in reconciled_orders:
+                if res is None:
+                    self.risk_manager.clear_unresolved_order(key)
                     continue
-                fill_price = res.avg_fill_price or 0.0
-                if (
-                    res.side.lower() == "buy"
-                    and res.symbol not in self.risk_manager.open_positions
-                    and await self.executor.is_target_option_position_async(
-                        SimpleNamespace(symbol=res.symbol, asset_class="us_option")
-                    )
-                ):
-                    entry_time = self.risk_manager.get_persisted_entry_time(res.symbol) or ts_et
-                    self.risk_manager.record_position_opened(
-                        ManagedPosition(
-                            symbol=res.symbol,
-                            underlying_symbol=self.config.broker.symbol,
-                            contract_type=self._infer_option_side(res.symbol),
-                            qty=res.filled_qty,
-                            entry_price=fill_price,
-                            entry_time=entry_time,
-                            current_price=fill_price,
-                            entry_order_id=res.order_id,
+                if res.filled_qty <= 0:
+                    self.risk_manager.clear_unresolved_order(key)
+                    continue
+
+                if res.side.lower() == "buy":
+                    if res.avg_fill_price is None:
+                        logger.warning(
+                            "Reconciled BUY %s x%d missing avg_fill_price; retaining unresolved record.",
+                            res.symbol,
+                            res.filled_qty,
                         )
-                    )
-                elif res.side.lower() == "sell" and res.symbol in self.risk_manager.open_positions:
-                    self.risk_manager.record_partial_exit(
-                        res.symbol,
-                        filled_qty=res.filled_qty,
-                        exit_price=fill_price,
-                        exit_time=ts_et,
-                        is_stop_out=False,
-                    )
+                        continue
+                    if await self.executor.is_target_option_position_async(
+                        SimpleNamespace(symbol=res.symbol, asset_class="us_option")
+                    ):
+                        entry_time = (
+                            res.filled_at
+                            or self.risk_manager.get_persisted_entry_time(res.symbol)
+                            or ts_et
+                        )
+                        self.risk_manager.record_or_merge_position(
+                            ManagedPosition(
+                                symbol=res.symbol,
+                                underlying_symbol=self.config.broker.symbol,
+                                contract_type=self._infer_option_side(res.symbol),
+                                qty=res.filled_qty,
+                                entry_price=res.avg_fill_price,
+                                entry_time=entry_time,
+                                current_price=res.avg_fill_price,
+                                entry_order_id=res.order_id,
+                            )
+                        )
+                    self.risk_manager.clear_unresolved_order(key)
+                elif res.side.lower() == "sell":
+                    if res.avg_fill_price is None:
+                        logger.warning(
+                            "Reconciled SELL %s x%d missing avg_fill_price; retaining unresolved record.",
+                            res.symbol,
+                            res.filled_qty,
+                        )
+                        continue
+                    tracked = self.risk_manager.open_positions.get(res.symbol)
+                    basis_entry = info.get("entry_price")
+                    if basis_entry is None and tracked is not None:
+                        basis_entry = tracked.entry_price
+                    if basis_entry is not None:
+                        direction = int(info.get("direction", tracked.direction if tracked else 1))
+                        is_stop_out = bool(info.get("is_stop_out", False))
+                        self.risk_manager.record_fill_pnl(
+                            res.symbol,
+                            filled_qty=res.filled_qty,
+                            fill_price=res.avg_fill_price,
+                            entry_price=float(basis_entry),
+                            direction=direction,
+                            exit_time=res.filled_at or ts_et,
+                            is_stop_out=is_stop_out,
+                        )
+                    else:
+                        logger.warning(
+                            "Reconciled SELL %s x%d has no persisted entry basis; clearing without PnL.",
+                            res.symbol,
+                            res.filled_qty,
+                        )
+                    self.risk_manager.clear_unresolved_order(key)
 
             positions = await self.executor._call_with_retry(
                 "get_all_positions",
@@ -295,9 +340,13 @@ class TradingBot:
                     continue
                 sym = str(pos.symbol)
                 broker_symbols.add(sym)
+                direction = 1 if qty_raw > 0 else -1
                 entry_px = float(str(getattr(pos, "avg_entry_price", 0.0) or 0.0))
                 curr_px_raw = getattr(pos, "current_price", None)
                 curr_px = float(str(curr_px_raw)) if curr_px_raw is not None else entry_px
+
+                if self.risk_manager.flattened_today:
+                    self.risk_manager.invalidate_flatten_for_live_exposure()
 
                 if sym not in self.risk_manager.open_positions:
                     restored_entry = self.risk_manager.get_persisted_entry_time(sym) or ts_et
@@ -310,17 +359,22 @@ class TradingBot:
                             entry_price=entry_px,
                             entry_time=restored_entry,
                             current_price=curr_px,
+                            direction=direction,
                         )
                     )
                     logger.warning(
-                        "Reconciled existing broker option position %s x%d @ %.2f into RiskManager.",
+                        "Reconciled existing broker option position %s x%d (dir=%+d) @ %.2f into RiskManager.",
                         sym,
                         abs(qty_raw),
+                        direction,
                         entry_px,
                     )
                 else:
                     tracked = self.risk_manager.open_positions[sym]
                     tracked.qty = abs(qty_raw)
+                    tracked.direction = direction
+                    if entry_px > 0.0:
+                        tracked.entry_price = entry_px
                     tracked.current_price = curr_px
 
             for local_sym in list(self.risk_manager.open_positions.keys()):
@@ -371,11 +425,27 @@ class TradingBot:
             )
             return
 
+        exit_side = OrderSide.SELL if position.direction > 0 else OrderSide.BUY
+        if not self.dry_run and self.risk_manager.has_unresolved_order_for_symbol(
+            position.symbol,
+            side=exit_side.value,
+        ):
+            logger.warning(
+                "Skipping duplicate %s exit for %s while an earlier exit order is unresolved.",
+                exit_side.value,
+                position.symbol,
+            )
+            return
+
         res = await self.executor.execute_limit_order(
             symbol=position.symbol,
             qty=position.qty,
-            side=OrderSide.SELL,
+            side=exit_side,
             urgent=is_stop_out,
+            should_abort=lambda: self.risk_manager.should_flatten(to_et(self._clock())),
+            is_stop_out=is_stop_out,
+            position_entry_price=position.entry_price,
+            position_direction=position.direction,
         )
         if res.unresolved:
             logger.error(
@@ -387,12 +457,32 @@ class TradingBot:
             return
 
         if res.filled_qty > 0:
-            fill_price = res.avg_fill_price if res.avg_fill_price is not None else position.mark_price
+            if res.avg_fill_price is None:
+                order_key = f"pending-price-{res.order_id or position.symbol}"
+                self.risk_manager.register_unresolved_order(
+                    order_key,
+                    symbol=position.symbol,
+                    side=exit_side.value,
+                    qty=res.filled_qty,
+                    order_id=res.order_id,
+                    is_stop_out=is_stop_out,
+                    entry_price=position.entry_price,
+                    direction=position.direction,
+                )
+                logger.warning(
+                    "EXIT fill %s x%d missing avg_fill_price; holding pending for broker accounting.",
+                    position.symbol,
+                    res.filled_qty,
+                )
+                return
+
+            fill_price = res.avg_fill_price
+            actual_exit_time = res.filled_at or exit_time
             if res.filled_qty >= position.qty:
                 realized = self.risk_manager.record_position_closed(
                     position.symbol,
                     exit_price=fill_price,
-                    exit_time=exit_time,
+                    exit_time=actual_exit_time,
                     is_stop_out=is_stop_out,
                 )
                 logger.info(
@@ -408,7 +498,7 @@ class TradingBot:
                     position.symbol,
                     filled_qty=res.filled_qty,
                     exit_price=fill_price,
-                    exit_time=exit_time,
+                    exit_time=actual_exit_time,
                     is_stop_out=is_stop_out,
                 )
                 logger.warning(
@@ -424,28 +514,33 @@ class TradingBot:
             logger.error("EXIT order failed for %s (%s): %s", position.symbol, res.status, res.reason)
 
     async def _handle_entry(self, side_type: OptionSideType, bar: BarData, reason: str) -> None:
-        # Pre-flight risk check avoids unnecessary option chain/quote API calls when gated.
-        pre_ok, _, pre_reason = self.risk_manager.check_entry_allowed(bar.timestamp, 0.01)
+        # Check entry cutoff & risk gates against the live evaluation clock, not bar start time.
+        pre_now = to_et(self._clock())
+        pre_ok, _, pre_reason = self.risk_manager.check_entry_allowed(pre_now, 0.01)
         if not pre_ok:
             logger.info("Entry blocked by RiskManager (%s): %s", side_type.value, pre_reason)
             return
 
         if self.dry_run:
             est_price = 1.50
-            allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(bar.timestamp, est_price)
+            allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(
+                to_et(self._clock()),
+                est_price,
+            )
             if not allowed:
                 logger.info("[DRY-RUN] Entry blocked (%s): %s", side_type.value, risk_reason)
                 return
             sim_symbol = f"{bar.symbol}{bar.session_date:%y%m%d}{'C' if side_type == OptionSideType.CALL else 'P'}{int(round(bar.close * 1000)):08d}"
-            self.risk_manager.record_position_opened(
+            self.risk_manager.record_or_merge_position(
                 ManagedPosition(
                     symbol=sim_symbol,
                     underlying_symbol=bar.symbol,
                     contract_type=side_type,
                     qty=qty,
                     entry_price=est_price,
-                    entry_time=bar.timestamp,
+                    entry_time=to_et(self._clock()),
                     current_price=est_price,
+                    signal_timestamp=bar.timestamp,
                 )
             )
             logger.info("[DRY-RUN] BUY_%s %s x%d @ %.2f | %s", side_type.value, sim_symbol, qty, est_price, reason)
@@ -463,7 +558,8 @@ class TradingBot:
             self.config.options.slippage_offset,
             tick_size=self.config.options.option_tick_size,
         )
-        allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(bar.timestamp, limit_price)
+        post_now = to_et(self._clock())
+        allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(post_now, limit_price)
         if not allowed:
             logger.info("Entry blocked by RiskManager (%s): %s", candidate.symbol, risk_reason)
             return
@@ -474,19 +570,22 @@ class TradingBot:
             side=OrderSide.BUY,
             initial_quote=quote,
             max_notional_usd=self.config.risk.max_position_size_usd,
+            should_abort=lambda: self.risk_manager.should_flatten(to_et(self._clock())),
         )
         if res.filled_qty > 0:
             fill_price = res.avg_fill_price if res.avg_fill_price is not None else limit_price
-            self.risk_manager.record_position_opened(
+            fill_time = res.filled_at or to_et(self._clock())
+            self.risk_manager.record_or_merge_position(
                 ManagedPosition(
                     symbol=candidate.symbol,
                     underlying_symbol=bar.symbol,
                     contract_type=side_type,
                     qty=res.filled_qty,
                     entry_price=fill_price,
-                    entry_time=bar.timestamp,
+                    entry_time=fill_time,
                     current_price=fill_price,
                     entry_order_id=res.order_id,
+                    signal_timestamp=bar.timestamp,
                 )
             )
             logger.info(
@@ -514,15 +613,17 @@ class TradingBot:
             )
 
     async def handle_bar(self, bar: BarData) -> None:
-        """Process one incoming 1m bar through flatten guard, indicators, strategy, and execution."""
+        """Process one incoming 1m bar: flatten guard, indicators, risk exits, cache, entries."""
         need_cache_warm = False
         async with self._bar_lock:
             self._sync_session_state(bar.session_date)
+            now_et = to_et(self._clock())
 
             # Enforce mandatory 15:30 ET flatten BEFORE any optional contract discovery.
-            if self.risk_manager.should_flatten(bar.timestamp):
+            flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
+            if self.risk_manager.should_flatten(flatten_ts):
                 await self.risk_manager.enforce_flatten_if_due(
-                    bar.timestamp,
+                    flatten_ts,
                     self.executor,
                     dry_run=self.dry_run,
                 )
@@ -530,9 +631,7 @@ class TradingBot:
                 return
 
             snapshot = self.indicators.update(bar)
-            if snapshot is None:
-                return
-            if self.risk_manager.flattened_today:
+            if snapshot is None or self.risk_manager.flattened_today:
                 return
 
             has_open = bool(self.risk_manager.open_positions)
@@ -542,29 +641,7 @@ class TradingBot:
             for pos in list(self.risk_manager.open_positions.values()):
                 await self._refresh_position_mark(pos)
 
-            if (
-                not self.dry_run
-                and not self.risk_manager.kill_switch_active
-                and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
-                and self._last_cached_date != bar.session_date
-            ):
-                need_cache_warm = True
-
-        # Warm daily contract cache outside _bar_lock so watchdog 15:30 ET flatten is never blocked.
-        if need_cache_warm:
-            await self._ensure_contract_cache(bar)
-
-        async with self._bar_lock:
-            if self.risk_manager.should_flatten(bar.timestamp):
-                await self.risk_manager.enforce_flatten_if_due(
-                    bar.timestamp,
-                    self.executor,
-                    dry_run=self.dry_run,
-                )
-                return
-            if self.risk_manager.flattened_today:
-                return
-
+            # Evaluate daily-loss and strategy exits BEFORE any optional contract discovery.
             if self.risk_manager.open_positions and self.risk_manager.check_daily_loss_breached():
                 for pos in list(self.risk_manager.open_positions.values()):
                     await self._handle_exit(
@@ -575,9 +652,8 @@ class TradingBot:
                     )
                 return
 
-            # Always evaluate exits for all open positions, even if kill switch is active.
             for pos in list(self.risk_manager.open_positions.values()):
-                sig = self.strategy.evaluate(snapshot, pos)
+                sig = self.strategy.evaluate(snapshot, pos, now_et=now_et)
                 logger.debug(
                     "BAR %s pos=%s close=%.2f vwap=%.2f signal=%s (%s)",
                     bar.timestamp.strftime("%H:%M"),
@@ -592,11 +668,34 @@ class TradingBot:
                     await self._handle_exit(pos, bar.timestamp, sig.reason, is_stop_out)
 
             if (
+                not self.dry_run
+                and not self.risk_manager.kill_switch_active
+                and not self.risk_manager.flattened_today
+                and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
+                and not self.executor.cache_covers_spot(bar.session_date, bar.close)
+            ):
+                need_cache_warm = True
+
+        # Warm/refresh contract cache outside _bar_lock so watchdog 15:30 ET flatten is never blocked.
+        if need_cache_warm:
+            await self._ensure_contract_cache(bar)
+
+        async with self._bar_lock:
+            now_et = to_et(self._clock())
+            flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
+            if self.risk_manager.should_flatten(flatten_ts):
+                await self.risk_manager.enforce_flatten_if_due(
+                    flatten_ts,
+                    self.executor,
+                    dry_run=self.dry_run,
+                )
+                return
+            if (
                 not self.risk_manager.kill_switch_active
                 and not self.risk_manager.flattened_today
                 and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
             ):
-                sig = self.strategy.evaluate(snapshot, None)
+                sig = self.strategy.evaluate(snapshot, None, now_et=now_et)
                 logger.debug(
                     "BAR %s close=%.2f vwap=%.2f rvol=%s signal=%s (%s)",
                     bar.timestamp.strftime("%H:%M"),
@@ -612,18 +711,19 @@ class TradingBot:
                     await self._handle_entry(OptionSideType.PUT, bar, sig.reason)
 
     async def watchdog_tick(self, now_et: datetime | None = None) -> None:
-        """Single watchdog check enforcing 15:30 ET flatten and unresolved order reconciliation."""
+        """Single watchdog check giving 15:30 ET flatten strict priority over reconciliation."""
         ts_et = to_et(now_et or self._clock())
         async with self._bar_lock:
             self._sync_session_state(ts_et.date())
-            if not self.dry_run and self.risk_manager.has_unresolved_orders:
-                await self.reconcile_broker_positions(now_et=ts_et)
             if self.risk_manager.should_flatten(ts_et):
                 await self.risk_manager.enforce_flatten_if_due(
                     ts_et,
                     self.executor,
                     dry_run=self.dry_run,
                 )
+                return
+            if not self.dry_run and self.risk_manager.has_unresolved_orders:
+                await self.reconcile_broker_positions(now_et=ts_et)
 
     async def _watchdog_loop(self, shutdown_event: asyncio.Event) -> None:
         interval = self.config.watchdog_interval_seconds
@@ -644,43 +744,61 @@ class TradingBot:
 
         registered_loop_signals: list[signal.Signals] = []
         previous_sync_handlers: dict[signal.Signals, Any] = {}
-        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
-            if sig is None:
-                continue
-            try:
-                loop.add_signal_handler(sig, event.set)
-                registered_loop_signals.append(sig)
-            except (NotImplementedError, RuntimeError):
-                try:
-                    previous_sync_handlers[sig] = signal.getsignal(sig)
-                    signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(event.set))
-                except (ValueError, OSError, RuntimeError):
-                    pass
-
-        logger.info(
-            "Starting SPY 1m bot | mode=%s | feed=%s | dry_run=%s | flatten=%s ET",
-            "PAPER" if self.config.broker.paper else "LIVE",
-            self.config.broker.data_feed.value,
-            self.dry_run,
-            self.config.session.flatten_time.strftime("%H:%M"),
-        )
-
-        now_et = to_et(self._clock())
-        self._sync_session_state(now_et.date())
-        await self.seed_session_indicators(now_et=now_et)
-        if not self.dry_run:
-            await self.reconcile_broker_positions(now_et=now_et, trip_kill_switch_on_error=True)
-
-        stream_task = asyncio.create_task(self.data_stream.run(event), name="market-data-stream")
-        watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
+        stream_task: asyncio.Task[None] | None = None
+        watchdog_task: asyncio.Task[None] | None = None
+        stream_exc: BaseException | None = None
 
         try:
-            await asyncio.gather(stream_task, watchdog_task)
+            for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+                if sig is None:
+                    continue
+                try:
+                    loop.add_signal_handler(sig, event.set)
+                    registered_loop_signals.append(sig)
+                except (NotImplementedError, RuntimeError):
+                    try:
+                        previous_sync_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, lambda *_args: loop.call_soon_threadsafe(event.set))
+                    except (ValueError, OSError, RuntimeError):
+                        pass
+
+            logger.info(
+                "Starting SPY 1m bot | mode=%s | feed=%s | dry_run=%s | flatten=%s ET",
+                "PAPER" if self.config.broker.paper else "LIVE",
+                self.config.broker.data_feed.value,
+                self.dry_run,
+                self.config.session.flatten_time.strftime("%H:%M"),
+            )
+
+            now_et = to_et(self._clock())
+            self._sync_session_state(now_et.date())
+            await self.seed_session_indicators(now_et=now_et)
+            if not self.dry_run:
+                await self.reconcile_broker_positions(now_et=now_et, trip_kill_switch_on_error=True)
+
+            stream_task = asyncio.create_task(self.data_stream.run(event), name="market-data-stream")
+            watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
+
+            _, pending = await asyncio.wait(
+                {stream_task, watchdog_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            event.set()
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if stream_task.done() and not stream_task.cancelled():
+                stream_exc = stream_task.exception()
         except asyncio.CancelledError:
             event.set()
-            stream_task.cancel()
-            watchdog_task.cancel()
-            await asyncio.gather(stream_task, watchdog_task, return_exceptions=True)
+            for task in (stream_task, watchdog_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            tasks_to_await = [t for t in (stream_task, watchdog_task) if t is not None]
+            if tasks_to_await:
+                await asyncio.gather(*tasks_to_await, return_exceptions=True)
         finally:
             for sig in registered_loop_signals:
                 try:
@@ -693,6 +811,7 @@ class TradingBot:
                 except Exception:
                     pass
             if not self.dry_run:
+                await self.executor.drain_inflight_tasks()
                 try:
                     confirmed, remaining = await self.executor.cancel_and_confirm_all_open_orders()
                     if not confirmed:
@@ -708,6 +827,11 @@ class TradingBot:
                     logger.warning("Failed to confirm cancel of open orders during shutdown: %s", exc)
                 await self.reconcile_broker_positions()
             logger.info("SPY 1m bot shut down cleanly.")
+
+        if stream_exc is not None:
+            raise stream_exc
+        if getattr(self.data_stream, "_fatal_triggered", False):
+            raise RuntimeError("MarketDataStream terminated after reaching max consecutive failures.")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -747,6 +871,9 @@ async def async_main(argv: list[str] | None = None) -> int:
         await bot.run(shutdown_event)
     except KeyboardInterrupt:
         shutdown_event.set()
+    except Exception as exc:
+        logger.critical("SPY 1m bot exited with fatal error: %s", exc)
+        return 1
     return 0
 
 

@@ -85,12 +85,16 @@ class _FakeTradingClient:
 
     def cancel_order_by_id(self, order_id: str):
         self.canceled_ids.append(order_id)
+        prior = self.order_snapshots.get(order_id, [])
+        last_snap = prior[-1] if prior else None
+        filled_qty = getattr(last_snap, "filled_qty", "0") if last_snap is not None else "0"
+        filled_avg_price = getattr(last_snap, "filled_avg_price", None) if last_snap is not None else None
         self.order_snapshots[order_id] = [
             SimpleNamespace(
                 id=order_id,
                 status=OrderStatus.CANCELED,
-                filled_qty="1",
-                filled_avg_price="2.02",
+                filled_qty=filled_qty,
+                filled_avg_price=filled_avg_price,
             )
         ]
 
@@ -273,7 +277,24 @@ async def test_rate_limit_429_retries_and_recovers(bot_config) -> None:
 
 @pytest.mark.asyncio
 async def test_flatten_all_positions_uses_limit_orders_only(bot_config) -> None:
-    trading = _FakeTradingClient([])
+    class _ScopedFlattenTrading(_FakeTradingClient):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.open_polls = 0
+
+        def get_orders(self, _req=None):
+            self.open_polls += 1
+            if self.open_polls == 1:
+                return [
+                    SimpleNamespace(
+                        id="open-opt-1",
+                        symbol="SPY260511C00500000",
+                        asset_class=AssetClass.US_OPTION,
+                    )
+                ]
+            return []
+
+    trading = _ScopedFlattenTrading()
     trading.positions = [
         SimpleNamespace(symbol="SPY260511C00500000", qty="2", asset_class=AssetClass.US_OPTION),
         SimpleNamespace(symbol="AAPL", qty="10", asset_class=AssetClass.US_EQUITY),  # ignored non-SPY option
@@ -287,7 +308,8 @@ async def test_flatten_all_positions_uses_limit_orders_only(bot_config) -> None:
     all_flat, results = await executor.flatten_all_positions()
 
     assert all_flat is True
-    assert trading.cancel_all_calls == 1
+    assert trading.canceled_ids == ["open-opt-1"]
+    assert trading.cancel_all_calls == 0  # never calls account-wide cancel_orders when get_orders exists
     assert trading.close_position_calls == 0
     assert len(results) == 1
     assert trading.submitted_orders[0].side == OrderSide.SELL
@@ -303,6 +325,11 @@ def test_compute_limit_price_respects_bbo_and_tick_size() -> None:
     assert compute_limit_price(q, OrderSide.SELL, 0.01) == pytest.approx(2.00)
     assert compute_limit_price(q, OrderSide.SELL, 0.10) == pytest.approx(1.98)  # floored at bid
     assert compute_limit_price(q, OrderSide.SELL, 0.01, aggressive=True) == pytest.approx(1.98)
+
+    # Nickel tick ($0.05) must never cross BBO after rounding!
+    q_nickel = OptionQuote(symbol="SPY260511C00500000", bid_price=1.01, ask_price=1.03, bid_size=10, ask_size=10)
+    assert compute_limit_price(q_nickel, OrderSide.BUY, 0.01, tick_size=0.05, aggressive=True) == pytest.approx(1.00)
+    assert compute_limit_price(q_nickel, OrderSide.SELL, 0.01, tick_size=0.05, aggressive=True) == pytest.approx(1.05)
 
 
 @pytest.mark.asyncio
@@ -672,8 +699,137 @@ async def test_reconcile_unresolved_orders_uses_actual_broker_symbol_and_side(bo
         risk_manager=rm,
     )
     reconciled = await executor.reconcile_unresolved_orders()
+    assert len(reconciled) == 2
+    key1, res1, _ = reconciled[0]
+    key2, res2, _ = reconciled[1]
+    assert key1 == "ord-sell-1"
+    assert res1 is not None
+    assert res1.symbol == "SPY260511C00500000"
+    assert res1.side == "sell"
+    assert res1.filled_qty == 2
+    assert key2 == "ord-unk-2"
+    assert res2 is None
+    # Unresolved keys stay intact until caller persists PnL and clears them
+    assert rm.has_unresolved_orders is True
+
+
+@pytest.mark.asyncio
+async def test_target_dte_1_without_fallback_rejects_3dte_monday(bot_config) -> None:
+    friday = date(2026, 5, 15)
+    monday = date(2026, 5, 18)  # dte = 3
+    bot_config.options.target_dte = 1
+    bot_config.options.fallback_to_next_dte = False
+
+    contracts = [
+        _make_contract("SPY260518C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=monday, oi="2000")
+    ]
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient(contracts),
+        option_data_client=_FakeOptionDataClient({"SPY260518C00500000": _make_quote(2.00, 2.04)}),
+    )
+    assert await executor.select_contract(OptionSideType.CALL, spot_price=500.0, session_date=friday) is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_refreshed_quote_stops_repricing_and_real_slow_worker_hits_deadline(bot_config) -> None:
+    bot_config.options.max_order_replaces = 2
+    bot_config.options.order_timeout_seconds = 0.02
+    bot_config.options.poll_interval_seconds = 0.01
+
+    class _DegradingQuoteData:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_option_latest_quote(self, _req):
+            self.calls += 1
+            if self.calls == 1:
+                return {"SPY260511C00500000": _make_quote(1.98, 2.02)}
+            return {"SPY260511C00500000": _make_quote(0.0, 0.0, bid_size=0, ask_size=0)}
+
+    trading = _FakeTradingClient([])
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=trading,
+        option_data_client=_DegradingQuoteData(),  # type: ignore[arg-type]
+    )
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=1, side=OrderSide.BUY)
+    assert trading.replaced_orders == []
+    assert trading.canceled_ids == ["ord-1"]
+    assert res.success is False
+
+    # Caller deadline interrupts even a blocking synchronous worker before it returns
+    import asyncio
+    import time as time_mod
+
+    bot_config.risk.rate_limit_max_retries = 0
+
+    def slow_blocking_worker():
+        time_mod.sleep(0.25)
+        return "too-late"
+
+    deadline = asyncio.get_running_loop().time() + 0.05
+    t0 = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError):
+        await executor._call_with_retry("slow_worker", slow_blocking_worker, deadline=deadline)
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert elapsed < 0.18
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_submit_404_stays_unresolved_and_reconcile_follows_replaced_by(bot_config) -> None:
+    class _Ambiguous404Trading(_FakeTradingClient):
+        def submit_order(self, req: LimitOrderRequest):
+            self.submitted_orders.append(req)
+            raise TimeoutError("submit timeout")
+
+        def get_order_by_client_id(self, _cid: str):
+            http_err = SimpleNamespace(response=SimpleNamespace(status_code=404, headers={}))
+            raise APIError("not yet visible", http_error=http_err)
+
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_Ambiguous404Trading([]),
+        option_data_client=_FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.02)}),
+        risk_manager=rm,
+    )
+    res = await executor.execute_limit_order(symbol="SPY260511C00500000", qty=1, side=OrderSide.BUY)
+    assert res.unresolved is True
+    assert rm.has_unresolved_orders is True
+
+    # Follow replaced_by chain in reconcile_unresolved_orders
+    rm2 = RiskManager(bot_config.risk, bot_config.session)
+    rm2.register_unresolved_order("ord-1", symbol="SPY260511C00500000", side="sell", qty=2, order_id="ord-1")
+    trading2 = _FakeTradingClient([])
+    trading2.order_snapshots["ord-1"] = [
+        SimpleNamespace(
+            id="ord-1",
+            symbol="SPY260511C00500000",
+            side=OrderSide.SELL,
+            qty="2",
+            status=OrderStatus.REPLACED,
+            replaced_by="ord-2",
+            filled_qty="1",
+            filled_avg_price="2.00",
+        )
+    ]
+    trading2.order_snapshots["ord-2"] = [
+        SimpleNamespace(
+            id="ord-2",
+            symbol="SPY260511C00500000",
+            side=OrderSide.SELL,
+            qty="2",
+            status=OrderStatus.FILLED,
+            replaced_by=None,
+            filled_qty="1",
+            filled_avg_price="2.10",
+        )
+    ]
+    exec2 = OptionsExecutor(bot_config, trading_client=trading2, option_data_client=_FakeOptionDataClient({}), risk_manager=rm2)
+    reconciled = await exec2.reconcile_unresolved_orders()
     assert len(reconciled) == 1
-    assert reconciled[0].symbol == "SPY260511C00500000"
-    assert reconciled[0].side == "sell"
-    assert reconciled[0].filled_qty == 2
-    assert rm.has_unresolved_orders is False
+    _, r_res, _ = reconciled[0]
+    assert r_res is not None
+    assert r_res.filled_qty == 2
+    assert r_res.avg_fill_price == pytest.approx(2.05)

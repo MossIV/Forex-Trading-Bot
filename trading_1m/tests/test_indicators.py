@@ -206,3 +206,16 @@ def test_extended_hours_isolated_from_0930_vwap_accumulator() -> None:
     assert post is not None
     assert post.vwap == pytest.approx(110.0)
     assert post.cum_volume == pytest.approx(500.0)
+
+
+def test_post_market_bar_before_rth_baseline_returns_none() -> None:
+    engine = SessionIndicatorEngine(
+        IndicatorConfig(rvol_window=3, rvol_min_periods=1),
+        SessionConfig(include_extended_hours=True),
+    )
+    # Startup after close with no RTH bars seen -> must NOT emit vwap=0.0
+    assert engine.update(make_bar(make_et_dt(2026, 5, 11, 16, 5), volume=1000.0, vwap=500.0)) is None
+
+    # Pre-market only (no RTH bars) followed by post-market -> must NOT emit pre-market VWAP as RTH baseline
+    assert engine.update(make_bar(make_et_dt(2026, 5, 12, 9, 0), volume=500.0, vwap=490.0)) is not None
+    assert engine.update(make_bar(make_et_dt(2026, 5, 12, 16, 5), volume=500.0, vwap=510.0)) is None

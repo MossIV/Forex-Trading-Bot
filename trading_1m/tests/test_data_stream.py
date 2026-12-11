@@ -239,3 +239,93 @@ async def test_stream_counts_sdk_handled_internal_disconnects_to_fatal_limit(bot
     assert stream.consecutive_failures == 3
     assert len(fatal_reasons) == 1
     assert "consecutive failures" in fatal_reasons[0]
+
+
+def test_backoff_saturates_without_overflow_for_large_multiplier(bot_config) -> None:
+    bot_config.reconnect.initial_delay_seconds = 1.0
+    bot_config.reconnect.max_delay_seconds = 60.0
+    bot_config.reconnect.backoff_multiplier = 1e155
+    bot_config.reconnect.jitter_fraction = 0.0
+
+    async def noop(_bar: BarData) -> None:
+        return None
+
+    stream = MarketDataStream(bot_config, on_bar=noop)
+    for attempt in range(1, 11):
+        delay = stream.compute_backoff_delay(attempt)
+        assert 1.0 <= delay <= 60.0
+
+
+@pytest.mark.asyncio
+async def test_stream_setup_failure_closes_and_counts_toward_fatal_limit(bot_config) -> None:
+    bot_config.reconnect.max_consecutive_failures = 2
+    bot_config.reconnect.initial_delay_seconds = 0.01
+    bot_config.reconnect.jitter_fraction = 0.0
+
+    created: list[_FakeAlpacaStream] = []
+    fatal_reasons: list[str] = []
+
+    class _FailingSubscribeStream(_FakeAlpacaStream):
+        def subscribe_bars(self, handler, *symbols: str) -> None:
+            raise ConnectionError("subscribe failed")
+
+    def factory(_cfg):
+        s = _FailingSubscribeStream([])
+        created.append(s)
+        return s
+
+    async def noop(_bar: BarData) -> None:
+        return None
+
+    stream = MarketDataStream(
+        bot_config,
+        on_bar=noop,
+        on_fatal_disconnect=fatal_reasons.append,
+        stream_factory=factory,
+    )
+    await stream.run(asyncio.Event())
+
+    assert len(created) == 2
+    assert all(s.closed for s in created)
+    assert stream.consecutive_failures == 2
+    assert len(fatal_reasons) == 1
+
+
+@pytest.mark.asyncio
+async def test_real_managed_stock_data_stream_reconnect_hook(bot_config) -> None:
+    from trading_1m.data_stream import ManagedStockDataStream
+
+    bot_config.reconnect.max_consecutive_failures = 2
+    bot_config.reconnect.initial_delay_seconds = 0.01
+    bot_config.reconnect.jitter_fraction = 0.0
+    fatal_reasons: list[str] = []
+
+    class _OfflineManagedStream(ManagedStockDataStream):
+        async def _start_ws(self) -> None:
+            raise OSError("offline transport")
+
+        async def _send_subscribe_msg(self) -> None:
+            return None
+
+    def factory(cfg):
+        return _OfflineManagedStream(
+            api_key="k",
+            secret_key="s",
+            feed=cfg.broker.data_feed.to_alpaca_feed(),
+            data_timeout=cfg.reconnect.data_timeout_seconds,
+            auth_timeout_seconds=cfg.reconnect.auth_timeout_seconds,
+        )
+
+    async def noop(_bar: BarData) -> None:
+        return None
+
+    stream = MarketDataStream(
+        bot_config,
+        on_bar=noop,
+        on_fatal_disconnect=fatal_reasons.append,
+        stream_factory=factory,
+    )
+    await stream.run(asyncio.Event())
+
+    assert stream.consecutive_failures == 2
+    assert len(fatal_reasons) == 1

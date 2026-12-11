@@ -224,3 +224,82 @@ def test_same_day_restart_restores_pnl_kill_switch_and_unresolved_orders(tmp_pat
     rm2.reset_session(date(2026, 5, 12), clear_kill_switch=True)
     assert rm2.realized_pnl_usd == pytest.approx(0.0)
     assert rm2.kill_switch_active is False
+
+
+@pytest.mark.asyncio
+async def test_live_flatten_does_not_book_fill_at_mark_when_avg_price_missing(tmp_path) -> None:
+    rm = RiskManager(
+        RiskConfig(state_file=str(tmp_path / "state.json")),
+        SessionConfig(),
+    )
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol="SPY260511C00500000",
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+            current_price=1.80,
+        )
+    )
+
+    class _UnpricedFillExec:
+        async def flatten_all_positions(self):
+            return True, [
+                ExecutionResult(
+                    success=True,
+                    symbol="SPY260511C00500000",
+                    side="sell",
+                    requested_qty=2,
+                    filled_qty=2,
+                    avg_fill_price=None,
+                    order_id="flat-unpriced",
+                    status="filled",
+                    attempts=1,
+                )
+            ]
+
+    done = await rm.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 30), _UnpricedFillExec())
+    assert done is False
+    assert rm.flattened_today is False
+    assert rm.realized_pnl_usd == pytest.approx(0.0)
+    assert rm.has_unresolved_orders is True
+
+
+def test_short_position_pnl_sign_and_record_fill_pnl() -> None:
+    rm = RiskManager(RiskConfig(cooldown_after_stopout_seconds=300), SessionConfig())
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol="SPY260511C00500000",
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+            direction=-1,
+        )
+    )
+    # Buying back short at $3.00 -> -$100 loss
+    pnl = rm.record_position_closed(
+        "SPY260511C00500000",
+        exit_price=3.00,
+        exit_time=make_et_dt(2026, 5, 11, 10, 10),
+        is_stop_out=False,
+    )
+    assert pnl == pytest.approx(-100.0)
+
+    # Reconciled delayed fill books PnL + stop-out cooldown even when position is already removed
+    pnl2 = rm.record_fill_pnl(
+        "SPY260511P00495000",
+        filled_qty=2,
+        fill_price=1.50,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 10, 20),
+        is_stop_out=True,
+    )
+    assert pnl2 == pytest.approx(-100.0)
+    assert rm.cooldown_until == make_et_dt(2026, 5, 11, 10, 25)

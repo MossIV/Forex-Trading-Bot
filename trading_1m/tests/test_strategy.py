@@ -197,3 +197,36 @@ def test_exit_triggers_for_option_sl_tp_time_and_vwap_invalidation() -> None:
     sig_inv = strategy.evaluate(inv_snap, pos_hold)
     assert sig_inv.signal_type == SignalType.EXIT
     assert sig_inv.metadata["exit_type"] == "stop_loss"
+
+    # 5. Exact -15% float boundary ($2.40 -> $2.04 produces -0.14999999999999997 in IEEE-754)
+    pos_exact_sl = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.40,
+        entry_time=entry_t,
+        current_price=2.04,
+    )
+    sig_exact_sl = strategy.evaluate(snap, pos_exact_sl)
+    assert sig_exact_sl.signal_type == SignalType.EXIT
+    assert sig_exact_sl.metadata["exit_type"] == "stop_loss"
+
+    # 6. Hold timer evaluates against explicit now_et (broker fill time -> evaluation clock)
+    pos_fill_timer = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t - timedelta(minutes=14),
+        current_price=2.05,
+    )
+    assert (
+        strategy.evaluate(snap, pos_fill_timer, now_et=entry_t + timedelta(seconds=30)).signal_type
+        == SignalType.HOLD
+    )
+    assert (
+        strategy.evaluate(snap, pos_fill_timer, now_et=entry_t + timedelta(minutes=1)).signal_type
+        == SignalType.EXIT
+    )
