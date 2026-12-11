@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .config import RiskConfig, SessionConfig
-from .models import ExecutionResult, ManagedPosition, to_et
+from .models import ET_TZ, ExecutionResult, ManagedPosition, to_et
 
 logger = logging.getLogger(__name__)
 
@@ -184,16 +184,48 @@ class RiskManager:
         qty: int,
         client_order_id: str | None = None,
         order_id: str | None = None,
+        is_stop_out: bool = False,
+        entry_price: float | None = None,
+        direction: int = 1,
+        order_chain: list[str] | None = None,
+        created_at: datetime | None = None,
     ) -> None:
         """Record an order whose terminal outcome is unconfirmed pending broker reconciliation."""
+        ts = to_et(created_at) if created_at is not None else datetime.now(ET_TZ)
         self._unresolved_orders[order_key] = {
             "symbol": symbol,
             "side": side,
             "qty": qty,
             "client_order_id": client_order_id,
             "order_id": order_id,
+            "is_stop_out": is_stop_out,
+            "entry_price": entry_price,
+            "direction": direction,
+            "order_chain": list(order_chain) if order_chain else ([order_id] if order_id else []),
+            "created_at": ts.isoformat(),
         }
         self._save_state()
+
+    def has_unresolved_order_for_symbol(self, symbol: str, *, side: str | None = None) -> bool:
+        """Return True if an unresolved order exists for symbol (or an unscoped order)."""
+        target_sym = symbol.upper()
+        target_side = side.lower() if side is not None else None
+        for info in self._unresolved_orders.values():
+            rec_sym = str(info.get("symbol", "")).upper()
+            rec_side = str(info.get("side", "unknown")).lower()
+            if rec_sym == target_sym or rec_side == "unknown":
+                if target_side is None or rec_side in (target_side, "unknown"):
+                    return True
+        return False
+
+    def invalidate_flatten_for_live_exposure(self) -> None:
+        """Clear a restored flatten flag when broker reconciliation finds open target exposure."""
+        if self._flattened_today:
+            logger.warning(
+                "Invalidating restored flattened_today flag because live broker exposure remains."
+            )
+            self._flattened_today = False
+            self._save_state()
 
     def clear_unresolved_order(self, order_key: str) -> None:
         """Remove an order from unresolved tracking once reconciled."""
@@ -279,19 +311,38 @@ class RiskManager:
 
         all_flat, results = await executor.flatten_all_positions()
         has_unresolved = any(r.unresolved for r in results)
+        has_unpriced_fill = False
         for res in results:
             if res.filled_qty > 0 and res.symbol in self._open_positions:
                 pos = self._open_positions[res.symbol]
-                exit_price = res.avg_fill_price if res.avg_fill_price is not None else pos.mark_price
+                if res.avg_fill_price is None:
+                    has_unpriced_fill = True
+                    order_key = f"pending-price-{res.order_id or res.symbol}"
+                    self.register_unresolved_order(
+                        order_key,
+                        symbol=res.symbol,
+                        side=res.side,
+                        qty=res.filled_qty,
+                        order_id=res.order_id,
+                        is_stop_out=False,
+                        entry_price=pos.entry_price,
+                        direction=pos.direction,
+                    )
+                    logger.warning(
+                        "Flatten fill for %s x%d missing avg_fill_price; keeping pending for accounting.",
+                        res.symbol,
+                        res.filled_qty,
+                    )
+                    continue
                 self.record_partial_exit(
                     res.symbol,
                     filled_qty=res.filled_qty,
-                    exit_price=exit_price,
-                    exit_time=ts_et,
+                    exit_price=res.avg_fill_price,
+                    exit_time=res.filled_at or ts_et,
                     is_stop_out=False,
                 )
 
-        if all_flat and not has_unresolved and not self.has_unresolved_orders:
+        if all_flat and not has_unresolved and not has_unpriced_fill and not self.has_unresolved_orders:
             self._open_positions.clear()
             self._position_entry_times.clear()
             self._flattened_today = True
@@ -400,6 +451,55 @@ class RiskManager:
             self._position_entry_times[position.symbol] = iso_entry
             self._save_state()
 
+    def record_or_merge_position(self, position: ManagedPosition) -> None:
+        """Open a new position or merge an additional fill into the same contract."""
+        existing = self._open_positions.get(position.symbol)
+        if existing is not None and existing.direction == position.direction:
+            existing.merge_fill(position.qty, position.entry_price, position.entry_time)
+            self._position_entry_times[position.symbol] = existing.entry_time.isoformat()
+            self._save_state()
+            return
+        self.record_position_opened(position)
+
+    def record_fill_pnl(
+        self,
+        symbol: str,
+        *,
+        filled_qty: int,
+        fill_price: float,
+        entry_price: float,
+        direction: int,
+        exit_time: datetime,
+        is_stop_out: bool,
+    ) -> float:
+        """Book realized PnL for a reconciled exit fill using its original cost basis."""
+        if filled_qty <= 0:
+            return 0.0
+        ts_et = to_et(exit_time)
+        realized = (fill_price - entry_price) * filled_qty * 100.0 * direction
+        self._realized_pnl_usd += realized
+
+        pos = self._open_positions.get(symbol)
+        if pos is not None:
+            if filled_qty >= pos.qty:
+                self._open_positions.pop(symbol, None)
+                self._position_entry_times.pop(symbol, None)
+            else:
+                pos.qty -= filled_qty
+
+        if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
+            self._cooldown_until = ts_et + timedelta(
+                seconds=self.risk_config.cooldown_after_stopout_seconds
+            )
+
+        if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
+            self.trigger_kill_switch(
+                f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
+            )
+        else:
+            self._save_state()
+        return realized
+
     def remove_externally_closed_position(self, symbol: str) -> ManagedPosition | None:
         """Remove a position no longer present at the broker without submitting an exit."""
         pos = self._open_positions.pop(symbol, None)
@@ -430,7 +530,7 @@ class RiskManager:
                 exit_time=ts_et,
                 is_stop_out=is_stop_out,
             )
-        realized = (exit_price - pos.entry_price) * filled_qty * 100.0
+        realized = (exit_price - pos.entry_price) * filled_qty * 100.0 * pos.direction
         self._realized_pnl_usd += realized
         pos.qty -= filled_qty
 
@@ -463,7 +563,7 @@ class RiskManager:
 
         self._position_entry_times.pop(symbol, None)
 
-        realized = (exit_price - pos.entry_price) * pos.qty * 100.0
+        realized = (exit_price - pos.entry_price) * pos.qty * 100.0 * pos.direction
         self._realized_pnl_usd += realized
 
         if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
