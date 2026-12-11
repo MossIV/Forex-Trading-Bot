@@ -312,6 +312,8 @@ class OptionsExecutor:
         self._symbol_to_underlying: dict[str, str] = {}
         self._inflight_tasks: set[asyncio.Task[Any]] = set()
         self._inflight_meta: dict[asyncio.Task[Any], dict[str, Any]] = {}
+        self._inflight_tokens: dict[asyncio.Task[Any], str] = {}
+        self._unacknowledged_mutations: dict[str, dict[str, Any]] = {}
         self._broker_mutation_attempted: bool = False
 
     @property
@@ -322,8 +324,47 @@ class OptionsExecutor:
     def _on_inflight_done(self, task: asyncio.Task[Any]) -> None:
         self._inflight_tasks.discard(task)
         self._inflight_meta.pop(task, None)
+        token = self._inflight_tokens.pop(task, None)
         if not task.cancelled():
-            task.exception()
+            exc = task.exception()
+            if token is not None and token in self._unacknowledged_mutations:
+                entry = self._unacknowledged_mutations[token]
+                has_prior_order = bool(entry.get("order_id") or entry.get("order_chain"))
+                if exc is None:
+                    res_obj = task.result()
+                    oid = getattr(res_obj, "id", None)
+                    if oid:
+                        oid_str = str(oid)
+                        entry["order_id"] = oid_str
+                        chain = list(entry.get("order_chain") or [])
+                        if oid_str not in chain:
+                            chain.append(oid_str)
+                        entry["order_chain"] = chain
+                    entry["completed"] = True
+                elif isinstance(exc, _SubmissionAbortedError):
+                    if has_prior_order:
+                        entry["completed"] = True
+                    else:
+                        self._unacknowledged_mutations.pop(token, None)
+                elif isinstance(exc, APIError):
+                    code = _extract_status_code(exc)
+                    if code is not None and code < 500 and not has_prior_order:
+                        self._unacknowledged_mutations.pop(token, None)
+                    else:
+                        entry["completed"] = True
+                else:
+                    entry["completed"] = True
+
+    def pop_completed_unacknowledged_mutations(self) -> list[dict[str, Any]]:
+        """Return and clear mutations whose HTTP call finished without lifecycle settlement."""
+        active_tokens = set(self._inflight_tokens.values())
+        completed: list[dict[str, Any]] = []
+        for token in list(self._unacknowledged_mutations.keys()):
+            if token not in active_tokens:
+                meta = self._unacknowledged_mutations.pop(token, None)
+                if meta is not None:
+                    completed.append(dict(meta))
+        return completed
 
     def _safe_record_api_success(self) -> None:
         if self.risk_manager is None:
@@ -372,6 +413,7 @@ class OptionsExecutor:
         track_inflight: bool = False,
         before_attempt: Callable[[], bool] | None = None,
         inflight_metadata: dict[str, Any] | None = None,
+        unacked_key: str | None = None,
         **kwargs: Any,
     ) -> T:
         max_retries = self.config.risk.rate_limit_max_retries
@@ -414,6 +456,22 @@ class OptionsExecutor:
                         self._inflight_meta[worker_task] = dict(inflight_metadata)
                     else:
                         self._inflight_meta[worker_task] = {"context": context}
+                    token = unacked_key or str(self._inflight_meta[worker_task].get("order_key") or uuid4().hex)
+                    self._inflight_tokens[worker_task] = token
+                    existing_unacked = self._unacknowledged_mutations.get(token)
+                    merged_unacked = dict(existing_unacked or {})
+                    merged_unacked.update(self._inflight_meta[worker_task])
+                    if existing_unacked:
+                        merged_chain = list(existing_unacked.get("order_chain") or [])
+                        for cid in self._inflight_meta[worker_task].get("order_chain") or []:
+                            if cid and cid not in merged_chain:
+                                merged_chain.append(cid)
+                        if merged_chain:
+                            merged_unacked["order_chain"] = merged_chain
+                        if existing_unacked.get("order_id") and not self._inflight_meta[worker_task].get("order_id"):
+                            merged_unacked["order_id"] = existing_unacked["order_id"]
+                    merged_unacked["completed"] = False
+                    self._unacknowledged_mutations[token] = merged_unacked
                     worker_task.add_done_callback(self._on_inflight_done)
 
                 if deadline is not None:
@@ -1263,6 +1321,50 @@ class OptionsExecutor:
             target_qty = min(target_qty, capped_qty)
 
         client_order_id = f"{self.config.broker.client_order_id_prefix}{uuid4().hex[:20]}"
+        try:
+            result = await self._execute_limit_order_lifecycle(
+                symbol=symbol,
+                qty=qty,
+                target_qty=target_qty,
+                side=side,
+                current_limit=current_limit,
+                client_order_id=client_order_id,
+                urgent=urgent,
+                max_notional_usd=max_notional_usd,
+                should_abort=should_abort,
+                can_submit=can_submit,
+                abort_event=abort_event,
+                is_stop_out=is_stop_out,
+                position_entry_price=position_entry_price,
+                position_direction=position_direction,
+                is_exit=is_exit,
+            )
+        except BaseException:
+            # Preserve unacknowledged mutation identity when cancelled mid-lifecycle.
+            raise
+        self._unacknowledged_mutations.pop(client_order_id, None)
+        return result
+
+    async def _execute_limit_order_lifecycle(
+        self,
+        *,
+        symbol: str,
+        qty: int,
+        target_qty: int,
+        side: OrderSide,
+        current_limit: float,
+        client_order_id: str,
+        urgent: bool,
+        max_notional_usd: float | None,
+        should_abort: Callable[[], bool] | None,
+        can_submit: Callable[[], bool] | None,
+        abort_event: asyncio.Event | None,
+        is_stop_out: bool,
+        position_entry_price: float | None,
+        position_direction: int,
+        is_exit: bool,
+    ) -> ExecutionResult:
+        opt_cfg = self.config.options
         order_req = LimitOrderRequest(
             symbol=symbol,
             qty=target_qty,
@@ -1297,6 +1399,7 @@ class OptionsExecutor:
                 allow_retry=False,
                 track_inflight=True,
                 before_attempt=_can_submit_now,
+                unacked_key=client_order_id,
                 inflight_metadata={
                     "order_key": client_order_id,
                     "symbol": symbol,
@@ -1562,6 +1665,7 @@ class OptionsExecutor:
                         deadline=replace_deadline,
                         track_inflight=True,
                         before_attempt=_can_replace_now,
+                        unacked_key=client_order_id,
                         inflight_metadata={
                             "order_key": current_order_id,
                             "symbol": symbol,
@@ -1584,6 +1688,11 @@ class OptionsExecutor:
                     target_qty = new_qty
                     latest_order = replaced
                     attempts += 1
+                    unacked = self._unacknowledged_mutations.get(client_order_id)
+                    if unacked is not None:
+                        unacked["order_id"] = current_order_id
+                        unacked["order_chain"] = list(order_chain)
+                        unacked["qty"] = target_qty
                 except _SubmissionAbortedError:
                     break
                 except APIError:
@@ -1985,7 +2094,10 @@ class OptionsExecutor:
             sym = str(pos.symbol)
             if sym.upper() in unconfirmed_symbols or (
                 self.risk_manager is not None
-                and self.risk_manager.has_unresolved_order_for_symbol(sym)
+                and self.risk_manager.has_unresolved_order_for_symbol(
+                    sym,
+                    include_accounting_only=False,
+                )
             ):
                 logger.warning(
                     "Skipping duplicate flatten close for %s while cancellation/unresolved order is pending.",
@@ -1994,13 +2106,30 @@ class OptionsExecutor:
                 all_flat = False
                 continue
 
+            close_qty = abs(qty_raw)
             side = OrderSide.SELL if qty_raw > 0 else OrderSide.BUY
             entry_px = _safe_float(getattr(pos, "avg_entry_price", 0.0), 0.0) or None
             direction = 1 if qty_raw > 0 else -1
+            if not self.config.broker.exclusive_target_control and self.risk_manager is not None:
+                owned_qty = self.risk_manager.owned_position_qty(sym)
+                if owned_qty <= 0 or direction < 0:
+                    logger.error(
+                        "Refusing automated flatten close for %s on shared account: bot-owned qty=%d (broker qty=%d).",
+                        sym,
+                        owned_qty,
+                        qty_raw,
+                    )
+                    all_flat = False
+                    continue
+                if abs(qty_raw) > owned_qty:
+                    tracked = self.risk_manager.open_positions.get(sym)
+                    entry_px = tracked.entry_price if tracked is not None else None
+                close_qty = min(abs(qty_raw), owned_qty)
+
             try:
                 res = await self.execute_limit_order(
                     symbol=sym,
-                    qty=abs(qty_raw),
+                    qty=close_qty,
                     side=side,
                     urgent=True,
                     position_entry_price=entry_px,
@@ -2008,7 +2137,7 @@ class OptionsExecutor:
                     is_exit=True,
                 )
                 results.append(res)
-                if res.filled_qty < abs(qty_raw) or res.unresolved:
+                if res.filled_qty < close_qty or res.unresolved:
                     all_flat = False
             except Exception as exc:
                 logger.error("Flatten exit failed for %s: %s", sym, exc)
@@ -2018,7 +2147,7 @@ class OptionsExecutor:
                         success=False,
                         symbol=sym,
                         side=side.value,
-                        requested_qty=abs(qty_raw),
+                        requested_qty=close_qty,
                         filled_qty=0,
                         avg_fill_price=None,
                         order_id=None,
