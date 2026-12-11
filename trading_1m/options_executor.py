@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import threading
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
@@ -26,7 +28,9 @@ from alpaca.trading.enums import (
     QueryOrderStatus,
     TimeInForce,
 )
+from alpaca.trading.models import Order
 from alpaca.trading.requests import (
+    GetCalendarRequest,
     GetOptionContractsRequest,
     GetOrdersRequest,
     LimitOrderRequest,
@@ -204,9 +208,12 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None:
         return default
     try:
-        return float(str(value))
+        parsed = float(str(value))
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return parsed
 
 
 def _extract_status_code(exc: APIError) -> int | None:
@@ -310,16 +317,81 @@ class OptionsExecutor:
         self._cache_strike_min: float | None = None
         self._cache_strike_max: float | None = None
         self._symbol_to_underlying: dict[str, str] = {}
+        self._calendar_cache: dict[date, tuple[time, time] | None] = {}
         self._inflight_tasks: set[asyncio.Task[Any]] = set()
         self._inflight_meta: dict[asyncio.Task[Any], dict[str, Any]] = {}
         self._inflight_tokens: dict[asyncio.Task[Any], str] = {}
         self._unacknowledged_mutations: dict[str, dict[str, Any]] = {}
         self._broker_mutation_attempted: bool = False
 
+    async def get_session_calendar(self, session_date: date) -> tuple[time, time] | None | str:
+        """Query Alpaca trading calendar for session_date; returns (open, close), None (holiday), or 'unavailable'."""
+        if session_date in self._calendar_cache:
+            return self._calendar_cache[session_date]
+        if not hasattr(self.trading_client, "get_calendar"):
+            return "unavailable"
+        try:
+            days = await self._call_with_retry(
+                "get_calendar",
+                self.trading_client.get_calendar,
+                GetCalendarRequest(start=session_date, end=session_date),
+            )
+            for cal in days or []:
+                if getattr(cal, "date", None) != session_date:
+                    continue
+                raw_open = getattr(cal, "open", None)
+                raw_close = getattr(cal, "close", None)
+                open_t = (
+                    raw_open.timetz().replace(tzinfo=None)
+                    if isinstance(raw_open, datetime)
+                    else raw_open
+                )
+                close_t = (
+                    raw_close.timetz().replace(tzinfo=None)
+                    if isinstance(raw_close, datetime)
+                    else raw_close
+                )
+                if isinstance(open_t, time) and isinstance(close_t, time):
+                    self._calendar_cache[session_date] = (open_t, close_t)
+                    return open_t, close_t
+            self._calendar_cache[session_date] = None
+            return None
+        except Exception as exc:
+            logger.warning("Failed to fetch exchange calendar for %s: %s", session_date.isoformat(), exc)
+            return "unavailable"
+
     @property
     def has_broker_mutation(self) -> bool:
         """Return True if this executor attempted any broker order mutation."""
         return self._broker_mutation_attempted
+
+    def _handoff_mutation_to_risk_manager(self, entry: dict[str, Any]) -> bool:
+        if self.risk_manager is None:
+            return False
+        oid = entry.get("order_id")
+        coid = entry.get("client_order_id")
+        key = entry.get("order_key") or oid or coid
+        if not key:
+            return True
+        try:
+            self.risk_manager.register_unresolved_order(
+                str(key),
+                symbol=str(entry.get("symbol") or self.config.broker.symbol),
+                side=str(entry.get("side") or "unknown"),
+                qty=int(entry.get("qty") or 0),
+                client_order_id=coid,
+                order_id=oid,
+                is_stop_out=bool(entry.get("is_stop_out", False)),
+                entry_price=entry.get("entry_price"),
+                direction=int(entry.get("direction", 1)),
+                order_chain=list(entry.get("order_chain") or []),
+                unscoped=not bool(entry.get("symbol")),
+                is_exit=bool(entry.get("is_exit", False)),
+            )
+            return True
+        except Exception as exc:
+            logger.error("Failed to hand off completed mutation %s to RiskManager: %s", key, exc)
+            return False
 
     def _on_inflight_done(self, task: asyncio.Task[Any]) -> None:
         self._inflight_tasks.discard(task)
@@ -341,19 +413,30 @@ class OptionsExecutor:
                             chain.append(oid_str)
                         entry["order_chain"] = chain
                     entry["completed"] = True
+                    if entry.get("lifecycle_returned") and self._handoff_mutation_to_risk_manager(entry):
+                        self._unacknowledged_mutations.pop(token, None)
                 elif isinstance(exc, _SubmissionAbortedError):
                     if has_prior_order:
                         entry["completed"] = True
+                        if entry.get("lifecycle_returned") and self._handoff_mutation_to_risk_manager(entry):
+                            self._unacknowledged_mutations.pop(token, None)
                     else:
                         self._unacknowledged_mutations.pop(token, None)
                 elif isinstance(exc, APIError):
                     code = _extract_status_code(exc)
                     if code is not None and code < 500 and not has_prior_order:
                         self._unacknowledged_mutations.pop(token, None)
+                    elif code is not None and code < 500 and entry.get("lifecycle_returned"):
+                        # Rejected replace after timeout did not spawn a new order; predecessor stays unresolved.
+                        self._unacknowledged_mutations.pop(token, None)
                     else:
                         entry["completed"] = True
+                        if entry.get("lifecycle_returned") and self._handoff_mutation_to_risk_manager(entry):
+                            self._unacknowledged_mutations.pop(token, None)
                 else:
                     entry["completed"] = True
+                    if entry.get("lifecycle_returned") and self._handoff_mutation_to_risk_manager(entry):
+                        self._unacknowledged_mutations.pop(token, None)
 
     def pop_completed_unacknowledged_mutations(self) -> list[dict[str, Any]]:
         """Return and clear mutations whose HTTP call finished without lifecycle settlement."""
@@ -1342,7 +1425,12 @@ class OptionsExecutor:
         except BaseException:
             # Preserve unacknowledged mutation identity when cancelled mid-lifecycle.
             raise
-        self._unacknowledged_mutations.pop(client_order_id, None)
+        if client_order_id not in self._inflight_tokens.values():
+            self._unacknowledged_mutations.pop(client_order_id, None)
+        else:
+            entry = self._unacknowledged_mutations.get(client_order_id)
+            if entry is not None:
+                entry["lifecycle_returned"] = True
         return result
 
     async def _execute_limit_order_lifecycle(
@@ -1650,10 +1738,20 @@ class OptionsExecutor:
                     attempts + 1,
                     max_attempts,
                 )
+                replace_client_order_id = (
+                    f"{self.config.broker.client_order_id_prefix}{uuid4().hex[:20]}"
+                )
                 replace_req = (
-                    ReplaceOrderRequest(limit_price=new_limit, qty=new_qty)
+                    ReplaceOrderRequest(
+                        limit_price=new_limit,
+                        qty=new_qty,
+                        client_order_id=replace_client_order_id,
+                    )
                     if new_qty != target_qty
-                    else ReplaceOrderRequest(limit_price=new_limit)
+                    else ReplaceOrderRequest(
+                        limit_price=new_limit,
+                        client_order_id=replace_client_order_id,
+                    )
                 )
                 try:
                     replaced = await self._call_with_retry(
@@ -1859,12 +1957,60 @@ class OptionsExecutor:
         *,
         deadline: float | None = None,
     ) -> tuple[list[Any], bool]:
-        """Paginate through all open orders; returns (orders, scan_complete)."""
+        """Paginate through all open orders without skipping identical timestamps."""
         all_orders: list[Any] = []
         seen_ids: set[str] = set()
-        after_cursor: datetime | None = None
         page_limit = 500
 
+        use_raw_order_id_cursor = callable(getattr(self.trading_client, "get", None))
+        if use_raw_order_id_cursor:
+            after_order_id: str | None = None
+            for _ in range(20):
+                params: dict[str, Any] = {
+                    "status": QueryOrderStatus.OPEN.value,
+                    "limit": page_limit,
+                    "direction": "asc",
+                }
+                if after_order_id is not None:
+                    params["after_order_id"] = after_order_id
+                page = await self._call_with_retry(
+                    "get_orders",
+                    self.trading_client.get,
+                    "/orders",
+                    params,
+                    deadline=deadline,
+                )
+                raw_batch = list(page or [])
+                if not raw_batch:
+                    return all_orders, True
+                last_id: str | None = None
+                new_count = 0
+                for raw_item in raw_batch:
+                    if isinstance(raw_item, dict):
+                        try:
+                            o: Any = Order.model_validate(raw_item)
+                        except Exception:
+                            o = SimpleNamespace(**raw_item)
+                    else:
+                        o = raw_item
+                    oid = str(getattr(o, "id", "") or "")
+                    if oid:
+                        last_id = oid
+                        if oid not in seen_ids:
+                            seen_ids.add(oid)
+                            all_orders.append(o)
+                            new_count += 1
+                    else:
+                        all_orders.append(o)
+                        new_count += 1
+                if len(raw_batch) < page_limit:
+                    return all_orders, True
+                if last_id is None or new_count == 0 or last_id == after_order_id:
+                    return all_orders, False
+                after_order_id = last_id
+            return all_orders, False
+
+        after_cursor: datetime | None = None
         for _ in range(20):
             req = GetOrdersRequest(
                 status=QueryOrderStatus.OPEN,
@@ -1896,9 +2042,12 @@ class OptionsExecutor:
 
             if len(batch) < page_limit:
                 return all_orders, True
-            if newest_ts is None or new_count == 0 or newest_ts == after_cursor:
+            if newest_ts is None or new_count == 0:
                 return all_orders, False
-            after_cursor = newest_ts
+            next_cursor = newest_ts - timedelta(microseconds=1)
+            if after_cursor is not None and next_cursor <= after_cursor:
+                return all_orders, False
+            after_cursor = next_cursor
 
         return all_orders, False
 
@@ -1933,9 +2082,11 @@ class OptionsExecutor:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.config.options.cancel_confirm_timeout_seconds
 
-        if not hasattr(self.trading_client, "get_orders"):
+        if not hasattr(self.trading_client, "get_orders") and not callable(
+            getattr(self.trading_client, "get", None)
+        ):
             logger.error(
-                "Trading client lacks get_orders(); refusing unsafe account-wide cancel_orders()."
+                "Trading client lacks get_orders()/get(); refusing unsafe account-wide cancel_orders()."
             )
             return False, [], {}, {}
 
@@ -2049,17 +2200,18 @@ class OptionsExecutor:
             has_unscoped = (not remaining_ids) or any(
                 not remaining_order_symbols.get(oid) for oid in remaining_ids
             )
-            if self.risk_manager is not None and not has_unscoped:
+            if self.risk_manager is not None:
                 for oid in remaining_ids:
-                    scoped_sym = remaining_order_symbols[oid]
-                    self.risk_manager.register_unresolved_order(
-                        oid,
-                        symbol=scoped_sym,
-                        side=remaining_order_sides.get(oid, "unknown"),
-                        qty=0,
-                        order_id=oid,
-                        unscoped=False,
-                    )
+                    scoped_sym = remaining_order_symbols.get(oid)
+                    if scoped_sym:
+                        self.risk_manager.register_unresolved_order(
+                            oid,
+                            symbol=scoped_sym,
+                            side=remaining_order_sides.get(oid, "unknown"),
+                            qty=0,
+                            order_id=oid,
+                            unscoped=False,
+                        )
             if has_unscoped:
                 # Scan incomplete or unscoped open orders remain; fail closed without persisting unrelated blockers.
                 return False, []
@@ -2123,7 +2275,11 @@ class OptionsExecutor:
                     continue
                 if abs(qty_raw) > owned_qty:
                     tracked = self.risk_manager.open_positions.get(sym)
-                    entry_px = tracked.entry_price if tracked is not None else None
+                    entry_px = (
+                        tracked.entry_price
+                        if tracked is not None and tracked.entry_price > 0.0
+                        else self.risk_manager.get_owned_entry_price(sym)
+                    )
                 close_qty = min(abs(qty_raw), owned_qty)
 
             try:
@@ -2174,6 +2330,9 @@ class OptionsExecutor:
         if self.risk_manager is None or not self.risk_manager.unresolved_orders:
             return []
 
+        for pending_meta in self.pop_completed_unacknowledged_mutations():
+            self._handoff_mutation_to_risk_manager(pending_meta)
+
         from .models import ET_TZ, to_et
 
         curr_et = to_et(now_et) if now_et is not None else datetime.now(ET_TZ)
@@ -2210,17 +2369,26 @@ class OptionsExecutor:
                         except Exception:
                             age_ok = False
                     if age_ok:
-                        # Also confirm absent from open orders before clearing.
+                        # Also confirm absent across all known chain IDs before clearing.
                         still_open = False
-                        if hasattr(self.trading_client, "get_orders"):
+                        if not hasattr(self.trading_client, "get_orders") and not callable(
+                            getattr(self.trading_client, "get", None)
+                        ):
+                            still_open = True
+                        else:
+                            known_ids = {str(cid) for cid in chain_ids if cid}
+                            if order_id:
+                                known_ids.add(str(order_id))
                             try:
                                 open_orders, scan_ok = await self._list_all_open_orders()
                                 if not scan_ok:
                                     still_open = True
                                 else:
                                     for o in open_orders:
-                                        if (client_order_id and getattr(o, "client_order_id", None) == client_order_id) or (
-                                            order_id and str(getattr(o, "id", "")) == order_id
+                                        o_id = str(getattr(o, "id", "") or "")
+                                        o_coid = getattr(o, "client_order_id", None)
+                                        if (client_order_id and o_coid == client_order_id) or (
+                                            o_id and o_id in known_ids
                                         ):
                                             still_open = True
                                             break
