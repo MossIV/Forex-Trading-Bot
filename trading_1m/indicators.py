@@ -51,6 +51,11 @@ class SessionIndicatorEngine:
         """Return the active ET session date, or None before the first bar."""
         return self._session_date
 
+    @property
+    def last_minute(self) -> datetime | None:
+        """Return the timestamp of the most recent regular-session bar processed."""
+        return self._last_minute
+
     def _reset_accumulators(self) -> None:
         self._cum_pv = 0.0
         self._cum_volume = 0.0

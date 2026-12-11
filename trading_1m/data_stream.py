@@ -8,7 +8,7 @@ import math
 import random
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from alpaca.data.live.stock import StockDataStream
@@ -22,6 +22,8 @@ BarHandler = Callable[[BarData], Awaitable[None]]
 FatalDisconnectCallback = Callable[[str], None]
 DisconnectHook = Callable[..., Awaitable[bool]]
 StreamFactory = Callable[[BotConfig], Any]
+SessionScheduleProvider = Callable[[date], Any]
+GapRecoveryHandler = Callable[[datetime, datetime], Awaitable[bool]]
 
 
 class ManagedStockDataStream(StockDataStream):
@@ -42,6 +44,18 @@ class ManagedStockDataStream(StockDataStream):
     def set_disconnect_handler(self, handler: DisconnectHook) -> None:
         """Attach an async disconnect callback invoked on SDK-managed reconnects."""
         self._on_internal_disconnect = handler
+
+    async def _connect(self) -> None:
+        try:
+            await asyncio.wait_for(super()._connect(), timeout=self._auth_timeout_seconds)
+        except (asyncio.TimeoutError, TimeoutError):
+            ws = getattr(self, "_ws", None)
+            if ws is not None:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            raise
 
     async def _auth(self) -> None:
         await asyncio.wait_for(super()._auth(), timeout=self._auth_timeout_seconds)
@@ -97,6 +111,8 @@ class MarketDataStream:
         on_fatal_disconnect: FatalDisconnectCallback | None = None,
         stream_factory: StreamFactory | None = None,
         clock: Callable[[], datetime] | None = None,
+        session_schedule_provider: SessionScheduleProvider | None = None,
+        gap_recovery_handler: GapRecoveryHandler | None = None,
     ) -> None:
         self.config = config
         self.symbol = config.broker.symbol
@@ -104,6 +120,8 @@ class MarketDataStream:
         self.on_fatal_disconnect = on_fatal_disconnect
         self._stream_factory = stream_factory or _default_stream_factory
         self._clock = clock or (lambda: datetime.now(ET_TZ))
+        self._session_schedule_provider = session_schedule_provider
+        self._gap_recovery_handler = gap_recovery_handler
 
         self._window: deque[BarData] = deque(maxlen=config.session.rolling_window_size)
         self._session_date: date | None = None
@@ -112,6 +130,21 @@ class MarketDataStream:
         self._consecutive_failures: int = 0
         self._fatal_triggered: bool = False
         self._active_stream: Any | None = None
+        self._bar_ingest_lock = asyncio.Lock()
+        self._needs_gap_recovery: bool = False
+        self._history_degraded: bool = False
+        self._buffering: bool = False
+        self._buffered_bars: list[BarData] = []
+
+    @property
+    def history_degraded(self) -> bool:
+        """Return True if a reconnect gap backfill failed until next session reset."""
+        return self._history_degraded
+
+    def start_buffering(self) -> None:
+        """Buffer incoming live bars until initial historical backfill + replay finishes."""
+        self._buffered_bars.clear()
+        self._buffering = True
 
     def _is_market_active(self, now_et: datetime) -> bool:
         ts_et = to_et(now_et)
@@ -121,6 +154,27 @@ class MarketDataStream:
         if self.config.session.include_extended_hours:
             return time(4, 0) <= t < time(20, 0)
         return self.config.session.market_open <= t < self.config.session.market_close
+
+    async def _is_market_active_async(self, now_et: datetime) -> bool:
+        ts_et = to_et(now_et)
+        if ts_et.weekday() >= 5:
+            return False
+        if self._session_schedule_provider is not None:
+            try:
+                res = self._session_schedule_provider(ts_et.date())
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if res is None:
+                    return False
+                if isinstance(res, tuple) and len(res) == 2:
+                    cal_open, cal_close = res
+                    t = ts_et.timetz().replace(tzinfo=None)
+                    if self.config.session.include_extended_hours:
+                        return time(4, 0) <= t < time(20, 0)
+                    return cal_open <= t < cal_close
+            except Exception as exc:
+                logger.debug("Session schedule check failed during inactivity guard: %s", exc)
+        return self._is_market_active(ts_et)
 
     @property
     def bars(self) -> list[BarData]:
@@ -174,6 +228,7 @@ class MarketDataStream:
         self._window.clear()
         self._seen_minutes.clear()
         self._last_minute = None
+        self._history_degraded = False
 
     def _accept_bar(self, raw_bar: Any) -> BarData | None:
         bar = self._to_bar_data(raw_bar)
@@ -212,18 +267,78 @@ class MarketDataStream:
         """Buffer a historical regular-session bar without triggering live callbacks."""
         return self._accept_bar(raw_bar)
 
+    async def flush_buffered_bars(
+        self,
+        on_before_flush: Callable[[list[BarData]], Awaitable[None]] | None = None,
+    ) -> None:
+        """Disable live buffering and replay sorted buffered bars under ingestion lock."""
+        async with self._bar_ingest_lock:
+            try:
+                by_minute: dict[datetime, BarData] = {}
+                for b in self._buffered_bars:
+                    if b.minute_key not in by_minute:
+                        by_minute[b.minute_key] = b
+                sorted_bars = sorted(by_minute.values(), key=lambda x: x.timestamp)
+                self._buffered_bars.clear()
+                self._buffering = False
+                if on_before_flush is not None:
+                    await on_before_flush(sorted_bars)
+                for b in sorted_bars:
+                    accepted = self._accept_bar(b)
+                    if accepted is not None:
+                        self._consecutive_failures = 0
+                        await self.on_bar(accepted)
+            finally:
+                self._buffering = False
+                self._buffered_bars.clear()
+
     async def handle_raw_bar(self, raw_bar: Any) -> bool:
         """Normalize, filter, deduplicate, buffer, and forward an incoming 1m bar.
 
-        Returns True if the bar was accepted and forwarded, False if filtered/deduplicated.
+        Returns True if the bar was accepted and forwarded (or buffered during startup),
+        False if filtered/deduplicated.
         """
-        bar = self._accept_bar(raw_bar)
-        if bar is None:
-            return False
+        async with self._bar_ingest_lock:
+            bar = self._to_bar_data(raw_bar)
+            if bar.symbol != self.symbol:
+                return False
+            ts_et = to_et(bar.timestamp)
+            if not self._is_in_session(ts_et):
+                logger.debug("Stream filtered out-of-session bar at %s", ts_et.isoformat())
+                return False
 
-        self._consecutive_failures = 0
-        await self.on_bar(bar)
-        return True
+            if self._buffering:
+                self._buffered_bars.append(bar)
+                return True
+
+            if self._needs_gap_recovery:
+                self._needs_gap_recovery = False
+                if (
+                    self._last_minute is not None
+                    and self._session_date == bar.session_date
+                    and (bar.minute_key - self._last_minute) > timedelta(minutes=1)
+                    and self._gap_recovery_handler is not None
+                ):
+                    try:
+                        recovered = await self._gap_recovery_handler(self._last_minute, bar.minute_key)
+                    except Exception as exc:
+                        logger.warning("Gap recovery after reconnect failed: %s", exc)
+                        recovered = False
+                    if not recovered:
+                        self._history_degraded = True
+                        logger.error(
+                            "Missed bars [%s .. %s) could not be backfilled; marking session history degraded.",
+                            self._last_minute.isoformat(),
+                            bar.minute_key.isoformat(),
+                        )
+
+            accepted = self._accept_bar(bar)
+            if accepted is None:
+                return False
+
+            self._consecutive_failures = 0
+            await self.on_bar(accepted)
+            return True
 
     def compute_backoff_delay(self, failure_attempt: int) -> float:
         """Compute bounded exponential backoff delay with jitter without overflow."""
@@ -250,7 +365,7 @@ class MarketDataStream:
         if shutdown_event.is_set():
             return False
 
-        if is_data_timeout and not self._is_market_active(self._clock()):
+        if is_data_timeout and not await self._is_market_active_async(self._clock()):
             delay = self.compute_backoff_delay(1)
             logger.info(
                 "%s occurred while market is closed; resetting stream without counting fatal failure (backoff %.2fs).",
@@ -261,7 +376,10 @@ class MarketDataStream:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
                 return False
             except asyncio.TimeoutError:
-                return not shutdown_event.is_set()
+                if not shutdown_event.is_set():
+                    self._needs_gap_recovery = True
+                    return True
+                return False
 
         rc = self.config.reconnect
         self._consecutive_failures += 1
@@ -293,7 +411,10 @@ class MarketDataStream:
             await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
             return False
         except asyncio.TimeoutError:
-            return not shutdown_event.is_set()
+            if not shutdown_event.is_set():
+                self._needs_gap_recovery = True
+                return True
+            return False
 
     async def _close_active_stream(self) -> None:
         stream = self._active_stream
@@ -416,4 +537,5 @@ class MarketDataStream:
             try:
                 await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
             except asyncio.TimeoutError:
+                self._needs_gap_recovery = True
                 continue
