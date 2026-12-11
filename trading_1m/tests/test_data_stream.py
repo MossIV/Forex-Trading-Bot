@@ -332,40 +332,41 @@ async def test_real_managed_stock_data_stream_reconnect_hook(bot_config) -> None
 
 
 @pytest.mark.asyncio
-async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config) -> None:
+async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config, monkeypatch) -> None:
+    from alpaca.data.live.stock import StockDataStream
     from trading_1m.data_stream import ManagedStockDataStream
 
     bot_config.reconnect.max_consecutive_failures = 2
     bot_config.reconnect.initial_delay_seconds = 0.005
     bot_config.reconnect.jitter_fraction = 0.0
 
-    # Evening closed market (20:30 ET on weekday) -> data_timeout must NOT increment failures or trip kill switch.
-    stale_count = 0
-    fatal_closed: list[str] = []
-
-    class _ClosedStaleStream(ManagedStockDataStream):
+    class _BaseStubStream(ManagedStockDataStream):
         async def _start_ws(self) -> None:
             return None
 
         async def _send_subscribe_msg(self) -> None:
             return None
 
-        async def _consume(self, run=None) -> bool:  # type: ignore[override]
-            nonlocal stale_count
-            stale_count += 1
-            if stale_count >= 4:
-                shutdown_closed.set()
-                self.stop()
-                return False
-            self._last_disconnect_was_stale = True
-            return True
-
+    # Evening closed market (20:30 ET on weekday) -> production ManagedStockDataStream._consume classifies True from StockDataStream._consume
+    stale_count = 0
+    fatal_closed: list[str] = []
     shutdown_closed = asyncio.Event()
+
+    async def _closed_consume(self, _run=None) -> bool:
+        nonlocal stale_count
+        stale_count += 1
+        if stale_count >= 4:
+            shutdown_closed.set()
+            self.stop()
+            return False
+        return True
+
+    monkeypatch.setattr(StockDataStream, "_consume", _closed_consume)
     stream_closed = MarketDataStream(
         bot_config,
         on_bar=lambda _b: asyncio.sleep(0),
         on_fatal_disconnect=fatal_closed.append,
-        stream_factory=lambda cfg: _ClosedStaleStream(
+        stream_factory=lambda cfg: _BaseStubStream(
             api_key="k",
             secret_key="s",
             feed=cfg.broker.data_feed.to_alpaca_feed(),
@@ -380,27 +381,17 @@ async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config) 
     assert fatal_closed == []
 
     # Same data_timeout during active RTH (10:30 ET) DOES count toward fatal kill switch.
-    rth_count = 0
     fatal_rth: list[str] = []
 
-    class _RthStaleStream(ManagedStockDataStream):
-        async def _start_ws(self) -> None:
-            return None
+    async def _rth_consume(self, _run=None) -> bool:
+        return True
 
-        async def _send_subscribe_msg(self) -> None:
-            return None
-
-        async def _consume(self, run=None) -> bool:  # type: ignore[override]
-            nonlocal rth_count
-            rth_count += 1
-            self._last_disconnect_was_stale = True
-            return True
-
+    monkeypatch.setattr(StockDataStream, "_consume", _rth_consume)
     stream_rth = MarketDataStream(
         bot_config,
         on_bar=lambda _b: asyncio.sleep(0),
         on_fatal_disconnect=fatal_rth.append,
-        stream_factory=lambda cfg: _RthStaleStream(
+        stream_factory=lambda cfg: _BaseStubStream(
             api_key="k",
             secret_key="s",
             feed=cfg.broker.data_feed.to_alpaca_feed(),

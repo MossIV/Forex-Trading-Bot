@@ -398,3 +398,123 @@ def test_scoped_unresolved_matching_atomic_reconcile_and_prior_session_fill_isol
     assert rm_reloaded.realized_pnl_usd == pytest.approx(0.0)
     assert rm_reloaded.kill_switch_active is False
     assert "ord-mon" not in rm_reloaded.unresolved_orders
+
+
+@pytest.mark.asyncio
+async def test_risk_manager_alias_coalescing_broker_dedup_and_untracked_flatten_fills(tmp_path) -> None:
+    state_path = tmp_path / "risk_alias.json"
+    cfg = RiskConfig(
+        max_daily_loss_usd=300.0,
+        max_position_size_usd=1000.0,
+        state_file=str(state_path),
+    )
+    rm = RiskManager(cfg, SessionConfig())
+    rm.reset_session(date(2026, 5, 11))
+
+    # 1. Alias coalescing in register_unresolved_order & broker_order_ids dedup in record_fill_pnl
+    rm.register_unresolved_order(
+        "t1m-exit-1",
+        symbol="SPY260511C00500000",
+        side="sell",
+        qty=3,
+        client_order_id="t1m-exit-1",
+        order_id="ord-shared",
+        is_stop_out=True,
+        entry_price=3.00,
+        direction=1,
+        is_exit=True,
+    )
+    # Second registration under broker ID shares order_id -> coalesces into canonical key
+    rm.register_unresolved_order(
+        "ord-shared",
+        symbol="SPY260511C00500000",
+        side="sell",
+        qty=0,
+        order_id="ord-shared",
+    )
+    assert len(rm.unresolved_orders) == 1
+    assert "t1m-exit-1" in rm.unresolved_orders
+
+    # Booking under primary key + broker_order_ids clears alias and prevents duplicate booking under another key
+    pnl1 = rm.record_fill_pnl(
+        "SPY260511C00500000",
+        filled_qty=1,
+        fill_price=2.00,
+        entry_price=3.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 12, 0),
+        is_stop_out=True,
+        clear_order_key="t1m-exit-1",
+        broker_order_ids=["ord-shared"],
+    )
+    assert pnl1 == pytest.approx(-100.0)
+    assert rm.realized_pnl_usd == pytest.approx(-100.0)
+    # Replay under broker alias key is a strict no-op
+    pnl2 = rm.record_fill_pnl(
+        "SPY260511C00500000",
+        filled_qty=1,
+        fill_price=2.00,
+        entry_price=3.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 12, 0),
+        is_stop_out=True,
+        clear_order_key="ord-shared",
+        broker_order_ids=["ord-shared"],
+    )
+    assert pnl2 == pytest.approx(0.0)
+    assert rm.realized_pnl_usd == pytest.approx(-100.0)
+
+    # 2. Untracked flatten fill (position absent from _open_positions):
+    #    - unpriced fill stays pending and blocks flattened_today
+    #    - priced fill uses ExecutionResult.position_entry_price & position_direction
+    rm2 = RiskManager(RiskConfig(state_file=str(tmp_path / "risk_untracked.json")), SessionConfig())
+    rm2.reset_session(date(2026, 5, 11))
+
+    class _UntrackedUnpricedFlatten:
+        async def flatten_all_positions(self):
+            return True, [
+                ExecutionResult(
+                    success=True,
+                    symbol="SPY260511P00495000",
+                    side="sell",
+                    requested_qty=2,
+                    filled_qty=2,
+                    avg_fill_price=None,
+                    order_id="flat-u1",
+                    status="filled",
+                    attempts=1,
+                    position_entry_price=2.40,
+                    position_direction=1,
+                )
+            ]
+
+    done1 = await rm2.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 30), _UntrackedUnpricedFlatten())
+    assert done1 is False
+    assert rm2.flattened_today is False
+    assert "pending-price-flat-u1" in rm2.unresolved_orders
+    assert rm2.unresolved_orders["pending-price-flat-u1"]["entry_price"] == pytest.approx(2.40)
+
+    rm2.clear_unresolved_order("pending-price-flat-u1")
+
+    class _UntrackedPricedFlatten:
+        async def flatten_all_positions(self):
+            return True, [
+                ExecutionResult(
+                    success=True,
+                    symbol="SPY260511P00495000",
+                    side="sell",
+                    requested_qty=2,
+                    filled_qty=2,
+                    avg_fill_price=2.65,
+                    order_id="flat-u2",
+                    status="filled",
+                    attempts=1,
+                    position_entry_price=2.40,
+                    position_direction=1,
+                )
+            ]
+
+    done2 = await rm2.enforce_flatten_if_due(make_et_dt(2026, 5, 11, 15, 31), _UntrackedPricedFlatten())
+    assert done2 is True
+    assert rm2.flattened_today is True
+    assert rm2.realized_pnl_usd == pytest.approx(50.0)

@@ -1179,3 +1179,171 @@ async def test_main_hardening_findings_coverage(bot_config, tmp_path) -> None:
     with pytest.raises(AttributeError):
         await bot_startup_fail.run(asyncio.Event())
     assert cancel_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_main_round3_alias_dedup_shutdown_pending_and_ownership(bot_config, tmp_path, caplog) -> None:
+    import logging
+    import threading
+    from types import SimpleNamespace
+    from alpaca.trading.enums import AssetClass, OrderSide, OrderStatus
+    from trading_1m.models import ManagedPosition, OptionSideType
+    from trading_1m.options_executor import OptionsExecutor
+    from trading_1m.risk_manager import RiskManager
+
+    # 1. Alias reconciliation in TradingBot.reconcile_broker_positions books partial fill once & clears both keys
+    bot_config.risk.state_file = str(tmp_path / "rm_alias.json")
+    rm_alias = RiskManager(bot_config.risk, bot_config.session)
+    rm_alias.reset_session(date(2026, 5, 11))
+    rm_alias.record_position_opened(
+        ManagedPosition(
+            symbol="SPY260511C00500000",
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=3,
+            entry_price=3.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm_alias._unresolved_orders["t1m-exit-alias"] = {
+        "symbol": "SPY260511C00500000",
+        "side": "sell",
+        "qty": 3,
+        "client_order_id": "t1m-exit-alias",
+        "order_id": "ord-alias",
+        "is_stop_out": True,
+        "entry_price": 3.00,
+        "direction": 1,
+        "order_chain": ["ord-alias"],
+        "is_exit": True,
+    }
+    rm_alias._unresolved_orders["ord-alias"] = {
+        "symbol": "SPY260511C00500000",
+        "side": "sell",
+        "qty": 0,
+        "order_id": "ord-alias",
+        "order_chain": ["ord-alias"],
+        "is_exit": True,
+    }
+    tr_alias = SimpleNamespace(
+        get_order_by_id=lambda oid: SimpleNamespace(
+            id=oid,
+            symbol="SPY260511C00500000",
+            side=OrderSide.SELL,
+            qty="3",
+            status=OrderStatus.CANCELED,
+            filled_qty="1",
+            filled_avg_price="2.00",
+            filled_at=make_et_dt(2026, 5, 11, 11, 0),
+        ),
+        get_all_positions=lambda: [
+            SimpleNamespace(symbol="SPY260511C00500000", qty="2", avg_entry_price="3.00", current_price="2.00", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")
+        ],
+    )
+    bot_alias = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_alias,
+        executor=OptionsExecutor(bot_config, trading_client=tr_alias, option_data_client=SimpleNamespace(), risk_manager=rm_alias),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 11, 1),
+    )
+    await bot_alias.reconcile_broker_positions()
+    assert rm_alias.realized_pnl_usd == pytest.approx(-100.0)
+    assert rm_alias.unresolved_orders == {}
+    assert rm_alias.open_positions["SPY260511C00500000"].qty == 2
+
+    # 2. Shutdown with still-running submit_order persists pending mutation & logs incomplete cleanup
+    bot_config.risk.state_file = str(tmp_path / "rm_shut.json")
+    rm_shut = RiskManager(bot_config.risk, bot_config.session)
+    rm_shut.reset_session(date(2026, 5, 11))
+    submit_started = asyncio.Event()
+    submit_release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    class _SlowSubmitTrading:
+        def submit_order(self, _req):
+            loop.call_soon_threadsafe(submit_started.set)
+            submit_release.wait(timeout=2.0)
+            return SimpleNamespace(id="ord-late", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None)
+
+        def get_orders(self, _req=None):
+            return []
+
+        def get_all_positions(self):
+            return []
+
+    exec_shut = OptionsExecutor(
+        bot_config,
+        trading_client=_SlowSubmitTrading(),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(get_option_latest_quote=lambda _r: {"SPY260511C00500000": SimpleNamespace(bid_price=2.00, ask_price=2.04, bid_size=10, ask_size=10, timestamp=None)}),  # type: ignore[arg-type]
+        risk_manager=rm_shut,
+    )
+
+    class _SlowDrainBot(TradingBot):
+        pass
+
+    bot_shut = _SlowDrainBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_shut,
+        executor=exec_shut,
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
+    )
+
+    # Reduce drain timeout so test finishes immediately while submit stays in flight
+    orig_drain = exec_shut.drain_inflight_tasks
+    exec_shut.drain_inflight_tasks = lambda timeout=0.01: orig_drain(timeout=0.01)  # type: ignore[method-assign]
+
+    inflight_holder: list[asyncio.Task[Any]] = []
+
+    class _TriggerInflightStream:
+        async def run(self, _ev: asyncio.Event) -> None:
+            task = asyncio.create_task(
+                exec_shut.execute_limit_order(symbol="SPY260511C00500000", qty=1, side=OrderSide.BUY)
+            )
+            inflight_holder.append(task)
+            await asyncio.wait_for(submit_started.wait(), timeout=1.0)
+            return None
+
+    bot_shut.data_stream = _TriggerInflightStream()  # type: ignore[assignment]
+    bot_shut.config.watchdog_interval_seconds = 10.0
+    try:
+        with caplog.at_level(logging.ERROR, logger="trading_1m"):
+            await bot_shut.run(asyncio.Event())
+        assert any("Shutdown cleanup incomplete" in rec.message for rec in caplog.records)
+        assert len(rm_shut.unresolved_orders) == 1
+        saved = next(iter(rm_shut.unresolved_orders.values()))
+        assert saved["symbol"] == "SPY260511C00500000"
+        assert saved["client_order_id"] is not None
+    finally:
+        submit_release.set()
+        for t in inflight_holder:
+            if not t.done():
+                t.cancel()
+        if inflight_holder:
+            await asyncio.gather(*inflight_holder, return_exceptions=True)
+        await orig_drain(timeout=1.0)
+
+    # 3. exclusive_target_control=False skips adopting foreign option positions
+    bot_config.broker.exclusive_target_control = False
+    bot_config.risk.state_file = str(tmp_path / "rm_foreign.json")
+    rm_foreign = RiskManager(bot_config.risk, bot_config.session)
+    rm_foreign.reset_session(date(2026, 5, 11))
+    bot_foreign = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_foreign,
+        executor=OptionsExecutor(
+            bot_config,
+            trading_client=SimpleNamespace(
+                get_all_positions=lambda: [
+                    SimpleNamespace(symbol="SPY260511C00500000", qty="2", avg_entry_price="2.00", current_price="2.05", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")
+                ]
+            ),  # type: ignore[arg-type]
+            option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+            risk_manager=rm_foreign,
+        ),
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
+    )
+    await bot_foreign.reconcile_broker_positions()
+    assert rm_foreign.open_positions == {}

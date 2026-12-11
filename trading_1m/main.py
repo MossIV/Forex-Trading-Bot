@@ -261,14 +261,60 @@ class TradingBot:
 
         try:
             reconciled_orders = await self.executor.reconcile_unresolved_orders(now_et=ts_et)
+            coalesced_groups: list[dict[str, Any]] = []
             for key, res, info in reconciled_orders:
-                if res is None:
-                    self.risk_manager.clear_unresolved_order(key)
-                    continue
-                if res.filled_qty <= 0:
+                if res is None or res.filled_qty <= 0:
                     self.risk_manager.clear_unresolved_order(key)
                     continue
 
+                entry_bids: set[str] = set()
+                if res.order_id:
+                    entry_bids.add(str(res.order_id))
+                entry_bids.update(str(cid) for cid in (res.order_chain or ()) if cid)
+                if info.get("order_id"):
+                    entry_bids.add(str(info["order_id"]))
+                entry_bids.update(str(cid) for cid in (info.get("order_chain") or []) if cid)
+
+                matched_group: dict[str, Any] | None = None
+                if entry_bids:
+                    for grp in coalesced_groups:
+                        if grp["broker_ids"] & entry_bids:
+                            matched_group = grp
+                            break
+
+                if matched_group is None:
+                    coalesced_groups.append(
+                        {
+                            "keys": [key],
+                            "res": res,
+                            "info": dict(info),
+                            "broker_ids": set(entry_bids),
+                        }
+                    )
+                else:
+                    matched_group["keys"].append(key)
+                    matched_group["broker_ids"].update(entry_bids)
+                    m_info = matched_group["info"]
+                    if m_info.get("entry_price") is None and info.get("entry_price") is not None:
+                        m_info["entry_price"] = info.get("entry_price")
+                    if bool(info.get("is_stop_out", False)):
+                        m_info["is_stop_out"] = True
+                    if bool(info.get("is_exit", False)):
+                        m_info["is_exit"] = True
+                    if int(info.get("direction", 1)) == -1:
+                        m_info["direction"] = -1
+                    prev_res = matched_group["res"]
+                    if (prev_res.avg_fill_price is None and res.avg_fill_price is not None) or (
+                        res.filled_qty > prev_res.filled_qty
+                    ):
+                        matched_group["res"] = res
+
+            for grp in coalesced_groups:
+                keys: list[str] = grp["keys"]
+                primary_key = keys[0]
+                res = grp["res"]
+                info = grp["info"]
+                broker_ids = sorted(grp["broker_ids"])
                 side_lower = res.side.lower()
                 tracked = self.risk_manager.open_positions.get(res.symbol)
                 is_short_cover = (side_lower == "buy") and (
@@ -303,7 +349,8 @@ class TradingBot:
                             direction=direction,
                             exit_time=res.filled_at or ts_et,
                             is_stop_out=is_stop_out,
-                            clear_order_key=key,
+                            clear_order_key=primary_key,
+                            broker_order_ids=broker_ids,
                         )
                     else:
                         logger.warning(
@@ -312,7 +359,8 @@ class TradingBot:
                             res.symbol,
                             res.filled_qty,
                         )
-                        self.risk_manager.clear_unresolved_order(key)
+                        for k in keys:
+                            self.risk_manager.clear_unresolved_order(k)
                 elif side_lower == "buy":
                     if res.avg_fill_price is None:
                         logger.warning(
@@ -327,12 +375,16 @@ class TradingBot:
                         if (
                             tracked is not None
                             and tracked.direction == 1
-                            and (tracked.entry_order_id == res.order_id or key.startswith("pending-price-"))
+                            and (tracked.entry_order_id == res.order_id or primary_key.startswith("pending-price-"))
                         ):
                             tracked.entry_price = res.avg_fill_price
                             tracked.current_price = res.avg_fill_price
                             tracked.entry_order_id = res.order_id
-                            self.risk_manager.record_position_opened(tracked, clear_order_key=key)
+                            self.risk_manager.record_position_opened(
+                                tracked,
+                                clear_order_key=primary_key,
+                                broker_order_ids=broker_ids,
+                            )
                         else:
                             entry_time = (
                                 res.filled_at
@@ -350,10 +402,12 @@ class TradingBot:
                                     current_price=res.avg_fill_price,
                                     entry_order_id=res.order_id,
                                 ),
-                                clear_order_key=key,
+                                clear_order_key=primary_key,
+                                broker_order_ids=broker_ids,
                             )
                     else:
-                        self.risk_manager.clear_unresolved_order(key)
+                        for k in keys:
+                            self.risk_manager.clear_unresolved_order(k)
 
             positions = await self.executor._call_with_retry(
                 "get_all_positions",
@@ -367,6 +421,16 @@ class TradingBot:
                 if qty_raw == 0:
                     continue
                 sym = str(pos.symbol)
+                if (
+                    not self.config.broker.exclusive_target_control
+                    and sym not in self.risk_manager.open_positions
+                    and not self.risk_manager.is_owned_position(sym)
+                ):
+                    logger.info(
+                        "Skipping adoption of foreign option position %s (EXCLUSIVE_TARGET_CONTROL=false).",
+                        sym,
+                    )
+                    continue
                 broker_symbols.add(sym)
                 direction = 1 if qty_raw > 0 else -1
                 entry_px = float(str(getattr(pos, "avg_entry_price", 0.0) or 0.0))
@@ -834,10 +898,11 @@ class TradingBot:
                         pass
 
             logger.info(
-                "Starting SPY 1m bot | mode=%s | feed=%s | dry_run=%s | flatten=%s ET",
+                "Starting SPY 1m bot | mode=%s | feed=%s | dry_run=%s | exclusive=%s | flatten=%s ET",
                 "PAPER" if self.config.broker.paper else "LIVE",
                 self.config.broker.data_feed.value,
                 self.dry_run,
+                self.config.broker.exclusive_target_control,
                 self.config.session.flatten_time.strftime("%H:%M"),
             )
 
@@ -882,27 +947,61 @@ class TradingBot:
                     signal.signal(sig, prev_handler)
                 except Exception:
                     pass
+            clean_shutdown = True
             if not self.dry_run and (trading_started or self.executor.has_broker_mutation):
-                await self.executor.drain_inflight_tasks()
+                pending_mutations = await self.executor.drain_inflight_tasks()
                 try:
                     confirmed, remaining, remaining_symbols, remaining_sides = (
                         await self.executor.cancel_and_confirm_all_open_orders_detailed()
                     )
                     if not confirmed:
-                        for oid in remaining:
-                            scoped_sym = remaining_symbols.get(oid)
-                            self.risk_manager.register_unresolved_order(
-                                oid,
-                                symbol=scoped_sym or self.config.broker.symbol,
-                                side=remaining_sides.get(oid, "unknown"),
-                                qty=0,
-                                order_id=oid,
-                                unscoped=not bool(scoped_sym),
-                            )
+                        clean_shutdown = False
+                        has_unscoped = any(not remaining_symbols.get(oid) for oid in remaining)
+                        if remaining and not has_unscoped:
+                            for oid in remaining:
+                                scoped_sym = remaining_symbols[oid]
+                                self.risk_manager.register_unresolved_order(
+                                    oid,
+                                    symbol=scoped_sym,
+                                    side=remaining_sides.get(oid, "unknown"),
+                                    qty=0,
+                                    order_id=oid,
+                                    unscoped=False,
+                                )
                 except Exception as exc:
+                    clean_shutdown = False
                     logger.warning("Failed to confirm cancel of open orders during shutdown: %s", exc)
                 await self.reconcile_broker_positions()
-            logger.info("SPY 1m bot shut down cleanly.")
+                if pending_mutations:
+                    clean_shutdown = False
+                    for meta in pending_mutations:
+                        oid = meta.get("order_id")
+                        coid = meta.get("client_order_id")
+                        key = meta.get("order_key") or oid or coid
+                        if not key:
+                            continue
+                        self.risk_manager.register_unresolved_order(
+                            str(key),
+                            symbol=str(meta.get("symbol") or self.config.broker.symbol),
+                            side=str(meta.get("side") or "unknown"),
+                            qty=int(meta.get("qty") or 0),
+                            client_order_id=coid,
+                            order_id=oid,
+                            is_stop_out=bool(meta.get("is_stop_out", False)),
+                            entry_price=meta.get("entry_price"),
+                            direction=int(meta.get("direction", 1)),
+                            order_chain=list(meta.get("order_chain") or []),
+                            unscoped=not bool(meta.get("symbol")),
+                            is_exit=bool(meta.get("is_exit", False)),
+                        )
+                    logger.error(
+                        "Shutdown cleanup incomplete: %d broker mutation(s) remained in flight and were persisted for startup reconciliation.",
+                        len(pending_mutations),
+                    )
+            if clean_shutdown:
+                logger.info("SPY 1m bot shut down cleanly.")
+            else:
+                logger.error("SPY 1m bot shut down with incomplete broker cleanup; unresolved state retained.")
 
         if stream_exc is not None:
             raise stream_exc
