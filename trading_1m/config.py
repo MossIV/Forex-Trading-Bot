@@ -36,6 +36,8 @@ class BrokerConfig(BaseModel):
     allow_live_trading: bool = Field(default=False)
     data_feed: DataFeedChoice = Field(default=DataFeedChoice.IEX)
     symbol: str = Field(default="SPY", min_length=1)
+    exclusive_target_control: bool = Field(default=True)
+    client_order_id_prefix: str = Field(default="t1m-", min_length=1)
 
     @field_validator("symbol")
     @classmethod
@@ -279,6 +281,8 @@ def load_config(
         allow_live_trading=opt_bool("ALLOW_LIVE_TRADING", False),
         data_feed=opt_str("DATA_FEED", "IEX"),
         symbol=opt_str("SYMBOL", "SPY"),
+        exclusive_target_control=opt_bool("EXCLUSIVE_TARGET_CONTROL", True),
+        client_order_id_prefix=opt_str("CLIENT_ORDER_ID_PREFIX", "t1m-"),
     )
     if require_credentials:
         broker.validate_credentials()

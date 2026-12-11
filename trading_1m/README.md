@@ -61,6 +61,7 @@ Set your Alpaca paper API credentials in `trading_1m/.env`:
 - `APCA_API_KEY_ID`
 - `APCA_API_SECRET_KEY`
 - Keep `PAPER=true` and `DATA_FEED=IEX` (or `SIP` if your Alpaca plan includes real-time SIP).
+- `EXCLUSIVE_TARGET_CONTROL=true` assumes dedicated control of `SYMBOL` options on the Alpaca account (adopting/flattening all matching option positions and orders). Set `EXCLUSIVE_TARGET_CONTROL=false` on shared accounts to enforce a strict ownership boundary (`CLIENT_ORDER_ID_PREFIX` + bot-owned persisted positions).
 
 ### 3. Run the Bot
 
