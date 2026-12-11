@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
 
 from .config import BrokerConfig, RiskConfig, SessionConfig
 from .models import ET_TZ, ExecutionResult, ManagedPosition, to_et
@@ -62,6 +64,11 @@ class RiskManager:
         self._processed_broker_order_ids: list[str] = []
         self._owned_position_symbols: set[str] = set()
         self._owned_position_qtys: dict[str, int] = {}
+        self._owned_position_entry_prices: dict[str, float] = {}
+        self._owned_position_directions: dict[str, int] = {}
+        self._effective_schedule_date: date | None = None
+        self._effective_entry_cutoff: time | None = None
+        self._effective_flatten_time: time | None = None
 
         if self._state_path is not None and self._state_path.exists():
             self._load_state()
@@ -133,24 +140,59 @@ class RiskManager:
             "processed_broker_order_ids": self._processed_broker_order_ids,
             "owned_position_symbols": sorted(self._owned_position_symbols),
             "owned_position_qtys": dict(sorted(self._owned_position_qtys.items())),
+            "owned_position_entry_prices": dict(sorted(self._owned_position_entry_prices.items())),
+            "owned_position_directions": dict(sorted(self._owned_position_directions.items())),
         }
-        tmp_path = self._state_path.with_suffix(".tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        if self._state_context is not None:
+            contexts: dict[str, Any] = {}
+            if self._state_path.exists():
+                try:
+                    existing = json.loads(self._state_path.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict):
+                        if isinstance(existing.get("contexts"), dict):
+                            contexts = dict(existing["contexts"])
+                        else:
+                            legacy_ctx = existing.get("state_context")
+                            if isinstance(legacy_ctx, str) and legacy_ctx:
+                                contexts[legacy_ctx] = existing
+                except Exception as exc:
+                    logger.warning("Failed to preserve sibling contexts from %s: %s", self._state_path, exc)
+            contexts[self._state_context] = payload
+            file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
+        else:
+            file_data = payload
+
+        tmp_path = self._state_path.with_name(
+            f"{self._state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+        )
+        tmp_path.write_text(json.dumps(file_data, indent=2), encoding="utf-8")
         os.replace(tmp_path, self._state_path)
 
     def _load_state(self) -> None:
         assert self._state_path is not None
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
-            saved_context = raw.get("state_context")
-            if self._state_context is not None and saved_context != self._state_context:
-                logger.warning(
-                    "Ignoring persisted risk state %s due to account/mode context mismatch (saved=%s current=%s); starting fresh.",
-                    self._state_path,
-                    saved_context,
-                    self._state_context,
-                )
-                return
+            if self._state_context is not None:
+                if isinstance(raw, dict) and isinstance(raw.get("contexts"), dict):
+                    ctx_data = raw["contexts"].get(self._state_context)
+                    if not isinstance(ctx_data, dict):
+                        logger.info(
+                            "No persisted risk state entry for context %s in %s; starting fresh.",
+                            self._state_context,
+                            self._state_path,
+                        )
+                        return
+                    raw = ctx_data
+                else:
+                    saved_context = raw.get("state_context") if isinstance(raw, dict) else None
+                    if saved_context != self._state_context:
+                        logger.warning(
+                            "Ignoring persisted risk state %s due to account/mode context mismatch (saved=%s current=%s); starting fresh.",
+                            self._state_path,
+                            saved_context,
+                            self._state_context,
+                        )
+                        return
             self._session_date = (
                 date.fromisoformat(raw["session_date"]) if raw.get("session_date") else None
             )
@@ -179,6 +221,16 @@ class RiskManager:
                 str(sym).upper(): int(q)
                 for sym, q in (raw.get("owned_position_qtys") or {}).items()
                 if sym and int(q) > 0
+            }
+            self._owned_position_entry_prices = {
+                str(sym).upper(): float(px)
+                for sym, px in (raw.get("owned_position_entry_prices") or {}).items()
+                if sym and float(px) > 0.0
+            }
+            self._owned_position_directions = {
+                str(sym).upper(): (1 if int(d) >= 0 else -1)
+                for sym, d in (raw.get("owned_position_directions") or {}).items()
+                if sym
             }
             logger.info(
                 "Loaded persisted risk state (session=%s realized_pnl=$%.2f flattened=%s kill_switch=%s unresolved=%d)",
@@ -334,6 +386,27 @@ class RiskManager:
                 delta += q
         return max(0, base + delta)
 
+    def get_owned_entry_price(self, symbol: str) -> float | None:
+        """Return persisted bot entry price for an owned option contract if positive."""
+        sym_upper = symbol.upper()
+        persisted = self._owned_position_entry_prices.get(sym_upper)
+        if persisted is not None and persisted > 0.0:
+            return persisted
+        for k, pos in self._open_positions.items():
+            if k.upper() == sym_upper and pos.entry_price > 0.0:
+                return pos.entry_price
+        return None
+
+    def get_owned_direction(self, symbol: str) -> int:
+        """Return persisted direction (1 or -1) for an owned option contract, defaulting to 1."""
+        sym_upper = symbol.upper()
+        if sym_upper in self._owned_position_directions:
+            return self._owned_position_directions[sym_upper]
+        for k, pos in self._open_positions.items():
+            if k.upper() == sym_upper:
+                return pos.direction
+        return 1
+
     def _decrement_owned_qty_for_untracked_exit(self, sym_upper: str, filled_qty: int) -> None:
         """Decrement persisted bot-owned qty on exit fills when no local ManagedPosition exists."""
         if sym_upper in self._owned_position_qtys:
@@ -343,6 +416,8 @@ class RiskManager:
             else:
                 self._owned_position_qtys.pop(sym_upper, None)
                 self._owned_position_symbols.discard(sym_upper)
+                self._owned_position_entry_prices.pop(sym_upper, None)
+                self._owned_position_directions.pop(sym_upper, None)
 
     def register_unresolved_order(
         self,
@@ -513,13 +588,70 @@ class RiskManager:
         self._save_state()
         return False
 
+    def set_session_schedule(
+        self,
+        session_date: date,
+        *,
+        market_open: time | None = None,
+        market_close: time | None = None,
+    ) -> None:
+        """Apply exchange calendar close for session_date, shifting cutoff/flatten on half-days."""
+        cfg = self.session_config
+        ref = date(2000, 1, 1)
+        self._effective_schedule_date = session_date
+        if market_close is not None and market_close < cfg.market_close:
+            flatten_lead = datetime.combine(ref, cfg.market_close) - datetime.combine(
+                ref, cfg.flatten_time
+            )
+            cutoff_lead = datetime.combine(ref, cfg.market_close) - datetime.combine(
+                ref, cfg.entry_cutoff_time
+            )
+            open_floor = market_open or cfg.market_open
+            adj_flatten = max(
+                open_floor, (datetime.combine(ref, market_close) - flatten_lead).time()
+            )
+            adj_cutoff = max(
+                open_floor, (datetime.combine(ref, market_close) - cutoff_lead).time()
+            )
+            self._effective_flatten_time = adj_flatten
+            self._effective_entry_cutoff = min(adj_cutoff, adj_flatten)
+            if adj_flatten != cfg.flatten_time or adj_cutoff != cfg.entry_cutoff_time:
+                logger.info(
+                    "Adjusted session schedule for shortened day %s (close=%s): entry_cutoff=%s flatten=%s ET",
+                    session_date.isoformat(),
+                    market_close.strftime("%H:%M"),
+                    self._effective_entry_cutoff.strftime("%H:%M"),
+                    self._effective_flatten_time.strftime("%H:%M"),
+                )
+        else:
+            self._effective_flatten_time = cfg.flatten_time
+            self._effective_entry_cutoff = cfg.entry_cutoff_time
+
+    def effective_flatten_time(self, ts_et: datetime) -> time:
+        """Return flatten cutoff time for ts_et's session date."""
+        if (
+            self._effective_schedule_date == ts_et.date()
+            and self._effective_flatten_time is not None
+        ):
+            return self._effective_flatten_time
+        return self.session_config.flatten_time
+
+    def effective_entry_cutoff_time(self, ts_et: datetime) -> time:
+        """Return entry cutoff time for ts_et's session date."""
+        if (
+            self._effective_schedule_date == ts_et.date()
+            and self._effective_entry_cutoff is not None
+        ):
+            return self._effective_entry_cutoff
+        return self.session_config.entry_cutoff_time
+
     def should_flatten(self, now_et: datetime) -> bool:
-        """Return True when mandatory 15:30 ET flatten window is active and not yet completed."""
+        """Return True when mandatory flatten window is active and not yet completed."""
         ts_et = to_et(now_et)
         if self._flattened_today:
             return False
         t = ts_et.timetz().replace(tzinfo=None)
-        return t >= self.session_config.flatten_time
+        return t >= self.effective_flatten_time(ts_et)
 
     async def enforce_flatten_if_due(
         self,
@@ -528,7 +660,7 @@ class RiskManager:
         *,
         dry_run: bool = False,
     ) -> bool:
-        """Cancel open orders and close all positions once 15:30 ET arrives.
+        """Cancel open orders and close all positions once flatten cutoff arrives.
 
         Returns True only if flatten completed and all orders/positions are confirmed flat.
         """
@@ -541,7 +673,7 @@ class RiskManager:
         logger.warning(
             "Mandatory 0DTE flatten triggered at %s ET (cutoff %s).",
             ts_et.strftime("%H:%M:%S"),
-            self.session_config.flatten_time.strftime("%H:%M"),
+            self.effective_flatten_time(ts_et).strftime("%H:%M"),
         )
 
         if dry_run:
@@ -633,9 +765,11 @@ class RiskManager:
             self._position_entry_times.clear()
             self._owned_position_symbols.clear()
             self._owned_position_qtys.clear()
+            self._owned_position_entry_prices.clear()
+            self._owned_position_directions.clear()
             self._flattened_today = True
             self._save_state()
-            logger.info("Mandatory 15:30 ET flatten completed; all positions and orders confirmed flat.")
+            logger.info("Mandatory flatten completed; all positions and orders confirmed flat.")
             return True
 
         self._save_state()
@@ -657,7 +791,9 @@ class RiskManager:
         t = ts_et.timetz().replace(tzinfo=None)
         if not self.session_config.include_extended_hours and t < self.session_config.market_open:
             return False
-        if t >= self.session_config.flatten_time or t >= self.session_config.entry_cutoff_time:
+        flatten_t = self.effective_flatten_time(ts_et)
+        cutoff_t = self.effective_entry_cutoff_time(ts_et)
+        if t >= flatten_t or t >= cutoff_t:
             return False
         return True
 
@@ -684,14 +820,16 @@ class RiskManager:
         if not self.session_config.include_extended_hours and t < self.session_config.market_open:
             return False, 0, f"Pre-market entry blocked ({t} < {self.session_config.market_open})."
 
-        if t >= self.session_config.flatten_time:
-            return False, 0, f"Flatten window active ({t} >= {self.session_config.flatten_time})."
+        flatten_t = self.effective_flatten_time(ts_et)
+        if t >= flatten_t:
+            return False, 0, f"Flatten window active ({t} >= {flatten_t})."
 
-        if t >= self.session_config.entry_cutoff_time:
+        cutoff_t = self.effective_entry_cutoff_time(ts_et)
+        if t >= cutoff_t:
             return (
                 False,
                 0,
-                f"Past entry cutoff ({t} >= {self.session_config.entry_cutoff_time}).",
+                f"Past entry cutoff ({t} >= {cutoff_t}).",
             )
 
         if self._cooldown_until is not None and ts_et < self._cooldown_until:
@@ -750,17 +888,29 @@ class RiskManager:
         clear_order_key: str | None = None,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
         set_owned_qty: int | None = None,
+        owned_entry_price: float | None = None,
+        preserve_owned_basis: bool = False,
     ) -> None:
-        """Track a newly opened option position and persist its entry_time."""
+        """Track a newly opened option position and persist its entry_time and owned basis."""
         sym_upper = position.symbol.upper()
         self._open_positions[position.symbol] = position
         target_owned = max(0, set_owned_qty if set_owned_qty is not None else position.qty)
-        owned_changed = (sym_upper not in self._owned_position_symbols) or (
-            target_owned > 0 and self._owned_position_qtys.get(sym_upper) != target_owned
+        basis_px = owned_entry_price if owned_entry_price is not None else position.entry_price
+        owned_changed = (
+            (sym_upper not in self._owned_position_symbols)
+            or (target_owned > 0 and self._owned_position_qtys.get(sym_upper) != target_owned)
+            or (self._owned_position_directions.get(sym_upper) != position.direction)
         )
         self._owned_position_symbols.add(sym_upper)
         if target_owned > 0:
             self._owned_position_qtys[sym_upper] = target_owned
+        self._owned_position_directions[sym_upper] = position.direction
+        if basis_px > 0.0 and (
+            not preserve_owned_basis or sym_upper not in self._owned_position_entry_prices
+        ):
+            if self._owned_position_entry_prices.get(sym_upper) != basis_px:
+                owned_changed = True
+            self._owned_position_entry_prices[sym_upper] = basis_px
         iso_entry = position.entry_time.isoformat()
         entry_changed = self._position_entry_times.get(position.symbol) != iso_entry
         if entry_changed:
@@ -800,18 +950,64 @@ class RiskManager:
             existing.merge_fill(position.qty, position.entry_price, position.entry_time)
             self._owned_position_symbols.add(sym_upper)
             self._owned_position_qtys[sym_upper] = existing.qty
+            self._owned_position_directions[sym_upper] = existing.direction
+            if existing.entry_price > 0.0:
+                self._owned_position_entry_prices[sym_upper] = existing.entry_price
             self._position_entry_times[position.symbol] = existing.entry_time.isoformat()
             if clear_order_key is not None or broker_order_ids:
                 self._mark_order_key_processed(clear_order_key, broker_order_ids)
             self._save_state()
             return
-        new_owned = self._owned_position_qtys.get(sym_upper, 0) + position.qty
+
+        prior_qty = self._owned_position_qtys.get(sym_upper, 0)
+        prior_px = self._owned_position_entry_prices.get(sym_upper)
+        new_owned = prior_qty + position.qty
+        merged_owned_px: float | None = None
+        if prior_qty > 0 and prior_px is not None and prior_px > 0.0 and position.entry_price > 0.0:
+            merged_owned_px = (prior_qty * prior_px + position.qty * position.entry_price) / new_owned
         self.record_position_opened(
             position,
             clear_order_key=clear_order_key,
             broker_order_ids=broker_order_ids,
             set_owned_qty=new_owned,
+            owned_entry_price=merged_owned_px,
         )
+
+    def _snapshot_pnl_state(self) -> dict[str, Any]:
+        return {
+            "realized": self._realized_pnl_usd,
+            "cooldown": self._cooldown_until,
+            "ks": self._kill_switch_active,
+            "ks_reason": self._kill_switch_reason,
+            "open_positions": dict(self._open_positions),
+            "pos_qtys": {k: p.qty for k, p in self._open_positions.items()},
+            "entry_times": dict(self._position_entry_times),
+            "owned_syms": set(self._owned_position_symbols),
+            "owned_qtys": dict(self._owned_position_qtys),
+            "owned_prices": dict(self._owned_position_entry_prices),
+            "owned_dirs": dict(self._owned_position_directions),
+            "unresolved": copy.deepcopy(self._unresolved_orders),
+            "proc_keys": list(self._processed_reconciled_keys),
+            "proc_bids": list(self._processed_broker_order_ids),
+        }
+
+    def _restore_pnl_state(self, snap: dict[str, Any]) -> None:
+        self._realized_pnl_usd = snap["realized"]
+        self._cooldown_until = snap["cooldown"]
+        self._kill_switch_active = snap["ks"]
+        self._kill_switch_reason = snap["ks_reason"]
+        self._open_positions = snap["open_positions"]
+        for k, q in snap["pos_qtys"].items():
+            if k in self._open_positions:
+                self._open_positions[k].qty = q
+        self._position_entry_times = snap["entry_times"]
+        self._owned_position_symbols = snap["owned_syms"]
+        self._owned_position_qtys = snap["owned_qtys"]
+        self._owned_position_entry_prices = snap["owned_prices"]
+        self._owned_position_directions = snap["owned_dirs"]
+        self._unresolved_orders = snap["unresolved"]
+        self._processed_reconciled_keys = snap["proc_keys"]
+        self._processed_broker_order_ids = snap["proc_bids"]
 
     def record_fill_pnl(
         self,
@@ -826,68 +1022,85 @@ class RiskManager:
         clear_order_key: str | None = None,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
     ) -> float:
-        """Book realized PnL for a reconciled exit fill using its original cost basis."""
+        """Book realized PnL for a reconciled exit fill atomically with state persistence."""
         probe_bids = {str(bid) for bid in (broker_order_ids or ()) if bid}
         already_processed = (
             clear_order_key is not None and clear_order_key in self._processed_reconciled_keys
         ) or any(bid in self._processed_broker_order_ids for bid in probe_bids)
         if already_processed:
-            if self._mark_order_key_processed(clear_order_key, broker_order_ids):
-                self._save_state()
+            snap = self._snapshot_pnl_state()
+            try:
+                if self._mark_order_key_processed(clear_order_key, broker_order_ids):
+                    self._save_state()
+            except Exception:
+                self._restore_pnl_state(snap)
+                raise
             return 0.0
 
         if filled_qty <= 0:
             if clear_order_key is not None or probe_bids:
-                self._mark_order_key_processed(clear_order_key, broker_order_ids)
-                self._save_state()
+                snap = self._snapshot_pnl_state()
+                try:
+                    self._mark_order_key_processed(clear_order_key, broker_order_ids)
+                    self._save_state()
+                except Exception:
+                    self._restore_pnl_state(snap)
+                    raise
             return 0.0
 
         ts_et = to_et(exit_time)
         realized = (fill_price - entry_price) * filled_qty * 100.0 * direction
         same_session = (self._session_date is None) or (ts_et.date() == self._session_date)
 
-        sym_upper = symbol.upper()
-        pos = self._open_positions.get(symbol)
-        if pos is not None:
-            if filled_qty >= pos.qty:
-                self._open_positions.pop(symbol, None)
-                self._position_entry_times.pop(symbol, None)
-                self._owned_position_symbols.discard(sym_upper)
-                self._owned_position_qtys.pop(sym_upper, None)
+        snap = self._snapshot_pnl_state()
+        try:
+            sym_upper = symbol.upper()
+            pos = self._open_positions.get(symbol)
+            if pos is not None:
+                if filled_qty >= pos.qty:
+                    self._open_positions.pop(symbol, None)
+                    self._position_entry_times.pop(symbol, None)
+                    self._owned_position_symbols.discard(sym_upper)
+                    self._owned_position_qtys.pop(sym_upper, None)
+                    self._owned_position_entry_prices.pop(sym_upper, None)
+                    self._owned_position_directions.pop(sym_upper, None)
+                else:
+                    pos.qty -= filled_qty
+                    self._owned_position_qtys[sym_upper] = pos.qty
             else:
-                pos.qty -= filled_qty
-                self._owned_position_qtys[sym_upper] = pos.qty
-        else:
-            self._decrement_owned_qty_for_untracked_exit(sym_upper, filled_qty)
+                self._decrement_owned_qty_for_untracked_exit(sym_upper, filled_qty)
 
-        if clear_order_key is not None or probe_bids:
-            self._mark_order_key_processed(clear_order_key, broker_order_ids)
+            if clear_order_key is not None or probe_bids:
+                self._mark_order_key_processed(clear_order_key, broker_order_ids)
 
-        if not same_session:
-            logger.info(
-                "Reconciled fill for %s from prior session %s excluded from active session %s daily PnL ($%.2f).",
-                symbol,
-                ts_et.date().isoformat(),
-                self._session_date.isoformat() if self._session_date else "None",
-                realized,
-            )
-            self._save_state()
+            if not same_session:
+                logger.info(
+                    "Reconciled fill for %s from prior session %s excluded from active session %s daily PnL ($%.2f).",
+                    symbol,
+                    ts_et.date().isoformat(),
+                    self._session_date.isoformat() if self._session_date else "None",
+                    realized,
+                )
+                self._save_state()
+                return realized
+
+            self._realized_pnl_usd += realized
+
+            if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
+                self._cooldown_until = ts_et + timedelta(
+                    seconds=self.risk_config.cooldown_after_stopout_seconds
+                )
+
+            if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
+                self.trigger_kill_switch(
+                    f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
+                )
+            else:
+                self._save_state()
             return realized
-
-        self._realized_pnl_usd += realized
-
-        if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
-            self._cooldown_until = ts_et + timedelta(
-                seconds=self.risk_config.cooldown_after_stopout_seconds
-            )
-
-        if self.daily_pnl_usd <= -self.risk_config.max_daily_loss_usd:
-            self.trigger_kill_switch(
-                f"Max daily loss reached (${self.daily_pnl_usd:.2f} <= -${self.risk_config.max_daily_loss_usd:.2f})"
-            )
-        else:
-            self._save_state()
-        return realized
+        except Exception:
+            self._restore_pnl_state(snap)
+            raise
 
     def remove_externally_closed_position(self, symbol: str) -> ManagedPosition | None:
         """Remove a position no longer present at the broker without submitting an exit."""
@@ -898,10 +1111,14 @@ class RiskManager:
             or (symbol in self._position_entry_times)
             or (sym_upper in self._owned_position_symbols)
             or (sym_upper in self._owned_position_qtys)
+            or (sym_upper in self._owned_position_entry_prices)
+            or (sym_upper in self._owned_position_directions)
         )
         self._position_entry_times.pop(symbol, None)
         self._owned_position_symbols.discard(sym_upper)
         self._owned_position_qtys.pop(sym_upper, None)
+        self._owned_position_entry_prices.pop(sym_upper, None)
+        self._owned_position_directions.pop(sym_upper, None)
         if changed:
             self._save_state()
         return pos
@@ -968,6 +1185,8 @@ class RiskManager:
         self._position_entry_times.pop(symbol, None)
         self._owned_position_symbols.discard(sym_upper)
         self._owned_position_qtys.pop(sym_upper, None)
+        self._owned_position_entry_prices.pop(sym_upper, None)
+        self._owned_position_directions.pop(sym_upper, None)
         if broker_order_ids:
             self._mark_order_key_processed(None, broker_order_ids)
 
