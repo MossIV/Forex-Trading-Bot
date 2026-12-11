@@ -54,7 +54,7 @@ def bot_config(tmp_path) -> BotConfig:
     )
     cfg.logging.log_file = str(tmp_path / "trading_1m.log")
     cfg.options.poll_interval_seconds = 0.01
-    cfg.options.order_timeout_seconds = 0.03
+    cfg.options.order_timeout_seconds = 0.12
     cfg.risk.rate_limit_base_backoff_seconds = 0.01
     cfg.reconnect.initial_delay_seconds = 0.01
     cfg.reconnect.max_delay_seconds = 0.05

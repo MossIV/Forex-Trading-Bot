@@ -133,6 +133,7 @@ class TradingBot:
             config,
             on_bar=self.handle_bar,
             on_fatal_disconnect=self.risk_manager.trigger_kill_switch,
+            clock=self._clock,
         )
 
         if stock_data_client is not None:
@@ -150,12 +151,14 @@ class TradingBot:
         self._bar_lock = asyncio.Lock()
         self._cache_lock = asyncio.Lock()
         self._last_cached_date: date | None = None
+        self._flatten_abort_event = asyncio.Event()
 
     def _sync_session_state(self, session_date: date) -> None:
         """Pure in-memory session date sync without network I/O."""
         if self.risk_manager.session_date is None or session_date > self.risk_manager.session_date:
             self.risk_manager.reset_session(session_date)
             self.strategy.on_session_reset(session_date)
+            self._flatten_abort_event.clear()
 
     async def _ensure_contract_cache(self, bar: BarData) -> None:
         """Warm/refresh the daily option contract cache outside _bar_lock so flatten is never blocked."""
@@ -266,7 +269,51 @@ class TradingBot:
                     self.risk_manager.clear_unresolved_order(key)
                     continue
 
-                if res.side.lower() == "buy":
+                side_lower = res.side.lower()
+                tracked = self.risk_manager.open_positions.get(res.symbol)
+                is_short_cover = (side_lower == "buy") and (
+                    bool(info.get("is_exit", False)) or int(info.get("direction", 1)) == -1
+                )
+                is_exit_fill = (side_lower == "sell") or is_short_cover
+
+                if is_exit_fill:
+                    if res.avg_fill_price is None:
+                        logger.warning(
+                            "Reconciled %s %s x%d missing avg_fill_price; retaining unresolved record.",
+                            res.side.upper(),
+                            res.symbol,
+                            res.filled_qty,
+                        )
+                        continue
+                    basis_entry = info.get("entry_price")
+                    if basis_entry is None and tracked is not None:
+                        basis_entry = tracked.entry_price
+                    if basis_entry is not None:
+                        direction = (
+                            -1
+                            if is_short_cover
+                            else int(info.get("direction", tracked.direction if tracked else 1))
+                        )
+                        is_stop_out = bool(info.get("is_stop_out", False))
+                        self.risk_manager.record_fill_pnl(
+                            res.symbol,
+                            filled_qty=res.filled_qty,
+                            fill_price=res.avg_fill_price,
+                            entry_price=float(basis_entry),
+                            direction=direction,
+                            exit_time=res.filled_at or ts_et,
+                            is_stop_out=is_stop_out,
+                            clear_order_key=key,
+                        )
+                    else:
+                        logger.warning(
+                            "Reconciled %s %s x%d has no persisted entry basis; clearing without PnL.",
+                            res.side.upper(),
+                            res.symbol,
+                            res.filled_qty,
+                        )
+                        self.risk_manager.clear_unresolved_order(key)
+                elif side_lower == "buy":
                     if res.avg_fill_price is None:
                         logger.warning(
                             "Reconciled BUY %s x%d missing avg_fill_price; retaining unresolved record.",
@@ -277,55 +324,36 @@ class TradingBot:
                     if await self.executor.is_target_option_position_async(
                         SimpleNamespace(symbol=res.symbol, asset_class="us_option")
                     ):
-                        entry_time = (
-                            res.filled_at
-                            or self.risk_manager.get_persisted_entry_time(res.symbol)
-                            or ts_et
-                        )
-                        self.risk_manager.record_or_merge_position(
-                            ManagedPosition(
-                                symbol=res.symbol,
-                                underlying_symbol=self.config.broker.symbol,
-                                contract_type=self._infer_option_side(res.symbol),
-                                qty=res.filled_qty,
-                                entry_price=res.avg_fill_price,
-                                entry_time=entry_time,
-                                current_price=res.avg_fill_price,
-                                entry_order_id=res.order_id,
+                        if (
+                            tracked is not None
+                            and tracked.direction == 1
+                            and (tracked.entry_order_id == res.order_id or key.startswith("pending-price-"))
+                        ):
+                            tracked.entry_price = res.avg_fill_price
+                            tracked.current_price = res.avg_fill_price
+                            tracked.entry_order_id = res.order_id
+                            self.risk_manager.record_position_opened(tracked, clear_order_key=key)
+                        else:
+                            entry_time = (
+                                res.filled_at
+                                or self.risk_manager.get_persisted_entry_time(res.symbol)
+                                or ts_et
                             )
-                        )
-                    self.risk_manager.clear_unresolved_order(key)
-                elif res.side.lower() == "sell":
-                    if res.avg_fill_price is None:
-                        logger.warning(
-                            "Reconciled SELL %s x%d missing avg_fill_price; retaining unresolved record.",
-                            res.symbol,
-                            res.filled_qty,
-                        )
-                        continue
-                    tracked = self.risk_manager.open_positions.get(res.symbol)
-                    basis_entry = info.get("entry_price")
-                    if basis_entry is None and tracked is not None:
-                        basis_entry = tracked.entry_price
-                    if basis_entry is not None:
-                        direction = int(info.get("direction", tracked.direction if tracked else 1))
-                        is_stop_out = bool(info.get("is_stop_out", False))
-                        self.risk_manager.record_fill_pnl(
-                            res.symbol,
-                            filled_qty=res.filled_qty,
-                            fill_price=res.avg_fill_price,
-                            entry_price=float(basis_entry),
-                            direction=direction,
-                            exit_time=res.filled_at or ts_et,
-                            is_stop_out=is_stop_out,
-                        )
+                            self.risk_manager.record_or_merge_position(
+                                ManagedPosition(
+                                    symbol=res.symbol,
+                                    underlying_symbol=self.config.broker.symbol,
+                                    contract_type=self._infer_option_side(res.symbol),
+                                    qty=res.filled_qty,
+                                    entry_price=res.avg_fill_price,
+                                    entry_time=entry_time,
+                                    current_price=res.avg_fill_price,
+                                    entry_order_id=res.order_id,
+                                ),
+                                clear_order_key=key,
+                            )
                     else:
-                        logger.warning(
-                            "Reconciled SELL %s x%d has no persisted entry basis; clearing without PnL.",
-                            res.symbol,
-                            res.filled_qty,
-                        )
-                    self.risk_manager.clear_unresolved_order(key)
+                        self.risk_manager.clear_unresolved_order(key)
 
             positions = await self.executor._call_with_retry(
                 "get_all_positions",
@@ -349,6 +377,12 @@ class TradingBot:
                     self.risk_manager.invalidate_flatten_for_live_exposure()
 
                 if sym not in self.risk_manager.open_positions:
+                    if entry_px <= 0.0 and self.risk_manager.has_unresolved_order_for_symbol(sym, side="buy"):
+                        logger.warning(
+                            "Deferring adoption of %s pending broker fill pricing.",
+                            sym,
+                        )
+                        continue
                     restored_entry = self.risk_manager.get_persisted_entry_time(sym) or ts_et
                     self.risk_manager.record_position_opened(
                         ManagedPosition(
@@ -443,9 +477,11 @@ class TradingBot:
             side=exit_side,
             urgent=is_stop_out,
             should_abort=lambda: self.risk_manager.should_flatten(to_et(self._clock())),
+            abort_event=self._flatten_abort_event,
             is_stop_out=is_stop_out,
             position_entry_price=position.entry_price,
             position_direction=position.direction,
+            is_exit=True,
         )
         if res.unresolved:
             logger.error(
@@ -468,6 +504,8 @@ class TradingBot:
                     is_stop_out=is_stop_out,
                     entry_price=position.entry_price,
                     direction=position.direction,
+                    order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
+                    is_exit=True,
                 )
                 logger.warning(
                     "EXIT fill %s x%d missing avg_fill_price; holding pending for broker accounting.",
@@ -571,9 +609,31 @@ class TradingBot:
             initial_quote=quote,
             max_notional_usd=self.config.risk.max_position_size_usd,
             should_abort=lambda: self.risk_manager.should_flatten(to_et(self._clock())),
+            can_submit=lambda: self.risk_manager.can_submit_entry(to_et(self._clock())),
+            abort_event=self._flatten_abort_event,
+            is_exit=False,
         )
         if res.filled_qty > 0:
-            fill_price = res.avg_fill_price if res.avg_fill_price is not None else limit_price
+            if res.avg_fill_price is None:
+                order_key = f"pending-price-{res.order_id or candidate.symbol}"
+                self.risk_manager.register_unresolved_order(
+                    order_key,
+                    symbol=candidate.symbol,
+                    side=OrderSide.BUY.value,
+                    qty=res.filled_qty,
+                    order_id=res.order_id,
+                    direction=1,
+                    order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
+                    is_exit=False,
+                )
+                logger.warning(
+                    "ENTRY fill %s x%d missing avg_fill_price; holding pending for broker pricing.",
+                    candidate.symbol,
+                    res.filled_qty,
+                )
+                return
+
+            fill_price = res.avg_fill_price
             fill_time = res.filled_at or to_et(self._clock())
             self.risk_manager.record_or_merge_position(
                 ManagedPosition(
@@ -712,16 +772,26 @@ class TradingBot:
 
     async def watchdog_tick(self, now_et: datetime | None = None) -> None:
         """Single watchdog check giving 15:30 ET flatten strict priority over reconciliation."""
-        ts_et = to_et(now_et or self._clock())
+        pre_ts = to_et(now_et or self._clock())
+        if self.risk_manager.should_flatten(pre_ts):
+            self._flatten_abort_event.set()
+
         async with self._bar_lock:
+            ts_et = to_et(now_et or self._clock())
             self._sync_session_state(ts_et.date())
             if self.risk_manager.should_flatten(ts_et):
-                await self.risk_manager.enforce_flatten_if_due(
+                self._flatten_abort_event.set()
+                completed = await self.risk_manager.enforce_flatten_if_due(
                     ts_et,
                     self.executor,
                     dry_run=self.dry_run,
                 )
+                if completed:
+                    return
+                if not self.dry_run and self.risk_manager.has_unresolved_orders:
+                    await self.reconcile_broker_positions(now_et=to_et(now_et or self._clock()))
                 return
+            self._flatten_abort_event.clear()
             if not self.dry_run and self.risk_manager.has_unresolved_orders:
                 await self.reconcile_broker_positions(now_et=ts_et)
 
@@ -747,6 +817,7 @@ class TradingBot:
         stream_task: asyncio.Task[None] | None = None
         watchdog_task: asyncio.Task[None] | None = None
         stream_exc: BaseException | None = None
+        trading_started = False
 
         try:
             for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
@@ -778,6 +849,7 @@ class TradingBot:
 
             stream_task = asyncio.create_task(self.data_stream.run(event), name="market-data-stream")
             watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
+            trading_started = True
 
             _, pending = await asyncio.wait(
                 {stream_task, watchdog_task},
@@ -810,18 +882,22 @@ class TradingBot:
                     signal.signal(sig, prev_handler)
                 except Exception:
                     pass
-            if not self.dry_run:
+            if not self.dry_run and (trading_started or self.executor.has_broker_mutation):
                 await self.executor.drain_inflight_tasks()
                 try:
-                    confirmed, remaining = await self.executor.cancel_and_confirm_all_open_orders()
+                    confirmed, remaining, remaining_symbols, remaining_sides = (
+                        await self.executor.cancel_and_confirm_all_open_orders_detailed()
+                    )
                     if not confirmed:
                         for oid in remaining:
+                            scoped_sym = remaining_symbols.get(oid)
                             self.risk_manager.register_unresolved_order(
                                 oid,
-                                symbol=self.config.broker.symbol,
-                                side="unknown",
+                                symbol=scoped_sym or self.config.broker.symbol,
+                                side=remaining_sides.get(oid, "unknown"),
                                 qty=0,
                                 order_id=oid,
+                                unscoped=not bool(scoped_sym),
                             )
                 except Exception as exc:
                     logger.warning("Failed to confirm cancel of open orders during shutdown: %s", exc)

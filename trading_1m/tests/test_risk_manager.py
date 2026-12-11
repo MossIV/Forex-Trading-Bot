@@ -303,3 +303,98 @@ def test_short_position_pnl_sign_and_record_fill_pnl() -> None:
     )
     assert pnl2 == pytest.approx(-100.0)
     assert rm.cooldown_until == make_et_dt(2026, 5, 11, 10, 25)
+
+
+def test_scoped_unresolved_matching_atomic_reconcile_and_prior_session_fill_isolation(tmp_path) -> None:
+    state_path = tmp_path / "risk_atomic.json"
+    cfg = RiskConfig(
+        max_daily_loss_usd=300.0,
+        max_position_size_usd=1000.0,
+        state_file=str(state_path),
+    )
+    rm = RiskManager(cfg, SessionConfig())
+    rm.reset_session(date(2026, 5, 11))
+
+    # Metadata preservation + scoped unknown side should only block contract A, never contract B
+    rm.register_unresolved_order(
+        "ord-a",
+        symbol="SPY260511C00500000",
+        side="sell",
+        qty=2,
+        order_id="ord-a",
+        is_stop_out=True,
+        entry_price=2.50,
+        direction=1,
+        is_exit=True,
+    )
+    rm.register_unresolved_order(
+        "ord-a",
+        symbol="SPY",
+        side="unknown",
+        qty=0,
+        order_id="ord-a",
+        unscoped=True,
+    )
+    info_a = rm.unresolved_orders["ord-a"]
+    assert info_a["symbol"] == "SPY260511C00500000"
+    assert info_a["side"] == "sell"
+    assert info_a["entry_price"] == pytest.approx(2.50)
+    assert info_a["unscoped"] is False
+    assert rm.has_unresolved_order_for_symbol("SPY260511C00500000") is True
+    assert rm.has_unresolved_order_for_symbol("SPY260511P00495000") is False
+
+    # Atomic key removal + PnL booking + idempotent replay on reload
+    realized = rm.record_fill_pnl(
+        "SPY260511C00500000",
+        filled_qty=2,
+        fill_price=2.00,
+        entry_price=2.50,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 11, 0),
+        is_stop_out=True,
+        clear_order_key="ord-a",
+    )
+    assert realized == pytest.approx(-100.0)
+    assert "ord-a" not in rm.unresolved_orders
+
+    rm_reloaded = RiskManager(cfg, SessionConfig())
+    rm_reloaded.reset_session(date(2026, 5, 11))
+    replay = rm_reloaded.record_fill_pnl(
+        "SPY260511C00500000",
+        filled_qty=2,
+        fill_price=2.00,
+        entry_price=2.50,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 11, 0),
+        is_stop_out=True,
+        clear_order_key="ord-a",
+    )
+    assert replay == pytest.approx(0.0)
+    assert rm_reloaded.realized_pnl_usd == pytest.approx(-100.0)
+
+    # Prior-session (Monday) fill reconciled on Tuesday does NOT count against Tuesday's loss limit
+    rm_reloaded.reset_session(date(2026, 5, 12))
+    rm_reloaded.register_unresolved_order(
+        "ord-mon",
+        symbol="SPY260511C00500000",
+        side="sell",
+        qty=2,
+        order_id="ord-mon",
+        entry_price=3.00,
+        direction=1,
+        is_exit=True,
+    )
+    mon_pnl = rm_reloaded.record_fill_pnl(
+        "SPY260511C00500000",
+        filled_qty=2,
+        fill_price=1.00,
+        entry_price=3.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 15, 20),
+        is_stop_out=True,
+        clear_order_key="ord-mon",
+    )
+    assert mon_pnl == pytest.approx(-400.0)
+    assert rm_reloaded.realized_pnl_usd == pytest.approx(0.0)
+    assert rm_reloaded.kill_switch_active is False
+    assert "ord-mon" not in rm_reloaded.unresolved_orders

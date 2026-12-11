@@ -940,3 +940,242 @@ async def test_live_clock_cutoff_filled_at_merge_dry_run_isolation_and_fatal_str
     bot_fatal.config.watchdog_interval_seconds = 10.0
     with pytest.raises(RuntimeError, match="max consecutive failures"):
         await asyncio.wait_for(bot_fatal.run(asyncio.Event()), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_main_hardening_findings_coverage(bot_config, tmp_path) -> None:
+    from types import SimpleNamespace
+    from alpaca.trading.enums import AssetClass, OrderSide, OrderStatus
+    from trading_1m.models import ManagedPosition, OptionQuote, OptionSideType
+    from trading_1m.options_executor import OptionsExecutor
+    from trading_1m.risk_manager import RiskManager
+
+    # 1. Watchdog 15:30 ET flatten incomplete due to unresolved exit -> reconciles so next tick flattens
+    rm_wd = RiskManager(bot_config.risk, bot_config.session)
+    rm_wd.reset_session(date(2026, 5, 11))
+    rm_wd.record_position_opened(
+        ManagedPosition(
+            symbol="SPY260511C00500000",
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm_wd.register_unresolved_order("ord-stale", symbol="SPY260511C00500000", side="sell", qty=1, order_id="ord-stale", is_exit=True)
+
+    class _WdTrading:
+        def __init__(self) -> None:
+            self.submitted = []
+
+        def get_orders(self, _req=None):
+            return []
+
+        def get_order_by_id(self, oid: str):
+            if oid == "ord-stale":
+                return SimpleNamespace(id=oid, symbol="SPY260511C00500000", side=OrderSide.SELL, status=OrderStatus.CANCELED, filled_qty="0", filled_avg_price=None)
+            return SimpleNamespace(id=oid, symbol="SPY260511C00500000", side=OrderSide.SELL, status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.05")
+
+        def get_all_positions(self):
+            if self.submitted:
+                return []
+            return [SimpleNamespace(symbol="SPY260511C00500000", qty="1", avg_entry_price="2.00", current_price="2.05", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")]
+
+        def submit_order(self, req):
+            self.submitted.append(req)
+            return SimpleNamespace(id="flat-now", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.05")
+
+    wd_trading = _WdTrading()
+    exec_wd = OptionsExecutor(
+        bot_config,
+        trading_client=wd_trading,  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(get_option_latest_quote=lambda _r: {"SPY260511C00500000": SimpleNamespace(bid_price=2.02, ask_price=2.08, bid_size=10, ask_size=10, timestamp=None)}),  # type: ignore[arg-type]
+        risk_manager=rm_wd,
+    )
+    bot_wd = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_wd,
+        executor=exec_wd,
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 30),
+    )
+    await bot_wd.watchdog_tick()
+    assert rm_wd.has_unresolved_orders is False
+    assert rm_wd.flattened_today is False
+    await bot_wd.watchdog_tick()
+    assert len(wd_trading.submitted) == 1
+    assert rm_wd.flattened_today is True
+
+    # 2. Reconciled buy-to-cover (direction=-1, is_exit=True) books short-cover loss & cooldown
+    rm_short = RiskManager(bot_config.risk, bot_config.session)
+    rm_short.reset_session(date(2026, 5, 11))
+    rm_short.register_unresolved_order(
+        "cov-1",
+        symbol="SPY260511C00500000",
+        side="buy",
+        qty=1,
+        order_id="cov-1",
+        entry_price=2.00,
+        direction=-1,
+        is_stop_out=True,
+        is_exit=True,
+    )
+
+    class _ShortCovTrading:
+        def get_order_by_id(self, oid: str):
+            return SimpleNamespace(
+                id=oid,
+                symbol="SPY260511C00500000",
+                side=OrderSide.BUY,
+                qty="1",
+                status=OrderStatus.FILLED,
+                filled_qty="1",
+                filled_avg_price="2.50",
+                filled_at=make_et_dt(2026, 5, 11, 11, 0),
+            )
+
+        def get_all_positions(self):
+            return []
+
+    exec_short = OptionsExecutor(
+        bot_config,
+        trading_client=_ShortCovTrading(),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+        risk_manager=rm_short,
+    )
+    bot_short = TradingBot(bot_config, dry_run=False, risk_manager=rm_short, executor=exec_short, clock=lambda: make_et_dt(2026, 5, 11, 11, 1))
+    await bot_short.reconcile_broker_positions()
+    assert rm_short.realized_pnl_usd == pytest.approx(-50.0)
+    assert rm_short.cooldown_until == make_et_dt(2026, 5, 11, 11, 5)
+    assert rm_short.open_positions == {}
+
+    # 3. Live entry missing avg_fill_price stays pending instead of using limit_price
+    rm_unpriced = RiskManager(bot_config.risk, bot_config.session)
+    rm_unpriced.reset_session(date(2026, 5, 11))
+    order_fetch_count = 0
+
+    def _get_unpriced_order(_id: str):
+        nonlocal order_fetch_count
+        order_fetch_count += 1
+        avg_px = None if order_fetch_count == 1 else "1.95"
+        return SimpleNamespace(
+            id="ent-unp",
+            symbol="SPY260511C00500000",
+            side=OrderSide.BUY,
+            qty="1",
+            status=OrderStatus.FILLED,
+            filled_qty="1",
+            filled_avg_price=avg_px,
+            filled_at=make_et_dt(2026, 5, 11, 10, 0),
+        )
+
+    tr_unpriced = SimpleNamespace(
+        get_option_contracts=lambda _r: SimpleNamespace(
+            option_contracts=[SimpleNamespace(symbol="SPY260511C00500000", underlying_symbol="SPY", type="call", strike_price="500.0", expiration_date=date(2026, 5, 11), open_interest="2000")],
+            next_page_token=None,
+        ),
+        submit_order=lambda _r: SimpleNamespace(id="ent-unp", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price=None),
+        get_order_by_id=_get_unpriced_order,
+        get_all_positions=lambda: [SimpleNamespace(symbol="SPY260511C00500000", qty="1", avg_entry_price="1.95", current_price="1.95", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")],
+    )
+    od_unpriced = SimpleNamespace(
+        get_option_latest_quote=lambda _r: {"SPY260511C00500000": SimpleNamespace(bid_price=2.00, ask_price=2.02, bid_size=10, ask_size=10, timestamp=None)}
+    )
+    exec_unpriced = OptionsExecutor(bot_config, trading_client=tr_unpriced, option_data_client=od_unpriced, risk_manager=rm_unpriced)  # type: ignore[arg-type]
+    bot_unpriced = TradingBot(bot_config, dry_run=False, risk_manager=rm_unpriced, executor=exec_unpriced, clock=lambda: make_et_dt(2026, 5, 11, 10, 0))
+    await bot_unpriced._handle_entry(OptionSideType.CALL, make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0), "test")
+    assert rm_unpriced.open_positions == {}
+    assert "pending-price-ent-unp" in rm_unpriced.unresolved_orders
+    await bot_unpriced.reconcile_broker_positions()
+    assert rm_unpriced.open_positions["SPY260511C00500000"].entry_price == pytest.approx(1.95)
+    assert "pending-price-ent-unp" not in rm_unpriced.unresolved_orders
+
+    # 4. Watchdog 15:30 ET interrupts regular exit poll via _flatten_abort_event and samples post-lock clock
+    now_clock = [make_et_dt(2026, 5, 11, 15, 29, 58)]
+    bot_config.options.order_timeout_seconds = 5.0
+    bot_config.options.poll_interval_seconds = 2.0
+    rm_pre = RiskManager(bot_config.risk, bot_config.session)
+    rm_pre.reset_session(date(2026, 5, 11))
+    rm_pre.record_position_opened(
+        ManagedPosition(symbol="SPY260511C00500000", underlying_symbol="SPY", contract_type=OptionSideType.CALL, qty=1, entry_price=2.00, entry_time=make_et_dt(2026, 5, 11, 10, 0))
+    )
+    pos_pre = rm_pre.open_positions["SPY260511C00500000"]
+    poll_entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class _AbortableExitTrading:
+        def __init__(self) -> None:
+            self.canceled = []
+            self.submitted = []
+
+        def submit_order(self, req):
+            self.submitted.append(req)
+            oid = f"o-{len(self.submitted)}"
+            return SimpleNamespace(id=oid, status=OrderStatus.NEW if len(self.submitted) == 1 else OrderStatus.FILLED, filled_qty="0" if len(self.submitted) == 1 else "1", filled_avg_price=None if len(self.submitted) == 1 else "2.02")
+
+        def get_order_by_id(self, oid: str):
+            loop.call_soon_threadsafe(poll_entered.set)
+            st = OrderStatus.CANCELED if oid in self.canceled else (OrderStatus.NEW if oid == "o-1" else OrderStatus.FILLED)
+            return SimpleNamespace(id=oid, status=st, filled_qty="0" if oid == "o-1" else "1", filled_avg_price=None if oid == "o-1" else "2.02")
+
+        def cancel_order_by_id(self, oid: str):
+            self.canceled.append(oid)
+
+        def get_orders(self, _req=None):
+            return []
+
+        def get_all_positions(self):
+            if len(self.submitted) >= 2:
+                return []
+            return [SimpleNamespace(symbol="SPY260511C00500000", qty="1", avg_entry_price="2.00", current_price="2.02", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")]
+
+    tr_pre = _AbortableExitTrading()
+    exec_pre = OptionsExecutor(
+        bot_config,
+        trading_client=tr_pre,  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(get_option_latest_quote=lambda _r: {"SPY260511C00500000": SimpleNamespace(bid_price=2.00, ask_price=2.04, bid_size=10, ask_size=10, timestamp=None)}),  # type: ignore[arg-type]
+        risk_manager=rm_pre,
+    )
+    bot_pre = TradingBot(bot_config, dry_run=False, risk_manager=rm_pre, executor=exec_pre, clock=lambda: now_clock[0])
+
+    async def _run_regular_exit():
+        async with bot_pre._bar_lock:
+            await bot_pre._handle_exit(pos_pre, now_clock[0], "tp", False)
+
+    exit_task = asyncio.create_task(_run_regular_exit())
+    await asyncio.wait_for(poll_entered.wait(), timeout=2.0)
+    now_clock[0] = make_et_dt(2026, 5, 11, 15, 30, 1)
+    await asyncio.wait_for(bot_pre.watchdog_tick(), timeout=2.0)
+    await asyncio.wait_for(exit_task, timeout=2.0)
+    assert tr_pre.canceled == ["o-1"]
+    assert rm_pre.flattened_today is True
+
+    # 5. Startup failure in seed_session_indicators does NOT cancel pre-existing broker orders
+    cancel_calls = 0
+
+    class _PreexistingTrading:
+        def get_orders(self, _req=None):
+            nonlocal cancel_calls
+            cancel_calls += 1
+            return []
+
+        def cancel_orders(self):
+            nonlocal cancel_calls
+            cancel_calls += 1
+            return []
+
+    class _ExplodingStockClient:
+        def get_stock_bars(self, _req):
+            return SimpleNamespace(data={"SPY": ["bad-bar"]})
+
+    bot_startup_fail = TradingBot(
+        bot_config,
+        dry_run=False,
+        executor=OptionsExecutor(bot_config, trading_client=_PreexistingTrading(), option_data_client=SimpleNamespace()),  # type: ignore[arg-type]
+        stock_data_client=_ExplodingStockClient(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 5),
+    )
+    with pytest.raises(AttributeError):
+        await bot_startup_fail.run(asyncio.Event())
+    assert cancel_calls == 0

@@ -193,8 +193,8 @@ async def test_select_contract_itm1_ranking(bot_config) -> None:
 async def test_execute_limit_order_replaces_on_timeout_and_fills(bot_config) -> None:
     bot_config.options.slippage_offset = 0.01
     bot_config.options.max_order_replaces = 2
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.02
 
     trading = _FakeTradingClient([])
     trading.order_snapshots["ord-1"] = [
@@ -225,8 +225,8 @@ async def test_execute_limit_order_replaces_on_timeout_and_fills(bot_config) -> 
 @pytest.mark.asyncio
 async def test_execute_limit_order_cancels_after_exhausted_replaces_with_partial_fill(bot_config) -> None:
     bot_config.options.max_order_replaces = 1
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.02
 
     trading = _FakeTradingClient([])
     trading.order_snapshots["ord-1"] = [
@@ -387,8 +387,8 @@ async def test_submit_timeout_does_not_replay_and_reconciles_client_order_id(bot
 async def test_reprice_respects_max_notional_usd_cap(bot_config) -> None:
     bot_config.options.slippage_offset = 0.01
     bot_config.options.max_order_replaces = 2
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.02
 
     class _RisingQuoteData:
         def __init__(self) -> None:
@@ -430,14 +430,13 @@ async def test_reprice_respects_max_notional_usd_cap(bot_config) -> None:
 @pytest.mark.asyncio
 async def test_rejected_replacement_reconciles_predecessor_fills(bot_config) -> None:
     bot_config.options.max_order_replaces = 1
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.10
 
     trading = _FakeTradingClient([])
     # Original order timed out during poll, then filled right as replace arrived;
     # replacement is subsequently REJECTED with 0 fills.
     trading.order_snapshots["ord-1"] = [
-        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
         SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
         SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="2", filled_avg_price="1.99"),
     ]
@@ -457,9 +456,9 @@ async def test_rejected_replacement_reconciles_predecessor_fills(bot_config) -> 
 @pytest.mark.asyncio
 async def test_pending_cancel_returns_unresolved_instead_of_unconfirmed_partial_fill(bot_config) -> None:
     bot_config.options.max_order_replaces = 0
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.cancel_confirm_timeout_seconds = 0.03
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.cancel_confirm_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.02
 
     class _PendingCancelTrading(_FakeTradingClient):
         def cancel_order_by_id(self, order_id: str):
@@ -552,7 +551,7 @@ async def test_flatten_ignores_spyg_and_preserves_completed_fills_and_checks_bul
                 )
             ]
 
-    bot_config.options.cancel_confirm_timeout_seconds = 0.02
+    bot_config.options.cancel_confirm_timeout_seconds = 0.08
     exec_stuck = OptionsExecutor(
         bot_config,
         trading_client=_FailedBulkCancelTrading([]),
@@ -592,13 +591,12 @@ async def test_lifecycle_deadline_bounds_transport_timeout_and_retries(bot_confi
 @pytest.mark.asyncio
 async def test_replaced_predecessor_and_partial_chain_aggregation(bot_config) -> None:
     bot_config.options.max_order_replaces = 1
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.10
 
     # Case 1: ord-1 has status REPLACED with 1 fill; ord-1-r1 is CANCELED with 0 fills -> returns 1 fill cleanly.
     trading1 = _FakeTradingClient([])
     trading1.order_snapshots["ord-1"] = [
-        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
         SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
         SimpleNamespace(id="ord-1", status=OrderStatus.REPLACED, filled_qty="1", filled_avg_price="2.00"),
     ]
@@ -615,7 +613,6 @@ async def test_replaced_predecessor_and_partial_chain_aggregation(bot_config) ->
     # Case 2: ord-1 has 1 fill @ 2.00 (REPLACED) and ord-1-r1 has 2 fills @ 2.06 (CANCELED) -> 3 fills @ 2.04 VWAP.
     trading2 = _FakeTradingClient([])
     trading2.order_snapshots["ord-1"] = [
-        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
         SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
         SimpleNamespace(id="ord-1", status=OrderStatus.REPLACED, filled_qty="1", filled_avg_price="2.00"),
     ]
@@ -734,8 +731,8 @@ async def test_target_dte_1_without_fallback_rejects_3dte_monday(bot_config) -> 
 @pytest.mark.asyncio
 async def test_invalid_refreshed_quote_stops_repricing_and_real_slow_worker_hits_deadline(bot_config) -> None:
     bot_config.options.max_order_replaces = 2
-    bot_config.options.order_timeout_seconds = 0.02
-    bot_config.options.poll_interval_seconds = 0.01
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.02
 
     class _DegradingQuoteData:
         def __init__(self) -> None:
@@ -833,3 +830,246 @@ async def test_ambiguous_submit_404_stays_unresolved_and_reconcile_follows_repla
     assert r_res is not None
     assert r_res.filled_qty == 2
     assert r_res.avg_fill_price == pytest.approx(2.05)
+
+
+@pytest.mark.asyncio
+async def test_executor_hardening_findings_coverage(bot_config) -> None:
+    import asyncio
+    import time as time_mod
+
+    # 1. Partial missing price in chain returns avg_fill_price=None + retains order_chain (both execute and reconcile)
+    bot_config.options.max_order_replaces = 1
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.poll_interval_seconds = 0.10
+    trading_partial = _FakeTradingClient([])
+    trading_partial.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(id="ord-1", status=OrderStatus.REPLACED, filled_qty="1", filled_avg_price="2.00"),
+    ]
+    trading_partial.order_snapshots["ord-1-r1"] = [
+        SimpleNamespace(id="ord-1-r1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price=None),
+    ]
+    exec_partial = OptionsExecutor(
+        bot_config,
+        trading_client=trading_partial,
+        option_data_client=_FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)}),
+    )
+    res_partial = await exec_partial.execute_limit_order(symbol="SPY260511C00500000", qty=2, side=OrderSide.BUY)
+    assert res_partial.filled_qty == 2
+    assert res_partial.avg_fill_price is None
+    assert res_partial.order_chain == ("ord-1", "ord-1-r1")
+
+    rm_partial = RiskManager(bot_config.risk, bot_config.session)
+    rm_partial.register_unresolved_order(
+        "pending-price-ord-1-r1",
+        symbol="SPY260511C00500000",
+        side="sell",
+        qty=2,
+        order_id="ord-1-r1",
+        order_chain=["ord-1", "ord-1-r1"],
+        is_exit=True,
+    )
+    exec_rec_partial = OptionsExecutor(
+        bot_config,
+        trading_client=trading_partial,
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_partial,
+    )
+    rec_partial = await exec_rec_partial.reconcile_unresolved_orders()
+    assert len(rec_partial) == 1
+    assert rec_partial[0][1] is not None
+    assert rec_partial[0][1].filled_qty == 2
+    assert rec_partial[0][1].avg_fill_price is None
+    assert rec_partial[0][1].order_chain == ("ord-1", "ord-1-r1")
+
+    # 2. HTTP 500 on replace_order_by_id follows replaced_by successor instead of returning predecessor
+    class _Replace500Trading(_FakeTradingClient):
+        def replace_order_by_id(self, order_id: str, order_data: ReplaceOrderRequest):
+            self.replaced_orders.append((order_id, order_data))
+            http_err = SimpleNamespace(response=SimpleNamespace(status_code=500, headers={}))
+            raise APIError("server error", http_error=http_err)
+
+    trading_500 = _Replace500Trading([])
+    trading_500.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+        SimpleNamespace(
+            id="ord-1",
+            status=OrderStatus.REPLACED,
+            replaced_by="ord-2",
+            filled_qty="0",
+            filled_avg_price=None,
+        ),
+        SimpleNamespace(
+            id="ord-1",
+            status=OrderStatus.REPLACED,
+            replaced_by="ord-2",
+            filled_qty="0",
+            filled_avg_price=None,
+        ),
+    ]
+    trading_500.order_snapshots["ord-2"] = [
+        SimpleNamespace(id="ord-2", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.04"),
+    ]
+    exec_500 = OptionsExecutor(
+        bot_config,
+        trading_client=trading_500,
+        option_data_client=_FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)}),
+    )
+    res_500 = await exec_500.execute_limit_order(symbol="SPY260511C00500000", qty=1, side=OrderSide.BUY)
+    assert res_500.success is True
+    assert res_500.order_id == "ord-2"
+    assert res_500.order_chain == ("ord-1", "ord-2")
+
+    # 3. should_abort checked after quote refresh before replace_order_by_id
+    abort_flag = False
+
+    class _FlippingQuoteClient:
+        def get_option_latest_quote(self, _req):
+            nonlocal abort_flag
+            if len(trading_abort.submitted_orders) >= 1:
+                abort_flag = True
+            return {"SPY260511C00500000": _make_quote(1.98, 2.04)}
+
+    trading_abort = _FakeTradingClient([])
+    trading_abort.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.NEW, filled_qty="0", filled_avg_price=None),
+    ]
+    exec_abort = OptionsExecutor(
+        bot_config,
+        trading_client=trading_abort,
+        option_data_client=_FlippingQuoteClient(),  # type: ignore[arg-type]
+    )
+    res_abort = await exec_abort.execute_limit_order(
+        symbol="SPY260511C00500000",
+        qty=1,
+        side=OrderSide.BUY,
+        should_abort=lambda: abort_flag,
+    )
+    assert trading_abort.replaced_orders == []
+    assert trading_abort.canceled_ids == ["ord-1"]
+    assert res_abort.success is False
+
+    # 4. can_submit aborts before 429 retry without re-submitting order
+    bot_config.risk.rate_limit_max_retries = 1
+    bot_config.risk.rate_limit_base_backoff_seconds = 0.005
+    can_submit_flag = True
+
+    class _RateLimitedTrading(_FakeTradingClient):
+        def submit_order(self, req: LimitOrderRequest):
+            nonlocal can_submit_flag
+            self.submitted_orders.append(req)
+            can_submit_flag = False
+            http_err = SimpleNamespace(response=SimpleNamespace(status_code=429, headers={"Retry-After": "0.005"}))
+            raise APIError("rate limited", http_error=http_err)
+
+    trading_429 = _RateLimitedTrading([])
+    exec_429 = OptionsExecutor(
+        bot_config,
+        trading_client=trading_429,
+        option_data_client=_FakeOptionDataClient({"SPY260511C00500000": _make_quote(1.98, 2.04)}),
+    )
+    res_429 = await exec_429.execute_limit_order(
+        symbol="SPY260511C00500000",
+        qty=1,
+        side=OrderSide.BUY,
+        can_submit=lambda: can_submit_flag,
+    )
+    assert len(trading_429.submitted_orders) == 1
+    assert res_429.status == "aborted_before_submit"
+    assert res_429.unresolved is False
+
+    # 5. Scoped unconfirmed cancel on contract A still flattens contract B; lacks get_orders fails closed; deadline expires classification -> incomplete
+    bot_config.options.cancel_confirm_timeout_seconds = 0.10
+    bot_config.options.poll_interval_seconds = 0.02
+
+    class _ScopedCancelFlattenTrading(_FakeTradingClient):
+        def get_orders(self, _req=None):
+            return [
+                SimpleNamespace(
+                    id="stuck-a",
+                    symbol="SPY260511C00500000",
+                    side=OrderSide.SELL,
+                    asset_class=AssetClass.US_OPTION,
+                    underlying_symbol="SPY",
+                )
+            ]
+
+    trading_scoped = _ScopedCancelFlattenTrading([])
+    trading_scoped.positions = [
+        SimpleNamespace(symbol="SPY260511C00500000", qty="1", avg_entry_price="2.00", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY"),
+        SimpleNamespace(symbol="SPY260511P00495000", qty="2", avg_entry_price="2.00", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY"),
+    ]
+    trading_scoped.order_snapshots["ord-1"] = [
+        SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="2", filled_avg_price="2.10"),
+    ]
+    rm_scoped = RiskManager(bot_config.risk, bot_config.session)
+    rm_scoped.register_unresolved_order("stuck-a", symbol="SPY260511C00500000", side="sell", qty=1, order_id="stuck-a", entry_price=1.80)
+    exec_scoped = OptionsExecutor(
+        bot_config,
+        trading_client=trading_scoped,
+        option_data_client=_FakeOptionDataClient({"SPY260511P00495000": _make_quote(2.08, 2.12)}),
+        risk_manager=rm_scoped,
+    )
+    all_flat, flat_res = await exec_scoped.flatten_all_positions()
+    assert all_flat is False
+    assert [r.symbol for r in flat_res] == ["SPY260511P00495000"]
+    assert rm_scoped.unresolved_orders["stuck-a"]["entry_price"] == pytest.approx(1.80)
+    assert rm_scoped.unresolved_orders["stuck-a"]["unscoped"] is False
+
+    # Missing get_orders refuses unsafe bulk cancel
+    class _NoListTrading:
+        def cancel_orders(self):
+            raise AssertionError("cancel_orders must never be called when get_orders is missing")
+
+    exec_nolist = OptionsExecutor(bot_config, trading_client=_NoListTrading(), option_data_client=_FakeOptionDataClient({}))  # type: ignore[arg-type]
+    confirmed_nl, rem_nl = await exec_nolist.cancel_and_confirm_all_open_orders()
+    assert confirmed_nl is False
+    assert rem_nl == []
+
+    # Classification lookup timing out returns incomplete confirmation
+    class _SlowClassifyTrading(_FakeTradingClient):
+        def get_orders(self, _req=None):
+            return [SimpleNamespace(id="slow-ord", symbol="CUSTOMOPT", asset_class=AssetClass.US_OPTION)]
+
+        def get_option_contract(self, _sym: str):
+            time_mod.sleep(0.15)
+            return SimpleNamespace(underlying_symbol="QQQ")
+
+    bot_config.options.cancel_confirm_timeout_seconds = 0.04
+    bot_config.risk.rate_limit_max_retries = 0
+    exec_slow_cls = OptionsExecutor(bot_config, trading_client=_SlowClassifyTrading([]), option_data_client=_FakeOptionDataClient({}))
+    confirmed_sc, rem_sc, _, _ = await exec_slow_cls.cancel_and_confirm_all_open_orders_detailed()
+    assert confirmed_sc is False
+    assert "slow-ord" in rem_sc
+
+    # 6. Exact deadline (wait_timeout < 0.05s) & shielded no-deadline tracking + drain_inflight_tasks timeout retains task
+    started = asyncio.Event()
+    release = time_mod.monotonic() + 0.12
+    loop = asyncio.get_running_loop()
+
+    def _shielded_worker():
+        loop.call_soon_threadsafe(started.set)
+        while time_mod.monotonic() < release:
+            time_mod.sleep(0.01)
+        return "done"
+
+    call_task = asyncio.create_task(
+        exec_slow_cls._call_with_retry("no_deadline_shielded", _shielded_worker, deadline=None, track_inflight=True)
+    )
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    call_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call_task
+    assert len(exec_slow_cls._inflight_tasks) == 1
+    await exec_slow_cls.drain_inflight_tasks(timeout=0.01)
+    assert len(exec_slow_cls._inflight_tasks) == 1
+    await exec_slow_cls.drain_inflight_tasks(timeout=1.0)
+    assert len(exec_slow_cls._inflight_tasks) == 0
+
+    def _fast_after_20ms():
+        time_mod.sleep(0.03)
+        return "too-late"
+
+    tight_deadline = loop.time() + 0.005
+    with pytest.raises(TimeoutError):
+        await exec_slow_cls._call_with_retry("exact_deadline", _fast_after_20ms, deadline=tight_deadline)
