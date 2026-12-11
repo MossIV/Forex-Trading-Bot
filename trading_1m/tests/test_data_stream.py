@@ -403,3 +403,121 @@ async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config, 
     await stream_rth.run(asyncio.Event())
     assert stream_rth.consecutive_failures == 2
     assert len(fatal_rth) == 1
+
+
+@pytest.mark.asyncio
+async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recovery(
+    bot_config,
+    monkeypatch,
+) -> None:
+    from datetime import timedelta
+    from alpaca.data.live.stock import StockDataStream
+    from conftest import make_bar
+    from trading_1m.data_stream import ManagedStockDataStream
+
+    # 1. Stalled greeting inside StockDataStream._connect times out using auth_timeout_seconds
+    async def _stalled_connect(self) -> None:
+        await asyncio.sleep(5.0)
+
+    monkeypatch.setattr(StockDataStream, "_connect", _stalled_connect)
+    managed = ManagedStockDataStream(
+        api_key="k",
+        secret_key="s",
+        feed=bot_config.broker.data_feed.to_alpaca_feed(),
+        data_timeout=1.0,
+        auth_timeout_seconds=0.05,
+    )
+    with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+        await managed._connect()
+
+    # 2. Weekday market holiday (calendar returning None) does not count toward fatal inactivity limit
+    bot_config.reconnect.max_consecutive_failures = 2
+    bot_config.reconnect.initial_delay_seconds = 0.01
+    bot_config.reconnect.jitter_fraction = 0.0
+    fatal_hol: list[str] = []
+    holiday_polls = 0
+
+    class _HolidayStream:
+        def __init__(self) -> None:
+            self._handler = None
+            self._stopping = False
+
+        def set_disconnect_handler(self, h) -> None:
+            self._handler = h
+
+        def subscribe_bars(self, _h, *_s) -> None:
+            return None
+
+        def stop(self) -> None:
+            self._stopping = True
+
+        async def stop_ws(self) -> None:
+            self._stopping = True
+
+        async def close(self) -> None:
+            return None
+
+        async def _run_forever(self) -> None:
+            nonlocal holiday_polls
+            shutdown_hol.set() if holiday_polls >= 3 else None
+            while not self._stopping:
+                holiday_polls += 1
+                if holiday_polls >= 3:
+                    shutdown_hol.set()
+                    return
+                assert self._handler is not None
+                if not await self._handler("stale holiday feed", is_data_timeout=True):
+                    self.stop()
+                    return
+
+    shutdown_hol = asyncio.Event()
+    stream_hol = MarketDataStream(
+        bot_config,
+        on_bar=lambda _b: asyncio.sleep(0),
+        on_fatal_disconnect=fatal_hol.append,
+        stream_factory=lambda _c: _HolidayStream(),
+        clock=lambda: make_et_dt(2026, 5, 25, 10, 0),  # Monday holiday at 10:00 ET
+        session_schedule_provider=lambda _d: None,
+    )
+    await stream_hol.run(shutdown_hol)
+    assert holiday_polls >= 3
+    assert stream_hol.consecutive_failures == 0
+    assert fatal_hol == []
+
+    # 3. Reconnect gap triggers gap recovery BEFORE forwarding resumed bar; failure marks history degraded
+    gap_calls: list[tuple[datetime, datetime]] = []
+    delivered: list[datetime] = []
+
+    async def _gap_ok(after_min: datetime, before_min: datetime) -> bool:
+        gap_calls.append((after_min, before_min))
+        return True
+
+    async def _record_bar(b: BarData) -> None:
+        delivered.append(b.minute_key)
+
+    stream_gap = MarketDataStream(
+        bot_config,
+        on_bar=_record_bar,
+        gap_recovery_handler=_gap_ok,
+    )
+    await stream_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    # Simulate disconnect-driven reconnect needing gap recovery
+    sh = asyncio.Event()
+    assert await stream_gap._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
+    await stream_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=501.0))
+    assert gap_calls == [(make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5))]
+    assert delivered == [make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5)]
+    assert stream_gap.history_degraded is False
+
+    # Failed gap backfill marks history_degraded=True until next session
+    async def _gap_fail(_a: datetime, _b: datetime) -> bool:
+        return False
+
+    stream_bad = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_gap_fail)
+    await stream_bad.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    assert await stream_bad._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
+    await stream_bad.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 3), close=501.0))
+    assert stream_bad.history_degraded is True
+    # Next session resets history_degraded
+    await stream_bad.handle_raw_bar(make_bar(make_et_dt(2026, 5, 12, 9, 30), close=502.0))
+    assert stream_bad.history_degraded is False

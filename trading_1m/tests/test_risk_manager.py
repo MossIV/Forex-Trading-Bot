@@ -629,3 +629,105 @@ async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None
     # Matching paper context restores state cleanly
     rm_same = RiskManager(RiskConfig(state_file=str(ctx_path)), SessionConfig(), state_context=paper_ctx)
     assert rm_same.realized_pnl_usd == pytest.approx(500.0)
+
+    # 4. Separate keyed storage: writing live state does NOT clobber sibling paper context
+    rm_live.reset_session(date(2026, 5, 11))
+    rm_live.register_unresolved_order("live-ord-1", symbol=sym, side="buy", qty=1, is_exit=False)
+    rm_paper_again = RiskManager(RiskConfig(state_file=str(ctx_path)), SessionConfig(), state_context=paper_ctx)
+    assert rm_paper_again.realized_pnl_usd == pytest.approx(500.0)
+    assert rm_paper_again.unresolved_orders == {}
+
+    # 5. Persisted bot-owned entry price & direction survive restart even after live open_positions cleared
+    own_path = tmp_path / "rm_owned_basis.json"
+    rm_basis = RiskManager(RiskConfig(state_file=str(own_path)), SessionConfig())
+    rm_basis.reset_session(date(2026, 5, 11))
+    rm_basis.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm_basis_reloaded = RiskManager(RiskConfig(state_file=str(own_path)), SessionConfig())
+    assert rm_basis_reloaded.get_owned_entry_price(sym) == pytest.approx(2.00)
+    assert rm_basis_reloaded.get_owned_direction(sym) == 1
+
+    # 6. Transactional rollback in record_fill_pnl when _save_state fails -> retry books PnL once
+    fail_path = tmp_path / "rm_tx.json"
+    rm_tx = RiskManager(RiskConfig(state_file=str(fail_path)), SessionConfig())
+    rm_tx.reset_session(date(2026, 5, 11))
+    rm_tx.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm_tx.register_unresolved_order(
+        "tx-exit-1",
+        symbol=sym,
+        side="sell",
+        qty=1,
+        order_id="ord-tx-1",
+        entry_price=2.00,
+        direction=1,
+        is_exit=True,
+    )
+    orig_save = rm_tx._save_state
+
+    def _boom_save() -> None:
+        raise OSError("disk full")
+
+    rm_tx._save_state = _boom_save  # type: ignore[method-assign]
+    with pytest.raises(OSError, match="disk full"):
+        rm_tx.record_fill_pnl(
+            sym,
+            filled_qty=1,
+            fill_price=3.00,
+            entry_price=2.00,
+            direction=1,
+            exit_time=make_et_dt(2026, 5, 11, 11, 0),
+            is_stop_out=False,
+            clear_order_key="tx-exit-1",
+            broker_order_ids=["ord-tx-1"],
+        )
+    # Full rollback verified: PnL still 0, position & unresolved order still intact
+    assert rm_tx.realized_pnl_usd == pytest.approx(0.0)
+    assert sym in rm_tx.open_positions
+    assert "tx-exit-1" in rm_tx.unresolved_orders
+
+    rm_tx._save_state = orig_save  # type: ignore[method-assign]
+    pnl_ok = rm_tx.record_fill_pnl(
+        sym,
+        filled_qty=1,
+        fill_price=3.00,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 11, 0),
+        is_stop_out=False,
+        clear_order_key="tx-exit-1",
+        broker_order_ids=["ord-tx-1"],
+    )
+    assert pnl_ok == pytest.approx(100.0)
+    assert rm_tx.realized_pnl_usd == pytest.approx(100.0)
+    # Replay after successful save stays idempotent (0.0)
+    assert (
+        rm_tx.record_fill_pnl(
+            sym,
+            filled_qty=1,
+            fill_price=3.00,
+            entry_price=2.00,
+            direction=1,
+            exit_time=make_et_dt(2026, 5, 11, 11, 0),
+            is_stop_out=False,
+            clear_order_key="tx-exit-1",
+            broker_order_ids=["ord-tx-1"],
+        )
+        == pytest.approx(0.0)
+    )

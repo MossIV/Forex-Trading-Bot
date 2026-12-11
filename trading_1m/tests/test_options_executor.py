@@ -1398,3 +1398,169 @@ async def test_accounting_pending_price_allows_residual_flatten_and_shared_accou
     assert flat_unattr is False
     assert tr_unattr.submitted_orders == []
     assert res_unattr == []
+
+
+@pytest.mark.asyncio
+async def test_cli_review_hardening_quote_replace_cursor_and_404_chain(bot_config, tmp_path) -> None:
+    import asyncio
+    from datetime import datetime, timezone
+    from trading_1m.config import RiskConfig
+
+    bot_config.options.order_timeout_seconds = 0.08
+    bot_config.options.max_order_replaces = 1
+    bot_config.options.poll_interval_seconds = 0.02
+    bot_config.risk.rate_limit_max_retries = 0
+    sym = "SPY260511C00500000"
+
+    # 1. Non-finite ask_price (inf) rejected safely by OptionQuote.is_valid and direct execute_limit_order
+    inf_quote = OptionQuote(symbol=sym, bid_price=2.00, ask_price=float("inf"), bid_size=10, ask_size=10)
+    assert inf_quote.is_valid is False
+    tr_inf = _FakeTradingClient([])
+    exec_inf = OptionsExecutor(
+        bot_config,
+        trading_client=tr_inf,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(2.00, float("inf"))}),
+    )
+    res_inf = await exec_inf.execute_limit_order(symbol=sym, qty=1, side=OrderSide.SELL)
+    assert res_inf.status == "no_valid_quote"
+    assert tr_inf.submitted_orders == []
+
+    # 2. Replacement orders carry a prefixed bot-owned client_order_id + timed-out replace hands off successor ID
+    import threading
+
+    bot_config.risk.state_file = str(tmp_path / "rm_rep_handoff.json")
+    rm_rep = RiskManager(bot_config.risk, bot_config.session)
+    rm_rep.reset_session(date(2026, 5, 11))
+    replace_started = asyncio.Event()
+    replace_release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    class _SlowReplaceTrading(_FakeTradingClient):
+        def replace_order_by_id(self, order_id: str, order_data: ReplaceOrderRequest):
+            self.replaced_orders.append((order_id, order_data))
+            loop.call_soon_threadsafe(replace_started.set)
+            replace_release.wait(timeout=2.0)
+            return SimpleNamespace(
+                id="ord-1-r1-handoff",
+                client_order_id=order_data.client_order_id,
+                status=OrderStatus.NEW,
+                filled_qty="0",
+                filled_avg_price=None,
+            )
+
+    tr_sr = _SlowReplaceTrading([])
+    exec_sr = OptionsExecutor(
+        bot_config,
+        trading_client=tr_sr,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(1.98, 2.02)}),
+        risk_manager=rm_rep,
+    )
+    exec_task = asyncio.create_task(
+        exec_sr.execute_limit_order(symbol=sym, qty=1, side=OrderSide.SELL, is_exit=True)
+    )
+    await asyncio.wait_for(replace_started.wait(), timeout=2.0)
+    res_sr = await exec_task
+    assert res_sr.unresolved is True
+    assert len(tr_sr.replaced_orders) == 1
+    assert tr_sr.replaced_orders[0][1].client_order_id.startswith(bot_config.broker.client_order_id_prefix)
+    # Release shielded replace worker -> _on_inflight_done hands off successor ID into RiskManager
+    replace_release.set()
+    await exec_sr.drain_inflight_tasks(timeout=1.0)
+    unresolved_vals = list(rm_rep.unresolved_orders.values())
+    assert len(unresolved_vals) == 1
+    assert unresolved_vals[0]["order_id"] == "ord-1-r1-handoff"
+    assert "ord-1-r1-handoff" in unresolved_vals[0]["order_chain"]
+
+    # 3. _list_all_open_orders uses after_order_id via trading_client.get without skipping identical timestamps
+    class _CursorTrading:
+        def __init__(self) -> None:
+            self.get_calls: list[tuple[str, dict]] = []
+
+        def get(self, path: str, data=None):
+            self.get_calls.append((path, dict(data or {})))
+            after_id = (data or {}).get("after_order_id")
+            same_ts = datetime(2026, 5, 11, 14, 0, tzinfo=timezone.utc).isoformat()
+            if after_id is None:
+                return [
+                    {
+                        "id": f"id-{i:03d}",
+                        "client_order_id": f"coid-{i:03d}",
+                        "symbol": sym,
+                        "side": "sell",
+                        "submitted_at": same_ts,
+                    }
+                    for i in range(500)
+                ]
+            if after_id == "id-499":
+                return [
+                    {
+                        "id": "id-500",
+                        "client_order_id": "coid-500",
+                        "symbol": sym,
+                        "side": "sell",
+                        "submitted_at": same_ts,
+                    }
+                ]
+            return []
+
+    tr_cur = _CursorTrading()
+    exec_cur = OptionsExecutor(bot_config, trading_client=tr_cur, option_data_client=_FakeOptionDataClient({}))  # type: ignore[arg-type]
+    orders_listed, scan_ok = await exec_cur._list_all_open_orders()
+    assert scan_ok is True
+    assert len(orders_listed) == 501
+    assert tr_cur.get_calls[1][1].get("after_order_id") == "id-499"
+
+    # 4. 404 reconciliation checks full order_chain against open orders & retains when open-order listing is unavailable
+    rm_404 = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_404.json")), bot_config.session)
+    rm_404.reset_session(date(2026, 5, 11))
+    old_created = datetime(2026, 5, 11, 10, 0, tzinfo=timezone.utc)
+    rm_404.register_unresolved_order(
+        "k-404",
+        symbol=sym,
+        side="sell",
+        qty=1,
+        client_order_id="t1m-orig",
+        order_id="ord-B",
+        order_chain=["ord-A", "ord-B"],
+        created_at=old_created,
+        is_exit=True,
+    )
+
+    class _Chain404Trading:
+        def __init__(self, with_get_orders: bool) -> None:
+            self._with = with_get_orders
+
+        def get_order_by_id(self, _oid: str):
+            err_resp = SimpleNamespace(status_code=404, headers={})
+            raise APIError("not found", http_error=SimpleNamespace(response=err_resp))
+
+        if True:
+            def get_orders(self, _req=None):
+                return [
+                    SimpleNamespace(id="ord-A", client_order_id="t1m-different", symbol=sym, side=OrderSide.SELL)
+                ]
+
+    exec_404_open = OptionsExecutor(
+        bot_config,
+        trading_client=_Chain404Trading(True),  # type: ignore[arg-type]
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_404,
+    )
+    # ord-A is still open on broker with a different client_order_id -> must NOT return (key, None, info)
+    rec_404 = await exec_404_open.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5))
+    assert rec_404 == []
+
+    # Client lacking open-order listing must retain 404 order as well
+    class _NoList404Trading:
+        def get_order_by_id(self, _oid: str):
+            err_resp = SimpleNamespace(status_code=404, headers={})
+            raise APIError("not found", http_error=SimpleNamespace(response=err_resp))
+
+    exec_404_nolist = OptionsExecutor(
+        bot_config,
+        trading_client=_NoList404Trading(),  # type: ignore[arg-type]
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_404,
+    )
+    rec_nolist = await exec_404_nolist.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5))
+    assert rec_nolist == []

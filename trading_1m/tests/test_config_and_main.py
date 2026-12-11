@@ -143,74 +143,91 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
         async def run(self, shutdown_event: asyncio.Event) -> None:
             await shutdown_event.wait()
 
-    setup_logging(bot_config.logging)
-    current_clock = [make_et_dt(2026, 5, 11, 9, 30)]
-    bot = TradingBot(
-        bot_config,
-        dry_run=False,
-        risk_manager=rm,
-        executor=executor,
-        data_stream=_NoopStream(),  # type: ignore[arg-type]
-        clock=lambda: current_clock[0],
-    )
+    import logging
 
-    # 1. Warmup 5 bars below VWAP (with realistic dispersion so 2-sigma band is meaningful)
-    for i in range(5):
-        current_clock[0] = make_et_dt(2026, 5, 11, 9, 30 + i, 59)
+    pkg_logger = logging.getLogger("trading_1m")
+    prev_handlers = list(pkg_logger.handlers)
+    prev_level = pkg_logger.level
+    prev_propagate = pkg_logger.propagate
+    setup_logging(bot_config.logging)
+    added_handlers = [h for h in pkg_logger.handlers if h not in prev_handlers]
+    try:
+        current_clock = [make_et_dt(2026, 5, 11, 9, 30)]
+        bot = TradingBot(
+            bot_config,
+            dry_run=False,
+            risk_manager=rm,
+            executor=executor,
+            data_stream=_NoopStream(),  # type: ignore[arg-type]
+            clock=lambda: current_clock[0],
+        )
+
+        # 1. Warmup 5 bars below VWAP (with realistic dispersion so 2-sigma band is meaningful)
+        for i in range(5):
+            current_clock[0] = make_et_dt(2026, 5, 11, 9, 30 + i, 59)
+            await bot.handle_bar(
+                make_bar(
+                    make_et_dt(2026, 5, 11, 9, 30 + i),
+                    open_=499.4,
+                    high=499.7,
+                    low=499.2,
+                    close=499.5,
+                    volume=1000.0,
+                    vwap=500.0 + (0.4 if i % 2 == 0 else -0.4),
+                )
+            )
+        assert len(rm.open_positions) == 0
+
+        # 2. Bar 6: VWAP reclaim with 2.0x RVOL -> BUY_CALL entry
+        current_clock[0] = make_et_dt(2026, 5, 11, 9, 36, 1)
         await bot.handle_bar(
             make_bar(
-                make_et_dt(2026, 5, 11, 9, 30 + i),
-                open_=499.4,
-                high=499.7,
-                low=499.2,
-                close=499.5,
-                volume=1000.0,
-                vwap=500.0 + (0.4 if i % 2 == 0 else -0.4),
+                make_et_dt(2026, 5, 11, 9, 35),
+                open_=499.6,
+                high=500.8,
+                low=499.5,
+                close=500.6,
+                volume=2000.0,
+                vwap=500.1,
             )
         )
-    assert len(rm.open_positions) == 0
+        assert len(rm.open_positions) == 1
+        pos = next(iter(rm.open_positions.values()))
+        assert pos.symbol == "SPY260511C00500000"
+        assert pos.contract_type is OptionSideType.CALL
+        assert pos.qty == 4  # $1000 / ($2.01 * 100) = 4
 
-    # 2. Bar 6: VWAP reclaim with 2.0x RVOL -> BUY_CALL entry
-    current_clock[0] = make_et_dt(2026, 5, 11, 9, 36, 1)
-    await bot.handle_bar(
-        make_bar(
-            make_et_dt(2026, 5, 11, 9, 35),
-            open_=499.6,
-            high=500.8,
-            low=499.5,
-            close=500.6,
-            volume=2000.0,
-            vwap=500.1,
+        # 3. Option quote rallies +30% -> next bar triggers option take-profit EXIT
+        opt_data.bid = 2.58
+        opt_data.ask = 2.62
+        current_clock[0] = make_et_dt(2026, 5, 11, 9, 37, 1)
+        await bot.handle_bar(
+            make_bar(
+                make_et_dt(2026, 5, 11, 9, 36),
+                open_=500.6,
+                high=501.0,
+                low=500.5,
+                close=500.9,
+                volume=1200.0,
+                vwap=500.2,
+            )
         )
-    )
-    assert len(rm.open_positions) == 1
-    pos = next(iter(rm.open_positions.values()))
-    assert pos.symbol == "SPY260511C00500000"
-    assert pos.contract_type is OptionSideType.CALL
-    assert pos.qty == 4  # $1000 / ($2.01 * 100) = 4
+        assert len(rm.open_positions) == 0
+        assert rm.realized_pnl_usd == pytest.approx((2.60 - 2.00) * 4 * 100.0)
 
-    # 3. Option quote rallies +30% -> next bar triggers option take-profit EXIT
-    opt_data.bid = 2.58
-    opt_data.ask = 2.62
-    current_clock[0] = make_et_dt(2026, 5, 11, 9, 37, 1)
-    await bot.handle_bar(
-        make_bar(
-            make_et_dt(2026, 5, 11, 9, 36),
-            open_=500.6,
-            high=501.0,
-            low=500.5,
-            close=500.9,
-            volume=1200.0,
-            vwap=500.2,
-        )
-    )
-    assert len(rm.open_positions) == 0
-    assert rm.realized_pnl_usd == pytest.approx((2.60 - 2.00) * 4 * 100.0)
-
-    # 4. Watchdog tick at 15:30 ET triggers flatten even with no incoming bar
-    await bot.watchdog_tick(now_et=make_et_dt(2026, 5, 11, 15, 30))
-    assert rm.flattened_today is True
-    assert trading.cancel_all_calls == 0
+        # 4. Watchdog tick at 15:30 ET triggers flatten even with no incoming bar
+        await bot.watchdog_tick(now_et=make_et_dt(2026, 5, 11, 15, 30))
+        assert rm.flattened_today is True
+        assert trading.cancel_all_calls == 0
+    finally:
+        for h in added_handlers:
+            try:
+                h.close()
+            except Exception:
+                pass
+        pkg_logger.handlers = prev_handlers
+        pkg_logger.setLevel(prev_level)
+        pkg_logger.propagate = prev_propagate
 
 
 @pytest.mark.asyncio
@@ -1720,3 +1737,315 @@ async def test_shutdown_reconciles_completed_fill_and_flags_failed_reconcile(bot
     with caplog.at_level(logging.ERROR, logger="trading_1m"):
         await bot_fail.run(asyncio.Event())
     assert any("incomplete broker cleanup" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cli_review_config_calendar_startup_locks_and_shutdown_registration(
+    bot_config, tmp_path, caplog
+) -> None:
+    import logging
+    from datetime import time
+    from trading_1m.config import BotConfig, IndicatorConfig, SessionConfig
+    from trading_1m.models import ManagedPosition, OptionQuote
+
+    # 1. Config validation: infinite risk limit, impossible RVOL warmup, and missing explicit env file
+    with pytest.raises(ValidationError):
+        RiskConfig(max_daily_loss_usd=float("inf"))
+    with pytest.raises(ValidationError):
+        IndicatorConfig(rvol_window=390, rvol_min_periods=390)
+    ok_ind = IndicatorConfig(rvol_window=390, rvol_min_periods=389)
+    assert ok_ind.rvol_min_periods == 389
+    with pytest.raises(ValidationError):
+        BotConfig(
+            session=SessionConfig(
+                market_open=time(9, 30),
+                entry_cutoff_time=time(10, 0),
+                flatten_time=time(10, 15),
+                market_close=time(10, 30),  # 60 bars -> max 59 prior bars
+            ),
+            indicators=IndicatorConfig(rvol_window=60, rvol_min_periods=60),
+        )
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "does_not_exist.env", require_credentials=False)
+    # env_file=None still loads from environment cleanly
+    assert isinstance(load_config(None, require_credentials=False), BotConfig)
+
+    # 2. Half-day calendar (13:00 ET close) shifts entry_cutoff -> 12:15 & flatten -> 12:30; full day stays 15:30
+    half_day = date(2026, 11, 27)
+    rm_cal = RiskManager(bot_config.risk, bot_config.session)
+    rm_cal.reset_session(half_day)
+    tr_cal = SimpleNamespace(
+        get_calendar=lambda _r: [
+            SimpleNamespace(
+                date=half_day,
+                open=make_et_dt(2026, 11, 27, 9, 30),
+                close=make_et_dt(2026, 11, 27, 13, 0),
+            )
+        ],
+        get_orders=lambda _r=None: [],
+        get_all_positions=lambda: [],
+    )
+    bot_cal = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_cal,
+        executor=OptionsExecutor(bot_config, trading_client=tr_cal, option_data_client=SimpleNamespace(), risk_manager=rm_cal),  # type: ignore[arg-type]
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+    )
+    await bot_cal._ensure_session_schedule(half_day)
+    assert rm_cal.can_submit_entry(make_et_dt(2026, 11, 27, 12, 14)) is True
+    assert rm_cal.can_submit_entry(make_et_dt(2026, 11, 27, 12, 15)) is False
+    assert rm_cal.should_flatten(make_et_dt(2026, 11, 27, 12, 29)) is False
+    assert rm_cal.should_flatten(make_et_dt(2026, 11, 27, 12, 30)) is True
+
+    # 3. Startup at 15:30 ET prioritizes broker reconcile & flatten BEFORE slow seed_session_indicators
+    call_order: list[str] = []
+    sym = "SPY260511C00500000"
+    rm_prio = RiskManager(bot_config.risk, bot_config.session)
+    rm_prio.reset_session(date(2026, 5, 11))
+
+    class _PrioTrading:
+        def get_calendar(self, _r):
+            return [SimpleNamespace(date=date(2026, 5, 11), open=make_et_dt(2026, 5, 11, 9, 30), close=make_et_dt(2026, 5, 11, 16, 0))]
+
+        def get_orders(self, _r=None):
+            return []
+
+        def get_all_positions(self):
+            return []
+
+    class _PrioBot(TradingBot):
+        async def reconcile_broker_positions(self, **kwargs):
+            call_order.append("reconcile")
+            return await super().reconcile_broker_positions(**kwargs)
+
+        async def seed_session_indicators(self, **kwargs):
+            call_order.append("seed")
+            return await super().seed_session_indicators(**kwargs)
+
+    class _SlowStockClient:
+        def get_stock_bars(self, _r):
+            call_order.append("stock_bars")
+            return SimpleNamespace(data={"SPY": []})
+
+    class _ExitStream:
+        async def run(self, _ev: asyncio.Event) -> None:
+            return None
+
+    exec_prio = OptionsExecutor(bot_config, trading_client=_PrioTrading(), option_data_client=SimpleNamespace(), risk_manager=rm_prio)  # type: ignore[arg-type]
+    bot_prio = _PrioBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_prio,
+        executor=exec_prio,
+        data_stream=_ExitStream(),  # type: ignore[arg-type]
+        stock_data_client=_SlowStockClient(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 30, 5),
+    )
+    bot_prio.config.watchdog_interval_seconds = 10.0
+    await bot_prio.run(asyncio.Event())
+    assert call_order[0] == "reconcile"
+    assert "seed" not in call_order
+    assert rm_prio.flattened_today is True
+
+    # 4. Startup buffering + gap fill merges historical + buffered live bars with zero missed minutes
+    rm_buf = RiskManager(bot_config.risk, bot_config.session)
+    rm_buf.reset_session(date(2026, 5, 11))
+    bot_buf = TradingBot(
+        bot_config,
+        dry_run=True,
+        risk_manager=rm_buf,
+        clock=lambda: make_et_dt(2026, 5, 11, 9, 34, 10),
+    )
+    hist_calls: list[tuple[datetime, datetime]] = []
+
+    class _GapStockClient:
+        def get_stock_bars(self, req):
+            hist_calls.append((req.start, req.end))
+            # First call (seed): 09:30, 09:31; second call (gap fill): 09:32
+            if len(hist_calls) == 1:
+                return SimpleNamespace(
+                    data={
+                        "SPY": [
+                            make_bar(make_et_dt(2026, 5, 11, 9, 30), close=500.0),
+                            make_bar(make_et_dt(2026, 5, 11, 9, 31), close=500.1),
+                        ]
+                    }
+                )
+            return SimpleNamespace(data={"SPY": [make_bar(make_et_dt(2026, 5, 11, 9, 32), close=500.2)]})
+
+    bot_buf.stock_data_client = _GapStockClient()  # type: ignore[assignment]
+    bot_buf.config.watchdog_interval_seconds = 10.0
+    orig_seed = bot_buf.seed_session_indicators
+    live_bar_injected = asyncio.Event()
+
+    async def _seed_and_trigger_live_bar(*, now_et=None):
+        res = await orig_seed(now_et=now_et)
+        await bot_buf.data_stream.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 9, 33), close=500.3))
+        live_bar_injected.set()
+        return res
+
+    bot_buf.seed_session_indicators = _seed_and_trigger_live_bar  # type: ignore[method-assign]
+
+    class _WaitBufferedStream:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def run(self, ev: asyncio.Event) -> None:
+            await asyncio.wait_for(live_bar_injected.wait(), timeout=2.0)
+            await asyncio.sleep(0.05)
+            ev.set()
+
+    bot_buf.data_stream.run = lambda ev: _WaitBufferedStream(bot_buf.data_stream).run(ev)  # type: ignore[method-assign]
+    await bot_buf.run(asyncio.Event())
+    assert [b.minute_key.strftime("%H:%M") for b in bot_buf.data_stream.bars] == [
+        "09:30",
+        "09:31",
+        "09:32",
+        "09:33",
+    ]
+    assert bot_buf.indicators.last_minute == make_et_dt(2026, 5, 11, 9, 33)
+
+    # 5. Stalled mark refresh near 15:30 ET does NOT block watchdog flatten
+    import threading
+
+    bot_config.options.order_timeout_seconds = 0.08
+    mark_started = asyncio.Event()
+    mark_release = threading.Event()
+    loop = asyncio.get_running_loop()
+    rm_lock = RiskManager(bot_config.risk, bot_config.session)
+    rm_lock.reset_session(date(2026, 5, 11))
+    rm_lock.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    flat_submitted: list[Any] = []
+
+    class _LockTrading:
+        def get_calendar(self, _r):
+            return [SimpleNamespace(date=date(2026, 5, 11), open=make_et_dt(2026, 5, 11, 9, 30), close=make_et_dt(2026, 5, 11, 16, 0))]
+
+        def get_orders(self, _r=None):
+            return []
+
+        def get_all_positions(self):
+            return (
+                []
+                if flat_submitted
+                else [SimpleNamespace(symbol=sym, qty="1", avg_entry_price="2.00", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")]
+            )
+
+        def submit_order(self, req):
+            flat_submitted.append(req)
+            return SimpleNamespace(id="flat-lock-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.05")
+
+        def get_order_by_id(self, oid: str):
+            return SimpleNamespace(id=oid, symbol=sym, side=OrderSide.SELL, status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.05")
+
+    mark_clock = [make_et_dt(2026, 5, 11, 15, 29, 59)]
+
+    class _SlowMarkOptData:
+        def get_option_latest_quote(self, _req):
+            if mark_clock[0].minute < 30:
+                loop.call_soon_threadsafe(mark_started.set)
+                mark_release.wait(timeout=2.0)
+            return {sym: SimpleNamespace(bid_price=2.02, ask_price=2.08, bid_size=10, ask_size=10, timestamp=None)}
+
+    bot_lock = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_lock,
+        executor=OptionsExecutor(bot_config, trading_client=_LockTrading(), option_data_client=_SlowMarkOptData(), risk_manager=rm_lock),  # type: ignore[arg-type]
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: mark_clock[0],
+    )
+    bar_task = asyncio.create_task(
+        bot_lock.handle_bar(make_bar(make_et_dt(2026, 5, 11, 15, 29), close=500.0))
+    )
+    await asyncio.wait_for(mark_started.wait(), timeout=2.0)
+    mark_clock[0] = make_et_dt(2026, 5, 11, 15, 30, 0)
+    try:
+        # Watchdog acquires _bar_lock immediately without waiting for slow mark quote
+        await asyncio.wait_for(bot_lock.watchdog_tick(), timeout=0.5)
+        assert rm_lock.flattened_today is True
+        assert len(flat_submitted) == 1
+    finally:
+        mark_release.set()
+        await asyncio.wait_for(bar_task, timeout=2.0)
+
+    # 6. Shutdown registers scoped remaining orders even when another remaining order is unscoped
+    rm_mix = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_mix.json")), bot_config.session)
+    rm_mix.reset_session(date(2026, 5, 11))
+    exec_mix = OptionsExecutor(
+        bot_config,
+        trading_client=SimpleNamespace(get_all_positions=lambda: [], get_orders=lambda _r=None: []),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+        risk_manager=rm_mix,
+    )
+    exec_mix.cancel_and_confirm_all_open_orders_detailed = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0,
+        result=(
+            False,
+            ["ord-scoped", "ord-unscoped"],
+            {"ord-scoped": sym},
+            {"ord-scoped": "sell", "ord-unscoped": "unknown"},
+        ),
+    )
+    bot_mix = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_mix,
+        executor=exec_mix,
+        data_stream=_ExitStream(),  # type: ignore[arg-type]
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0),
+    )
+    bot_mix.config.watchdog_interval_seconds = 10.0
+    await bot_mix.run(asyncio.Event())
+    assert "ord-scoped" in rm_mix.unresolved_orders
+    assert rm_mix.unresolved_orders["ord-scoped"]["symbol"] == sym
+    assert rm_mix.unresolved_orders["ord-scoped"]["unscoped"] is False
+    assert "ord-unscoped" in rm_mix.unresolved_orders
+    assert rm_mix.unresolved_orders["ord-unscoped"]["unscoped"] is True
+
+    # 7. Shared-account restart skips adopting foreign opposite-side short and restores persisted bot entry price
+    bot_config.broker.exclusive_target_control = False
+    rm_sa = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_sa.json")), bot_config.session)
+    rm_sa.reset_session(date(2026, 5, 11))
+    sym_short = "SPY260511P00495000"
+    rm_sa.record_position_opened(
+        ManagedPosition(symbol=sym, underlying_symbol="SPY", contract_type=OptionSideType.CALL, qty=1, entry_price=2.00, entry_time=make_et_dt(2026, 5, 11, 10, 0))
+    )
+    rm_sa.record_position_opened(
+        ManagedPosition(symbol=sym_short, underlying_symbol="SPY", contract_type=OptionSideType.PUT, qty=1, entry_price=1.80, entry_time=make_et_dt(2026, 5, 11, 10, 1))
+    )
+    # Reload fresh RiskManager (simulating process restart with empty open_positions)
+    rm_sa_restarted = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_sa.json")), bot_config.session)
+    bot_sa = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_sa_restarted,
+        executor=OptionsExecutor(
+            bot_config,
+            trading_client=SimpleNamespace(
+                get_all_positions=lambda: [
+                    SimpleNamespace(symbol=sym, qty="3", avg_entry_price="2.50", current_price="2.40", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY"),
+                    SimpleNamespace(symbol=sym_short, qty="-1", avg_entry_price="1.50", current_price="1.40", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY"),
+                ]
+            ),  # type: ignore[arg-type]
+            option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+            risk_manager=rm_sa_restarted,
+        ),
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 10),
+    )
+    assert await bot_sa.reconcile_broker_positions() is True
+    assert rm_sa_restarted.open_positions[sym].qty == 1
+    assert rm_sa_restarted.open_positions[sym].entry_price == pytest.approx(2.00)
+    assert sym_short not in rm_sa_restarted.open_positions
