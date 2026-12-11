@@ -46,6 +46,7 @@ class RiskManager:
         self._consecutive_api_errors: int = 0
         self._unresolved_orders: dict[str, dict[str, Any]] = {}
         self._position_entry_times: dict[str, str] = {}
+        self._processed_reconciled_keys: list[str] = []
 
         if self._state_path is not None and self._state_path.exists():
             self._load_state()
@@ -112,6 +113,7 @@ class RiskManager:
             "consecutive_api_errors": self._consecutive_api_errors,
             "unresolved_orders": self._unresolved_orders,
             "position_entry_times": self._position_entry_times,
+            "processed_reconciled_keys": self._processed_reconciled_keys,
         }
         tmp_path = self._state_path.with_suffix(".tmp")
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -136,6 +138,9 @@ class RiskManager:
             self._consecutive_api_errors = int(raw.get("consecutive_api_errors", 0))
             self._unresolved_orders = dict(raw.get("unresolved_orders") or {})
             self._position_entry_times = dict(raw.get("position_entry_times") or {})
+            self._processed_reconciled_keys = [
+                str(k) for k in (raw.get("processed_reconciled_keys") or []) if k
+            ][-200:]
             logger.info(
                 "Loaded persisted risk state (session=%s realized_pnl=$%.2f flattened=%s kill_switch=%s unresolved=%d)",
                 self._session_date,
@@ -175,6 +180,14 @@ class RiskManager:
             self._kill_switch_reason = None
         self._save_state()
 
+    def _mark_order_key_processed(self, order_key: str) -> None:
+        self._unresolved_orders.pop(order_key, None)
+        if order_key in self._processed_reconciled_keys:
+            self._processed_reconciled_keys.remove(order_key)
+        self._processed_reconciled_keys.append(order_key)
+        if len(self._processed_reconciled_keys) > 200:
+            self._processed_reconciled_keys = self._processed_reconciled_keys[-200:]
+
     def register_unresolved_order(
         self,
         order_key: str,
@@ -189,20 +202,77 @@ class RiskManager:
         direction: int = 1,
         order_chain: list[str] | None = None,
         created_at: datetime | None = None,
+        unscoped: bool = False,
+        is_exit: bool | None = None,
     ) -> None:
         """Record an order whose terminal outcome is unconfirmed pending broker reconciliation."""
-        ts = to_et(created_at) if created_at is not None else datetime.now(ET_TZ)
+        existing = self._unresolved_orders.get(order_key) or {}
+        existing_symbol = str(existing.get("symbol", "")).strip()
+        existing_unscoped = bool(existing.get("unscoped", False))
+        if unscoped and existing_symbol and not existing_unscoped:
+            final_symbol = existing_symbol
+            final_unscoped = False
+        else:
+            final_symbol = symbol
+            final_unscoped = unscoped
+
+        existing_side = str(existing.get("side", "unknown")).lower()
+        incoming_side = str(side or "unknown").lower()
+        final_side = existing_side if (incoming_side == "unknown" and existing_side != "unknown") else incoming_side
+
+        existing_qty = int(existing.get("qty", 0) or 0)
+        final_qty = existing_qty if (qty <= 0 and existing_qty > 0) else qty
+
+        final_client_order_id = client_order_id if client_order_id is not None else existing.get("client_order_id")
+        final_order_id = order_id if order_id is not None else existing.get("order_id")
+        final_is_stop_out = bool(is_stop_out or existing.get("is_stop_out", False))
+
+        existing_entry = existing.get("entry_price")
+        final_entry_price = entry_price if entry_price is not None else existing_entry
+
+        if existing and "direction" in existing and (
+            existing_entry is not None
+            or incoming_side == "unknown"
+            or (int(existing.get("direction", 1)) == -1 and is_exit is None)
+        ):
+            final_direction = int(existing.get("direction", 1))
+        else:
+            final_direction = direction
+
+        if is_exit is not None:
+            final_is_exit = bool(is_exit)
+        elif "is_exit" in existing:
+            final_is_exit = bool(existing.get("is_exit", False))
+        else:
+            final_is_exit = False
+
+        merged_chain: list[str] = []
+        for cid in list(existing.get("order_chain") or []) + list(order_chain or []):
+            if cid and cid not in merged_chain:
+                merged_chain.append(cid)
+        if final_order_id and final_order_id not in merged_chain:
+            merged_chain.append(final_order_id)
+
+        if created_at is not None:
+            final_created_at = to_et(created_at).isoformat()
+        elif existing.get("created_at"):
+            final_created_at = str(existing["created_at"])
+        else:
+            final_created_at = datetime.now(ET_TZ).isoformat()
+
         self._unresolved_orders[order_key] = {
-            "symbol": symbol,
-            "side": side,
-            "qty": qty,
-            "client_order_id": client_order_id,
-            "order_id": order_id,
-            "is_stop_out": is_stop_out,
-            "entry_price": entry_price,
-            "direction": direction,
-            "order_chain": list(order_chain) if order_chain else ([order_id] if order_id else []),
-            "created_at": ts.isoformat(),
+            "symbol": final_symbol,
+            "side": final_side,
+            "qty": final_qty,
+            "client_order_id": final_client_order_id,
+            "order_id": final_order_id,
+            "is_stop_out": final_is_stop_out,
+            "entry_price": final_entry_price,
+            "direction": final_direction,
+            "order_chain": merged_chain,
+            "created_at": final_created_at,
+            "unscoped": final_unscoped,
+            "is_exit": final_is_exit,
         }
         self._save_state()
 
@@ -213,7 +283,12 @@ class RiskManager:
         for info in self._unresolved_orders.values():
             rec_sym = str(info.get("symbol", "")).upper()
             rec_side = str(info.get("side", "unknown")).lower()
-            if rec_sym == target_sym or rec_side == "unknown":
+            is_unscoped = (
+                bool(info.get("unscoped", False))
+                or not rec_sym
+                or (len(rec_sym) <= 6 and rec_side == "unknown")
+            )
+            if is_unscoped or rec_sym == target_sym:
                 if target_side is None or rec_side in (target_side, "unknown"):
                     return True
         return False
@@ -327,6 +402,8 @@ class RiskManager:
                         is_stop_out=False,
                         entry_price=pos.entry_price,
                         direction=pos.direction,
+                        order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
+                        is_exit=True,
                     )
                     logger.warning(
                         "Flatten fill for %s x%d missing avg_fill_price; keeping pending for accounting.",
@@ -360,6 +437,18 @@ class RiskManager:
             return 0
         contract_cost_usd = option_limit_price * 100.0
         return int(self.risk_config.max_position_size_usd // contract_cost_usd)
+
+    def can_submit_entry(self, now_et: datetime) -> bool:
+        """Side-effect-free pre-submit gate checking kill switch, flatten, and entry cutoff."""
+        ts_et = to_et(now_et)
+        if self._kill_switch_active or self._flattened_today or self.has_unresolved_orders:
+            return False
+        t = ts_et.timetz().replace(tzinfo=None)
+        if not self.session_config.include_extended_hours and t < self.session_config.market_open:
+            return False
+        if t >= self.session_config.flatten_time or t >= self.session_config.entry_cutoff_time:
+            return False
+        return True
 
     def check_entry_allowed(
         self,
@@ -443,23 +532,43 @@ class RiskManager:
             return True
         return False
 
-    def record_position_opened(self, position: ManagedPosition) -> None:
+    def record_position_opened(
+        self,
+        position: ManagedPosition,
+        *,
+        clear_order_key: str | None = None,
+    ) -> None:
         """Track a newly opened option position and persist its entry_time."""
         self._open_positions[position.symbol] = position
         iso_entry = position.entry_time.isoformat()
-        if self._position_entry_times.get(position.symbol) != iso_entry:
+        entry_changed = self._position_entry_times.get(position.symbol) != iso_entry
+        if entry_changed:
             self._position_entry_times[position.symbol] = iso_entry
+        key_changed = False
+        if clear_order_key is not None:
+            key_changed = clear_order_key in self._unresolved_orders or (
+                clear_order_key not in self._processed_reconciled_keys
+            )
+            self._mark_order_key_processed(clear_order_key)
+        if entry_changed or key_changed:
             self._save_state()
 
-    def record_or_merge_position(self, position: ManagedPosition) -> None:
+    def record_or_merge_position(
+        self,
+        position: ManagedPosition,
+        *,
+        clear_order_key: str | None = None,
+    ) -> None:
         """Open a new position or merge an additional fill into the same contract."""
         existing = self._open_positions.get(position.symbol)
         if existing is not None and existing.direction == position.direction:
             existing.merge_fill(position.qty, position.entry_price, position.entry_time)
             self._position_entry_times[position.symbol] = existing.entry_time.isoformat()
+            if clear_order_key is not None:
+                self._mark_order_key_processed(clear_order_key)
             self._save_state()
             return
-        self.record_position_opened(position)
+        self.record_position_opened(position, clear_order_key=clear_order_key)
 
     def record_fill_pnl(
         self,
@@ -471,13 +580,24 @@ class RiskManager:
         direction: int,
         exit_time: datetime,
         is_stop_out: bool,
+        clear_order_key: str | None = None,
     ) -> float:
         """Book realized PnL for a reconciled exit fill using its original cost basis."""
-        if filled_qty <= 0:
+        if clear_order_key is not None and clear_order_key in self._processed_reconciled_keys:
+            if clear_order_key in self._unresolved_orders:
+                self._unresolved_orders.pop(clear_order_key, None)
+                self._save_state()
             return 0.0
+
+        if filled_qty <= 0:
+            if clear_order_key is not None:
+                self._mark_order_key_processed(clear_order_key)
+                self._save_state()
+            return 0.0
+
         ts_et = to_et(exit_time)
         realized = (fill_price - entry_price) * filled_qty * 100.0 * direction
-        self._realized_pnl_usd += realized
+        same_session = (self._session_date is None) or (ts_et.date() == self._session_date)
 
         pos = self._open_positions.get(symbol)
         if pos is not None:
@@ -486,6 +606,22 @@ class RiskManager:
                 self._position_entry_times.pop(symbol, None)
             else:
                 pos.qty -= filled_qty
+
+        if clear_order_key is not None:
+            self._mark_order_key_processed(clear_order_key)
+
+        if not same_session:
+            logger.info(
+                "Reconciled fill for %s from prior session %s excluded from active session %s daily PnL ($%.2f).",
+                symbol,
+                ts_et.date().isoformat(),
+                self._session_date.isoformat() if self._session_date else "None",
+                realized,
+            )
+            self._save_state()
+            return realized
+
+        self._realized_pnl_usd += realized
 
         if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
             self._cooldown_until = ts_et + timedelta(
