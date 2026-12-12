@@ -10,6 +10,7 @@ from alpaca.common.exceptions import APIError
 from alpaca.trading.enums import AssetClass, ContractType, OrderSide, OrderStatus
 from alpaca.trading.requests import LimitOrderRequest, ReplaceOrderRequest
 
+from trading_1m.config import RiskConfig
 from trading_1m.models import ManagedPosition, OptionQuote, OptionSideType
 from trading_1m.options_executor import OptionsExecutor, compute_limit_price
 from trading_1m.risk_manager import RiskManager
@@ -1706,3 +1707,57 @@ async def test_cli_review_hardening_quote_replace_cursor_and_404_chain(bot_confi
         risk_manager=rm_sib_restarted,
     )
     assert exec_sib_restarted.is_bot_owned_order(SimpleNamespace(id="broker-assigned-99", client_order_id="t1m-crash-1")) is True
+
+
+@pytest.mark.asyncio
+async def test_shared_mode_entry_requires_durable_intent_and_filled_intent_is_retained(bot_config, tmp_path) -> None:
+    sym = "SPY260511C00500000"
+    bot_config.broker.exclusive_target_control = False
+    bot_config.options.order_timeout_seconds = 0.3
+    bot_config.options.max_order_replaces = 0
+    bot_config.options.poll_interval_seconds = 0.02
+    filled = SimpleNamespace(id="ord-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.02")
+
+    # 1. Without durable state, a shared-account entry is refused before dispatch; emergency exits still go out
+    rm_off = RiskManager(RiskConfig(), bot_config.session)
+    tr_off = _FakeTradingClient([])
+    ex_off = OptionsExecutor(
+        bot_config,
+        trading_client=tr_off,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(2.00, 2.04)}),
+        risk_manager=rm_off,
+    )
+    buy = await ex_off.execute_limit_order(symbol=sym, qty=1, side=OrderSide.BUY, is_exit=False)
+    assert buy.status == "intent_persist_failed"
+    assert tr_off.submitted_orders == []
+    tr_off.order_snapshots["ord-1"] = [filled]
+    sell = await ex_off.execute_limit_order(symbol=sym, qty=1, side=OrderSide.SELL, is_exit=True)
+    assert len(tr_off.submitted_orders) == 1
+    assert sell.filled_qty == 1
+
+    # 2. A filled order keeps its durable intent until the caller retires it with the fill record
+    rm_on = RiskManager(RiskConfig(state_file=str(tmp_path / "intent_fill.json")), bot_config.session)
+    rm_on.reset_session(date(2026, 5, 11))
+    tr_on = _FakeTradingClient([])
+    tr_on.order_snapshots["ord-1"] = [filled]
+    ex_on = OptionsExecutor(
+        bot_config,
+        trading_client=tr_on,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(2.00, 2.04)}),
+        risk_manager=rm_on,
+    )
+    res = await ex_on.execute_limit_order(symbol=sym, qty=1, side=OrderSide.BUY, is_exit=False)
+    assert res.filled_qty == 1 and res.client_order_id
+    assert res.client_order_id in rm_on.active_order_identities
+    rm_on.record_or_merge_position(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.02,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        ),
+        clear_intent_key=res.client_order_id,
+    )
+    assert rm_on.active_order_identities == {}

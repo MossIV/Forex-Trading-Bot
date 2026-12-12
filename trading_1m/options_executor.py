@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 import re
@@ -978,12 +979,8 @@ class OptionsExecutor:
                 direction=direction,
                 order_chain=order_chain,
                 is_exit=is_exit,
+                clear_intent_key=client_order_id,
             )
-            if client_order_id and hasattr(self.risk_manager, "clear_order_intent"):
-                try:
-                    self.risk_manager.clear_order_intent(client_order_id)
-                except Exception as exc:
-                    logger.warning("Failed to clear order intent %s after unresolved registration: %s", client_order_id, exc)
         return ExecutionResult(
             success=False,
             symbol=symbol,
@@ -1461,10 +1458,12 @@ class OptionsExecutor:
         except BaseException:
             # Preserve unacknowledged mutation identity when cancelled mid-lifecycle.
             raise
+        result = dataclasses.replace(result, client_order_id=client_order_id)
         if client_order_id not in self._inflight_tokens.values():
             self._unacknowledged_mutations.pop(client_order_id, None)
             if (
                 not result.unresolved
+                and result.filled_qty <= 0
                 and self.risk_manager is not None
                 and hasattr(self.risk_manager, "clear_order_intent")
             ):
@@ -1523,42 +1522,43 @@ class OptionsExecutor:
                 return False
             return True
 
-        if (
-            self.risk_manager is not None
-            and hasattr(self.risk_manager, "record_order_intent")
-            and _can_submit_now()
-        ):
-            try:
-                self.risk_manager.record_order_intent(
-                    client_order_id,
+        shared_entry = not self.config.broker.exclusive_target_control and not is_exit
+        if _can_submit_now():
+            intent_persisted = False
+            if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
+                try:
+                    intent_persisted = bool(
+                        self.risk_manager.record_order_intent(
+                            client_order_id,
+                            symbol=symbol,
+                            side=side.value,
+                            qty=target_qty,
+                            client_order_id=client_order_id,
+                            client_order_ids=[client_order_id],
+                            is_stop_out=is_stop_out,
+                            entry_price=position_entry_price,
+                            direction=position_direction,
+                            is_exit=is_exit,
+                        )
+                    )
+                except Exception as exc:
+                    logger.error("Failed to persist write-ahead order intent %s: %s", client_order_id, exc)
+            if shared_entry and not intent_persisted:
+                return ExecutionResult(
+                    success=False,
                     symbol=symbol,
                     side=side.value,
-                    qty=target_qty,
-                    client_order_id=client_order_id,
-                    client_order_ids=[client_order_id],
-                    is_stop_out=is_stop_out,
-                    entry_price=position_entry_price,
-                    direction=position_direction,
-                    is_exit=is_exit,
+                    requested_qty=target_qty,
+                    filled_qty=0,
+                    avg_fill_price=None,
+                    order_id=None,
+                    status="intent_persist_failed",
+                    attempts=0,
+                    reason="Shared-mode entry requires durable state persistence (RISK_STATE_FILE) before dispatch.",
+                    unresolved=False,
+                    position_entry_price=position_entry_price,
+                    position_direction=position_direction,
                 )
-            except Exception as exc:
-                logger.error("Failed to persist write-ahead order intent %s: %s", client_order_id, exc)
-                if not self.config.broker.exclusive_target_control and not is_exit:
-                    return ExecutionResult(
-                        success=False,
-                        symbol=symbol,
-                        side=side.value,
-                        requested_qty=target_qty,
-                        filled_qty=0,
-                        avg_fill_price=None,
-                        order_id=None,
-                        status="intent_persist_failed",
-                        attempts=0,
-                        reason=f"Could not persist shared-mode order identity before submit: {exc}",
-                        unresolved=False,
-                        position_entry_price=position_entry_price,
-                        position_direction=position_direction,
-                    )
 
         order: Any = None
         try:
@@ -1845,27 +1845,30 @@ class OptionsExecutor:
                 )
                 self._known_client_order_ids.add(replace_client_order_id)
                 client_order_ids.append(replace_client_order_id)
+                replace_persisted = False
                 if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
                     try:
-                        self.risk_manager.record_order_intent(
-                            client_order_id,
-                            symbol=symbol,
-                            side=side.value,
-                            qty=new_qty,
-                            client_order_id=client_order_id,
-                            client_order_ids=list(client_order_ids),
-                            order_id=current_order_id,
-                            order_chain=list(order_chain),
-                            is_stop_out=is_stop_out,
-                            entry_price=position_entry_price,
-                            direction=position_direction,
-                            is_exit=is_exit,
+                        replace_persisted = bool(
+                            self.risk_manager.record_order_intent(
+                                client_order_id,
+                                symbol=symbol,
+                                side=side.value,
+                                qty=new_qty,
+                                client_order_id=client_order_id,
+                                client_order_ids=list(client_order_ids),
+                                order_id=current_order_id,
+                                order_chain=list(order_chain),
+                                is_stop_out=is_stop_out,
+                                entry_price=position_entry_price,
+                                direction=position_direction,
+                                is_exit=is_exit,
+                            )
                         )
                     except Exception as exc:
                         logger.error("Failed to persist replace intent %s: %s", replace_client_order_id, exc)
-                        if not self.config.broker.exclusive_target_control and not is_exit:
-                            client_order_ids.pop()
-                            break
+                if not replace_persisted and not self.config.broker.exclusive_target_control and not is_exit:
+                    client_order_ids.pop()
+                    break
                 replace_req = (
                     ReplaceOrderRequest(
                         limit_price=new_limit,
