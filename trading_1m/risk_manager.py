@@ -67,7 +67,10 @@ def build_state_context(broker: BrokerConfig) -> str:
     symbol = broker.symbol.upper()
     key_id = broker.api_key_id.get_secret_value()
     key_hash = hashlib.sha256(key_id.encode("utf-8")).hexdigest()[:16] if key_id else "nokey"
-    return f"{mode}:{symbol}:{key_hash}"
+    base = f"{mode}:{symbol}:{key_hash}"
+    if broker.client_order_id_prefix != "t1m-":
+        return f"{base}:{broker.client_order_id_prefix}"
+    return base
 
 
 class FlattenableExecutor(Protocol):
@@ -192,19 +195,23 @@ class RiskManager:
                 if self._state_path.exists():
                     try:
                         existing = json.loads(self._state_path.read_text(encoding="utf-8"))
-                        if isinstance(existing, dict):
-                            if isinstance(existing.get("contexts"), dict):
-                                contexts = dict(existing["contexts"])
-                            else:
-                                legacy_ctx = existing.get("state_context")
-                                if isinstance(legacy_ctx, str) and legacy_ctx:
-                                    contexts[legacy_ctx] = existing
                     except Exception as exc:
-                        logger.warning(
-                            "Failed to preserve sibling contexts from %s: %s",
+                        logger.error(
+                            "Aborting state save because existing state file %s could not be read: %s",
                             self._state_path,
                             exc,
                         )
+                        raise
+                    if not isinstance(existing, dict):
+                        raise ValueError(
+                            f"Aborting state save because existing state file {self._state_path} is not a JSON object."
+                        )
+                    if isinstance(existing.get("contexts"), dict):
+                        contexts = dict(existing["contexts"])
+                    else:
+                        legacy_ctx = existing.get("state_context")
+                        if isinstance(legacy_ctx, str) and legacy_ctx:
+                            contexts[legacy_ctx] = existing
                 contexts[self._state_context] = payload
                 file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
             else:
@@ -457,7 +464,7 @@ class RiskManager:
         if persisted is not None and persisted > 0.0:
             return persisted
         for k, pos in self._open_positions.items():
-            if k.upper() == sym_upper and pos.entry_price > 0.0:
+            if k.upper() == sym_upper and pos.basis_known and pos.entry_price > 0.0:
                 return pos.entry_price
         return None
 
@@ -682,13 +689,10 @@ class RiskManager:
             cutoff_lead = datetime.combine(ref, cfg.market_close) - datetime.combine(
                 ref, cfg.entry_cutoff_time
             )
-            open_floor = market_open or cfg.market_open
-            adj_flatten = max(
-                open_floor, (datetime.combine(ref, market_close) - flatten_lead).time()
-            )
-            adj_cutoff = max(
-                open_floor, (datetime.combine(ref, market_close) - cutoff_lead).time()
-            )
+            open_dt = datetime.combine(ref, market_open or cfg.market_open)
+            close_dt = datetime.combine(ref, market_close)
+            adj_flatten = max(open_dt, close_dt - flatten_lead).time()
+            adj_cutoff = max(open_dt, close_dt - cutoff_lead).time()
             self._effective_flatten_time = adj_flatten
             self._effective_entry_cutoff = min(adj_cutoff, adj_flatten)
             if adj_flatten != cfg.flatten_time or adj_cutoff != cfg.entry_cutoff_time:
@@ -773,7 +777,11 @@ class RiskManager:
             if res.filled_qty <= 0:
                 continue
             pos = self._open_positions.get(res.symbol)
-            basis_entry = pos.entry_price if pos is not None else res.position_entry_price
+            basis_entry = (
+                (pos.entry_price if pos.basis_known else None)
+                if pos is not None
+                else res.position_entry_price
+            )
             inferred_dir = 1 if res.side.lower() == "sell" else -1
             direction = (
                 pos.direction
@@ -971,7 +979,11 @@ class RiskManager:
         sym_upper = position.symbol.upper()
         self._open_positions[position.symbol] = position
         target_owned = max(0, set_owned_qty if set_owned_qty is not None else position.qty)
-        basis_px = owned_entry_price if owned_entry_price is not None else position.entry_price
+        basis_px = (
+            owned_entry_price
+            if owned_entry_price is not None
+            else (position.entry_price if position.basis_known else 0.0)
+        )
         owned_changed = (
             (sym_upper not in self._owned_position_symbols)
             or (target_owned > 0 and self._owned_position_qtys.get(sym_upper) != target_owned)
@@ -1039,10 +1051,31 @@ class RiskManager:
         prior_px = self._owned_position_entry_prices.get(sym_upper)
         new_owned = prior_qty + position.qty
         merged_owned_px: float | None = None
-        if prior_qty > 0 and prior_px is not None and prior_px > 0.0 and position.entry_price > 0.0:
+        if prior_qty > 0 and prior_px is not None and prior_px > 0.0 and position.basis_known and position.entry_price > 0.0:
             merged_owned_px = (prior_qty * prior_px + position.qty * position.entry_price) / new_owned
+        open_position = position
+        if prior_qty > 0:
+            persisted_entry = self.get_persisted_entry_time(position.symbol)
+            merged_entry_time = (
+                min(persisted_entry, position.entry_time)
+                if persisted_entry is not None
+                else position.entry_time
+            )
+            open_position = ManagedPosition(
+                symbol=position.symbol,
+                underlying_symbol=position.underlying_symbol,
+                contract_type=position.contract_type,
+                qty=new_owned,
+                entry_price=merged_owned_px if merged_owned_px is not None else 0.0,
+                entry_time=merged_entry_time,
+                current_price=position.current_price,
+                entry_order_id=position.entry_order_id,
+                direction=position.direction,
+                signal_timestamp=position.signal_timestamp,
+                basis_known=(merged_owned_px is not None),
+            )
         self.record_position_opened(
-            position,
+            open_position,
             clear_order_key=clear_order_key,
             broker_order_ids=broker_order_ids,
             set_owned_qty=new_owned,
@@ -1222,8 +1255,17 @@ class RiskManager:
                 is_stop_out=is_stop_out,
                 broker_order_ids=broker_order_ids,
             )
-        realized = (exit_price - pos.entry_price) * filled_qty * 100.0 * pos.direction
-        self._realized_pnl_usd += realized
+        if pos.basis_known:
+            realized = (exit_price - pos.entry_price) * filled_qty * 100.0 * pos.direction
+            self._realized_pnl_usd += realized
+        else:
+            realized = 0.0
+            logger.warning(
+                "Partial exit %s x%d @ %.2f lacked cost basis; reducing exposure without booking realized PnL.",
+                symbol,
+                filled_qty,
+                exit_price,
+            )
         pos.qty -= filled_qty
         self._owned_position_qtys[symbol.upper()] = pos.qty
         if broker_order_ids:
@@ -1266,8 +1308,17 @@ class RiskManager:
         if broker_order_ids:
             self._mark_order_key_processed(None, broker_order_ids)
 
-        realized = (exit_price - pos.entry_price) * pos.qty * 100.0 * pos.direction
-        self._realized_pnl_usd += realized
+        if pos.basis_known:
+            realized = (exit_price - pos.entry_price) * pos.qty * 100.0 * pos.direction
+            self._realized_pnl_usd += realized
+        else:
+            realized = 0.0
+            logger.warning(
+                "Closed position %s x%d @ %.2f lacked cost basis; clearing exposure without booking realized PnL.",
+                symbol,
+                pos.qty,
+                exit_price,
+            )
 
         if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:
             self._cooldown_until = ts_et + timedelta(

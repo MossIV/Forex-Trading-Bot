@@ -649,11 +649,12 @@ async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None
             qty=1,
             entry_price=2.00,
             entry_time=make_et_dt(2026, 5, 11, 10, 0),
+            direction=-1,
         )
     )
     rm_basis_reloaded = RiskManager(RiskConfig(state_file=str(own_path)), SessionConfig())
     assert rm_basis_reloaded.get_owned_entry_price(sym) == pytest.approx(2.00)
-    assert rm_basis_reloaded.get_owned_direction(sym) == 1
+    assert rm_basis_reloaded.get_owned_direction(sym) == -1
 
     # 6. Transactional rollback in record_fill_pnl when _save_state fails -> retry books PnL once
     fail_path = tmp_path / "rm_tx.json"
@@ -760,3 +761,35 @@ async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None
     rm_b_reloaded = RiskManager(RiskConfig(state_file=str(lock_path)), SessionConfig(), state_context="live:SPY:ctxB")
     assert rm_a_reloaded.unresolved_orders["k-a"]["client_order_ids"] == ["t1m-c1", "t1m-c2"]
     assert rm_b_reloaded.realized_pnl_usd == pytest.approx(100.0)
+
+    # 8. Corrupt existing state file aborts _save_state without clobbering the file
+    corrupt_path = tmp_path / "rm_corrupt.json"
+    corrupt_path.write_text("{not-valid-json", encoding="utf-8")
+    rm_corrupt = RiskManager(RiskConfig(state_file=str(corrupt_path)), SessionConfig(), state_context="paper:SPY:ctxC")
+    with pytest.raises(Exception):
+        rm_corrupt.trigger_kill_switch("should abort save")
+    assert corrupt_path.read_text(encoding="utf-8") == "{not-valid-json"
+
+    # 9. Early-close schedule < flatten_lead clamps cleanly to open_floor without midnight wrap
+    from datetime import time
+
+    rm_early = RiskManager(RiskConfig(), SessionConfig())
+    rm_early.set_session_schedule(date(2026, 5, 11), market_open=time(9, 30), market_close=time(9, 45))
+    assert rm_early.effective_flatten_time(make_et_dt(2026, 5, 11, 9, 35)) == time(9, 30)
+    assert rm_early.effective_entry_cutoff_time(make_et_dt(2026, 5, 11, 9, 35)) == time(9, 30)
+
+    # 10. Recovered BUY settlement merges prior owned qty and weighted basis into ManagedPosition
+    merge_path = tmp_path / "rm_merge_prior.json"
+    rm_m1 = RiskManager(RiskConfig(state_file=str(merge_path)), SessionConfig())
+    rm_m1.reset_session(date(2026, 5, 11))
+    rm_m1.record_position_opened(
+        ManagedPosition(symbol=sym, underlying_symbol="SPY", contract_type=OptionSideType.CALL, qty=1, entry_price=2.00, entry_time=make_et_dt(2026, 5, 11, 9, 45))
+    )
+    rm_m2 = RiskManager(RiskConfig(state_file=str(merge_path)), SessionConfig())
+    rm_m2.record_or_merge_position(
+        ManagedPosition(symbol=sym, underlying_symbol="SPY", contract_type=OptionSideType.CALL, qty=2, entry_price=3.50, entry_time=make_et_dt(2026, 5, 11, 10, 0)),
+        clear_order_key="merge-buy-1",
+        broker_order_ids=["ord-merge-1"],
+    )
+    assert rm_m2.open_positions[sym].qty == 3
+    assert rm_m2.open_positions[sym].entry_price == pytest.approx(3.00)
