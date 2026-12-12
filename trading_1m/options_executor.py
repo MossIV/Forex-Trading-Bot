@@ -322,6 +322,8 @@ class OptionsExecutor:
         self._inflight_meta: dict[asyncio.Task[Any], dict[str, Any]] = {}
         self._inflight_tokens: dict[asyncio.Task[Any], str] = {}
         self._unacknowledged_mutations: dict[str, dict[str, Any]] = {}
+        self._known_order_ids: set[str] = set()
+        self._known_client_order_ids: set[str] = set()
         self._broker_mutation_attempted: bool = False
 
     async def get_session_calendar(self, session_date: date) -> tuple[time, time] | None | str:
@@ -408,6 +410,7 @@ class OptionsExecutor:
                     oid = getattr(res_obj, "id", None)
                     if oid:
                         oid_str = str(oid)
+                        self._known_order_ids.add(oid_str)
                         entry["order_id"] = oid_str
                         chain = list(entry.get("order_chain") or [])
                         if oid_str not in chain:
@@ -449,6 +452,21 @@ class OptionsExecutor:
                 if meta is not None:
                     completed.append(dict(meta))
         return completed
+
+    def handoff_completed_unacknowledged_mutations(self) -> int:
+        """Hand off completed unacknowledged mutations, removing each only if handoff succeeds."""
+        active_tokens = set(self._inflight_tokens.values())
+        handed_off = 0
+        for token in list(self._unacknowledged_mutations.keys()):
+            if token in active_tokens:
+                continue
+            meta = self._unacknowledged_mutations.get(token)
+            if meta is None:
+                continue
+            if self._handoff_mutation_to_risk_manager(dict(meta)):
+                self._unacknowledged_mutations.pop(token, None)
+                handed_off += 1
+        return handed_off
 
     def _safe_record_api_success(self) -> None:
         if self.risk_manager is None:
@@ -1416,6 +1434,7 @@ class OptionsExecutor:
             target_qty = min(target_qty, capped_qty)
 
         client_order_id = f"{self.config.broker.client_order_id_prefix}{uuid4().hex[:20]}"
+        self._known_client_order_ids.add(client_order_id)
         try:
             result = await self._execute_limit_order_lifecycle(
                 symbol=symbol,
@@ -1585,6 +1604,7 @@ class OptionsExecutor:
                 )
 
         current_order_id = str(order.id)
+        self._known_order_ids.add(current_order_id)
         order_chain: list[str] = [current_order_id]
         client_order_ids: list[str] = [client_order_id]
         known_successors: dict[str, str] = {}
@@ -1754,6 +1774,7 @@ class OptionsExecutor:
                 replace_client_order_id = (
                     f"{self.config.broker.client_order_id_prefix}{uuid4().hex[:20]}"
                 )
+                self._known_client_order_ids.add(replace_client_order_id)
                 client_order_ids.append(replace_client_order_id)
                 replace_req = (
                     ReplaceOrderRequest(
@@ -1794,6 +1815,7 @@ class OptionsExecutor:
                         },
                     )
                     new_order_id = str(replaced.id)
+                    self._known_order_ids.add(new_order_id)
                     known_successors[current_order_id] = new_order_id
                     current_order_id = new_order_id
                     order_chain.append(current_order_id)
@@ -2075,17 +2097,28 @@ class OptionsExecutor:
             return True
         prefix = self.config.broker.client_order_id_prefix
         coid = str(getattr(order, "client_order_id", "") or "")
-        if coid.startswith(prefix):
-            return True
         oid = str(getattr(order, "id", "") or "")
-        if self.risk_manager is not None and oid:
+        if oid and oid in self._known_order_ids:
+            return True
+        if coid and coid in self._known_client_order_ids:
+            return True
+        for info in self._unacknowledged_mutations.values():
+            if oid and (info.get("order_id") == oid or oid in (info.get("order_chain") or [])):
+                return True
+            cid = str(info.get("client_order_id") or "")
+            cids = info.get("client_order_ids") or ()
+            if (cid and cid == coid) or (coid and coid in cids):
+                return True
+        if self.risk_manager is not None:
             for info in self.risk_manager.unresolved_orders.values():
-                if info.get("order_id") == oid or oid in (info.get("order_chain") or []):
+                if oid and (info.get("order_id") == oid or oid in (info.get("order_chain") or [])):
                     return True
                 cid = str(info.get("client_order_id") or "")
                 cids = info.get("client_order_ids") or ()
                 if (cid and cid == coid) or (coid and coid in cids):
                     return True
+        if prefix != "t1m-" and coid.startswith(prefix):
+            return True
         return False
 
     async def cancel_and_confirm_all_open_orders_detailed(
@@ -2349,8 +2382,7 @@ class OptionsExecutor:
         if self.risk_manager is None:
             return []
 
-        for pending_meta in self.pop_completed_unacknowledged_mutations():
-            self._handoff_mutation_to_risk_manager(pending_meta)
+        self.handoff_completed_unacknowledged_mutations()
 
         if not self.risk_manager.unresolved_orders:
             return []

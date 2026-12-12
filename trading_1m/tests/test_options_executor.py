@@ -1640,3 +1640,48 @@ async def test_cli_review_hardening_quote_replace_cursor_and_404_chain(bot_confi
         risk_manager=rm_coid,
     )
     assert await exec_rep_coid.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5)) == []
+
+    # 7. Unacknowledged mutation is retained if handoff fails and popped once handoff succeeds
+    rm_handoff = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_handoff.json")), bot_config.session)
+    rm_handoff.reset_session(date(2026, 5, 11))
+    exec_handoff = OptionsExecutor(
+        bot_config,
+        trading_client=_FilledDrainTrading([]),
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_handoff,
+    )
+    exec_handoff._unacknowledged_mutations["tok-retry"] = {
+        "order_key": "tok-retry",
+        "symbol": sym,
+        "side": "sell",
+        "qty": 1,
+        "client_order_id": "t1m-retry-1",
+        "order_id": "ord-unacked-1",
+        "is_exit": True,
+        "completed": True,
+    }
+    orig_reg = rm_handoff.register_unresolved_order
+    fail_reg = [True]
+
+    def _flaky_reg(*args, **kwargs):
+        if fail_reg[0]:
+            raise OSError("disk full")
+        return orig_reg(*args, **kwargs)
+
+    rm_handoff.register_unresolved_order = _flaky_reg  # type: ignore[method-assign]
+    assert await exec_handoff.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5)) == []
+    assert "tok-retry" in exec_handoff._unacknowledged_mutations
+    fail_reg[0] = False
+    rec_retry = await exec_handoff.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5))
+    assert "tok-retry" not in exec_handoff._unacknowledged_mutations
+    assert len(rec_retry) == 1
+
+    # 8. Shared-mode default prefix ignores uncorroborated sibling t1m-* orders while cancelling own orders
+    bot_config.broker.exclusive_target_control = False
+    rm_sib = RiskManager(bot_config.risk, bot_config.session)
+    exec_sib = OptionsExecutor(bot_config, trading_client=_FakeTradingClient([]), option_data_client=_FakeOptionDataClient({}), risk_manager=rm_sib)
+    exec_sib._known_order_ids.add("my-ord-1")
+    assert exec_sib.is_bot_owned_order(SimpleNamespace(id="sibling-ord-9", client_order_id="t1m-sibling-9")) is False
+    assert exec_sib.is_bot_owned_order(SimpleNamespace(id="my-ord-1", client_order_id="t1m-mine-1")) is True
+    bot_config.broker.client_order_id_prefix = "botA-"
+    assert exec_sib.is_bot_owned_order(SimpleNamespace(id="other-id", client_order_id="botA-123")) is True
