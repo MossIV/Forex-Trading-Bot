@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import logging
 import re
 import signal
@@ -137,6 +138,11 @@ class TradingBot:
                 risk_config=config.risk,
                 session_config=config.session,
                 state_context=build_state_context(config.broker),
+                legacy_state_context=(
+                    f"{build_state_context(config.broker)}:{config.broker.client_order_id_prefix}"
+                    if config.broker.client_order_id_prefix != "t1m-"
+                    else None
+                ),
             )
         self.executor = executor or OptionsExecutor(
             config,
@@ -479,7 +485,12 @@ class TradingBot:
                         )
                         continue
                     basis_entry = info.get("entry_price")
-                    if basis_entry is None and tracked is not None:
+                    if (
+                        basis_entry is None
+                        and tracked is not None
+                        and tracked.basis_known
+                        and tracked.entry_price > 0.0
+                    ):
                         basis_entry = tracked.entry_price
                     if basis_entry is not None:
                         direction = (
@@ -512,10 +523,30 @@ class TradingBot:
                                 f"Reconciled exit fill for {res.symbol} lacked entry basis"
                             )
                         if not bool(info.get("qty_already_applied", False)):
-                            self.risk_manager._decrement_owned_qty_for_untracked_exit(
-                                res.symbol.upper(),
-                                res.filled_qty,
-                            )
+                            if tracked is not None:
+                                exit_dt = res.filled_at or ts_et
+                                if res.filled_qty >= tracked.qty:
+                                    self.risk_manager.record_position_closed(
+                                        res.symbol,
+                                        exit_price=res.avg_fill_price,
+                                        exit_time=exit_dt,
+                                        is_stop_out=bool(info.get("is_stop_out", False)),
+                                        broker_order_ids=broker_ids,
+                                    )
+                                else:
+                                    self.risk_manager.record_partial_exit(
+                                        res.symbol,
+                                        filled_qty=res.filled_qty,
+                                        exit_price=res.avg_fill_price,
+                                        exit_time=exit_dt,
+                                        is_stop_out=bool(info.get("is_stop_out", False)),
+                                        broker_order_ids=broker_ids,
+                                    )
+                            else:
+                                self.risk_manager._decrement_owned_qty_for_untracked_exit(
+                                    res.symbol.upper(),
+                                    res.filled_qty,
+                                )
                         for k in keys:
                             self.risk_manager.clear_unresolved_order(k)
                 elif side_lower == "buy":
@@ -805,6 +836,7 @@ class TradingBot:
                     entry_price=position.entry_price if position.basis_known else None,
                     direction=position.direction,
                     order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
+                    clear_intent_key=res.client_order_id,
                 )
                 logger.warning(
                     "EXIT fill %s x%d missing avg_fill_price; reduced exposure and holding pending for broker accounting.",
@@ -821,6 +853,7 @@ class TradingBot:
                     exit_price=fill_price,
                     exit_time=actual_exit_time,
                     is_stop_out=is_stop_out,
+                    clear_intent_key=res.client_order_id,
                 )
                 logger.info(
                     "EXIT FILLED %s x%d @ %.2f | pnl=$%.2f | reason=%s",
@@ -837,6 +870,7 @@ class TradingBot:
                     exit_price=fill_price,
                     exit_time=actual_exit_time,
                     is_stop_out=is_stop_out,
+                    clear_intent_key=res.client_order_id,
                 )
                 logger.warning(
                     "PARTIAL EXIT %s filled %d/%d @ %.2f | pnl=$%.2f | remaining=%d",
@@ -955,6 +989,7 @@ class TradingBot:
                     order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
                     is_exit=False,
                     broker_final=True,
+                    clear_intent_key=res.client_order_id,
                 )
                 logger.warning(
                     "ENTRY fill %s x%d missing avg_fill_price; holding pending for broker pricing.",
@@ -976,7 +1011,8 @@ class TradingBot:
                     current_price=fill_price,
                     entry_order_id=res.order_id,
                     signal_timestamp=bar.timestamp,
-                )
+                ),
+                clear_intent_key=res.client_order_id,
             )
             logger.info(
                 "ENTRY FILLED %s x%d/%d @ %.2f (status=%s) | %s",
@@ -1334,13 +1370,16 @@ class TradingBot:
                             else:
                                 self.data_stream.mark_history_degraded(now_after.date())
 
+                flush_kwargs: dict[str, Any] = {"on_before_flush": _fill_startup_gap}
                 try:
-                    await self.data_stream.flush_buffered_bars(
-                        on_before_flush=_fill_startup_gap,
-                        shutdown_event=event,
-                    )
-                except TypeError:
-                    await self.data_stream.flush_buffered_bars(on_before_flush=_fill_startup_gap)
+                    flush_params = inspect.signature(self.data_stream.flush_buffered_bars).parameters
+                except (TypeError, ValueError):
+                    flush_params = {}
+                if "shutdown_event" in flush_params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in flush_params.values()
+                ):
+                    flush_kwargs["shutdown_event"] = event
+                await self.data_stream.flush_buffered_bars(**flush_kwargs)
 
             if not event.is_set():
                 self._startup_ready = True

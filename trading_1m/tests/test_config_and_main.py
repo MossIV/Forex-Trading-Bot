@@ -2308,10 +2308,19 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
     rm_rep.reset_session(date(2026, 5, 11))
     bot_rep = TradingBot(bot_config, dry_run=True, risk_manager=rm_rep, clock=lambda: make_et_dt(2026, 5, 11, 9, 33))
     bot_rep._startup_ready = False
+    seeded_minutes: list[datetime] = []
+    orig_seed_snapshot = bot_rep.strategy.seed_snapshot
+
+    def _spy_seed(snap):
+        seeded_minutes.append(snap.bar.minute_key)
+        orig_seed_snapshot(snap)
+
+    bot_rep.strategy.seed_snapshot = _spy_seed  # type: ignore[method-assign]
     # Bar 9:31 below VWAP
     await bot_rep.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 31), open_=500.0, close=499.5, volume=1000.0, vwap=500.0))
     # Bar 9:32 reclaims VWAP during startup replay (entry blocked, but strategy history must advance)
     await bot_rep.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 32), open_=499.6, close=500.5, volume=2000.0, vwap=500.0))
+    assert seeded_minutes == [make_et_dt(2026, 5, 11, 9, 31), make_et_dt(2026, 5, 11, 9, 32)]
     assert rm_rep.open_positions == {}
     bot_rep._startup_ready = True
     # Bar 9:33 stays completely above VWAP -> must NOT produce a false reclaim using stale 9:31 prev bar
@@ -2367,3 +2376,90 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
     assert rm_cor.flattened_today is True
     assert rm_cor.kill_switch_active is True
     assert corrupt_state.read_text(encoding="utf-8") == "{corrupt-json"
+
+
+@pytest.mark.asyncio
+async def test_pr_review_round_7_unknown_basis_reconcile_and_startup_replay_errors(bot_config, tmp_path) -> None:
+    from trading_1m.models import ExecutionResult
+
+    sym = "SPY260511C00500000"
+
+    # 1. Reconciled exit for an unknown-basis tracked position books no PnL and keeps the entry gate closed
+    rm = RiskManager(RiskConfig(state_file=str(tmp_path / "unk_recon.json")), bot_config.session)
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=0.0,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+            basis_known=False,
+        )
+    )
+    ex = OptionsExecutor(
+        bot_config,
+        trading_client=SimpleNamespace(get_all_positions=lambda: []),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+        risk_manager=rm,
+    )
+
+    async def _fake_reconcile(*, now_et=None):
+        return [
+            (
+                "k-unk",
+                ExecutionResult(
+                    success=True,
+                    symbol=sym,
+                    side="sell",
+                    requested_qty=1,
+                    filled_qty=1,
+                    avg_fill_price=2.40,
+                    order_id="o-unk",
+                    status="filled",
+                    attempts=1,
+                ),
+                {"entry_price": None, "direction": 1, "is_exit": True},
+            )
+        ]
+
+    ex.reconcile_unresolved_orders = _fake_reconcile  # type: ignore[method-assign]
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=ex,
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 10),
+    )
+    assert await bot.reconcile_broker_positions() is True
+    assert rm.realized_pnl_usd == 0.0
+    assert sym not in rm.open_positions
+    assert rm.has_unknown_pnl is True
+    assert rm.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 11), 1.00)[0] is False
+
+    # 2. A TypeError raised during startup replay propagates instead of being retried on an emptied buffer
+    rm_err = RiskManager(bot_config.risk, bot_config.session)
+    rm_err.reset_session(date(2026, 5, 11))
+    bot_err = TradingBot(
+        bot_config,
+        dry_run=True,
+        risk_manager=rm_err,
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 5),
+    )
+    flush_calls: list[int] = []
+
+    async def _boom_flush(on_before_flush=None, *, shutdown_event=None):
+        flush_calls.append(1)
+        raise TypeError("historical normalization failed")
+
+    async def _noop_seed(*, now_et=None):
+        return 0
+
+    bot_err.seed_session_indicators = _noop_seed  # type: ignore[method-assign]
+    bot_err.data_stream.flush_buffered_bars = _boom_flush  # type: ignore[method-assign]
+    bot_err.data_stream.run = lambda ev: asyncio.sleep(0)  # type: ignore[method-assign]
+    bot_err.config.watchdog_interval_seconds = 10.0
+    with pytest.raises(TypeError):
+        await bot_err.run(asyncio.Event())
+    assert flush_calls == [1]
