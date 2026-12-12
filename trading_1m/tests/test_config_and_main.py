@@ -2122,9 +2122,9 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
     from trading_1m.config import BotConfig, IndicatorConfig, SessionConfig
     from trading_1m.models import OptionQuote
 
-    # 1. Sub-minute session boundaries count only minute starts inside [open, close)
+    # 1. Sub-minute & microsecond session boundaries count only minute starts inside [open, close)
     sub_sess = SessionConfig(
-        market_open=time(9, 30, 1),
+        market_open=time(9, 30, 0, 1),
         entry_cutoff_time=time(9, 31, 0),
         flatten_time=time(9, 31, 30),
         market_close=time(9, 32, 0),
@@ -2136,7 +2136,7 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
             indicators=IndicatorConfig(rvol_window=2, rvol_min_periods=1),
         )
 
-    # 2. OptionQuote.mid_price avoids float overflow on large finite prices
+    # 2. OptionQuote.mid_price avoids float overflow on large finite prices and underflow on subnormal prices
     big_q = OptionQuote(
         symbol="SPY260511C00500000",
         bid_price=1e308,
@@ -2146,6 +2146,15 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
     )
     assert math.isfinite(big_q.mid_price)
     assert big_q.mid_price == pytest.approx(1.1e308)
+    tiny_q = OptionQuote(
+        symbol="SPY260511C00500000",
+        bid_price=5e-324,
+        ask_price=5e-324,
+        bid_size=1,
+        ask_size=1,
+    )
+    assert tiny_q.mid_price == 5e-324
+    assert tiny_q.spread_pct == 0.0
 
     # 3. Shared-mode adoption with missing basis marks basis_known=False and skips fake PnL on close
     bot_config.broker.exclusive_target_control = False
@@ -2184,8 +2193,12 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
     assert pos_unk.qty == 1
     assert pos_unk.basis_known is False
     assert pos_unk.unrealized_pnl_usd == 0.0
+    assert rm_unk.has_unknown_pnl is True
+    assert rm_unk.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 12), 1.00)[0] is False
     assert rm_unk.record_position_closed(sym, exit_price=2.40, exit_time=make_et_dt(2026, 5, 11, 10, 15), is_stop_out=False) == 0.0
     assert rm_unk.realized_pnl_usd == 0.0
+    assert rm_unk.has_unknown_pnl is True
+    assert rm_unk.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 16), 1.00)[0] is False
 
     # 4. Unavailable calendar blocks new entries and applies conservative 12:30 flatten
     bot_config.broker.exclusive_target_control = True
@@ -2289,3 +2302,68 @@ async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_pat
     release_seed.set()
     sh_wd.set()
     await asyncio.wait_for(run_task, timeout=2.0)
+
+    # 7. Startup replay advances strategy history via seed_snapshot without triggering entries
+    rm_rep = RiskManager(bot_config.risk, bot_config.session)
+    rm_rep.reset_session(date(2026, 5, 11))
+    bot_rep = TradingBot(bot_config, dry_run=True, risk_manager=rm_rep, clock=lambda: make_et_dt(2026, 5, 11, 9, 33))
+    bot_rep._startup_ready = False
+    # Bar 9:31 below VWAP
+    await bot_rep.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 31), open_=500.0, close=499.5, volume=1000.0, vwap=500.0))
+    # Bar 9:32 reclaims VWAP during startup replay (entry blocked, but strategy history must advance)
+    await bot_rep.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 32), open_=499.6, close=500.5, volume=2000.0, vwap=500.0))
+    assert rm_rep.open_positions == {}
+    bot_rep._startup_ready = True
+    # Bar 9:33 stays completely above VWAP -> must NOT produce a false reclaim using stale 9:31 prev bar
+    await bot_rep.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 33), open_=500.6, low=500.5, close=500.7, volume=2000.0, vwap=500.1))
+    assert rm_rep.open_positions == {}
+
+    # 8. Corrupt contextual state file at 15:31 ET still reconciles, flattens broker exposure, and preserves file
+    corrupt_state = tmp_path / "corrupt_cleanup.json"
+    corrupt_state.write_text("{corrupt-json", encoding="utf-8")
+    bot_config.risk.state_file = str(corrupt_state)
+    rm_cor = RiskManager(bot_config.risk, bot_config.session, state_context="paper:SPY:corrupt")
+    assert rm_cor.persistence_degraded is True
+    assert rm_cor.kill_switch_active is True
+    cor_submitted: list[Any] = []
+
+    class _CorruptFlattenTrading:
+        def get_calendar(self, _r):
+            return [SimpleNamespace(date=date(2026, 5, 11), open=make_et_dt(2026, 5, 11, 9, 30), close=make_et_dt(2026, 5, 11, 16, 0))]
+
+        def get_orders(self, _r=None):
+            return []
+
+        def get_all_positions(self):
+            return (
+                []
+                if cor_submitted
+                else [SimpleNamespace(symbol=sym, qty="1", avg_entry_price="2.00", current_price="2.05", asset_class=AssetClass.US_OPTION, underlying_symbol="SPY")]
+            )
+
+        def submit_order(self, req):
+            cor_submitted.append(req)
+            return SimpleNamespace(id="flat-cor-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.05")
+
+        def get_order_by_id(self, oid: str):
+            return SimpleNamespace(id=oid, symbol=sym, side=OrderSide.SELL, status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.05")
+
+    bot_cor = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_cor,
+        executor=OptionsExecutor(
+            bot_config,
+            trading_client=_CorruptFlattenTrading(),  # type: ignore[arg-type]
+            option_data_client=SimpleNamespace(get_option_latest_quote=lambda _r: {sym: SimpleNamespace(bid_price=2.03, ask_price=2.07, bid_size=10, ask_size=10, timestamp=None)}),  # type: ignore[arg-type]
+            risk_manager=rm_cor,
+        ),
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 31),
+    )
+    bot_cor.data_stream.run = lambda ev: asyncio.sleep(0)  # type: ignore[method-assign]
+    bot_cor.config.watchdog_interval_seconds = 10.0
+    await bot_cor.run(asyncio.Event())
+    assert len(cor_submitted) == 1
+    assert rm_cor.flattened_today is True
+    assert rm_cor.kill_switch_active is True
+    assert corrupt_state.read_text(encoding="utf-8") == "{corrupt-json"

@@ -208,7 +208,12 @@ class TradingBot:
     def _sync_session_state(self, session_date: date) -> None:
         """Pure in-memory session date sync without network I/O."""
         if self.risk_manager.session_date is None or session_date > self.risk_manager.session_date:
-            self.risk_manager.reset_session(session_date)
+            try:
+                self.risk_manager.reset_session(session_date)
+            except Exception as exc:
+                self.risk_manager.mark_persistence_degraded(
+                    f"Failed to persist session reset for {session_date.isoformat()}: {exc}"
+                )
             self.strategy.on_session_reset(session_date)
             self._flatten_abort_event.clear()
 
@@ -423,6 +428,8 @@ class TradingBot:
                         m_info["is_stop_out"] = True
                     if bool(info.get("is_exit", False)):
                         m_info["is_exit"] = True
+                    if bool(info.get("qty_already_applied", False)):
+                        m_info["qty_already_applied"] = True
                     if int(info.get("direction", 1)) == -1:
                         m_info["direction"] = -1
                     prev_res = matched_group["res"]
@@ -491,6 +498,7 @@ class TradingBot:
                             is_stop_out=is_stop_out,
                             clear_order_key=primary_key,
                             broker_order_ids=broker_ids,
+                            qty_already_applied=bool(info.get("qty_already_applied", False)),
                         )
                     else:
                         logger.warning(
@@ -499,6 +507,15 @@ class TradingBot:
                             res.symbol,
                             res.filled_qty,
                         )
+                        if hasattr(self.risk_manager, "mark_accounting_incomplete"):
+                            self.risk_manager.mark_accounting_incomplete(
+                                f"Reconciled exit fill for {res.symbol} lacked entry basis"
+                            )
+                        if not bool(info.get("qty_already_applied", False)):
+                            self.risk_manager._decrement_owned_qty_for_untracked_exit(
+                                res.symbol.upper(),
+                                res.filled_qty,
+                            )
                         for k in keys:
                             self.risk_manager.clear_unresolved_order(k)
                 elif side_lower == "buy":
@@ -626,21 +643,32 @@ class TradingBot:
                         continue
                     adopt_qty = min(abs(qty_raw), owned_qty) if not exclusive_control else abs(qty_raw)
                     restored_entry = self.risk_manager.get_persisted_entry_time(sym) or ts_et
-                    self.risk_manager.record_position_opened(
-                        ManagedPosition(
-                            symbol=sym,
-                            underlying_symbol=self.config.broker.symbol,
-                            contract_type=self._infer_option_side(sym),
-                            qty=adopt_qty,
-                            entry_price=adopt_entry_px,
-                            entry_time=restored_entry,
-                            current_price=curr_px,
-                            direction=direction,
-                            basis_known=adopt_basis_known,
-                        ),
-                        set_owned_qty=adopt_qty if not exclusive_control else None,
-                        preserve_owned_basis=not exclusive_control,
+                    adopted_pos = ManagedPosition(
+                        symbol=sym,
+                        underlying_symbol=self.config.broker.symbol,
+                        contract_type=self._infer_option_side(sym),
+                        qty=adopt_qty,
+                        entry_price=adopt_entry_px,
+                        entry_time=restored_entry,
+                        current_price=curr_px,
+                        direction=direction,
+                        basis_known=adopt_basis_known,
                     )
+                    try:
+                        self.risk_manager.record_position_opened(
+                            adopted_pos,
+                            set_owned_qty=adopt_qty if not exclusive_control else None,
+                            preserve_owned_basis=not exclusive_control,
+                        )
+                    except Exception as persist_exc:
+                        if not self.risk_manager.persistence_degraded:
+                            raise
+                        self.risk_manager.open_positions[sym] = adopted_pos
+                        logger.error(
+                            "Persistence degraded while adopting %s; tracking in memory for flatten: %s",
+                            sym,
+                            persist_exc,
+                        )
                     logger.warning(
                         "Reconciled existing broker option position %s x%d (dir=%+d) @ %s into RiskManager.",
                         sym,
@@ -677,9 +705,14 @@ class TradingBot:
         except Exception as exc:
             logger.error("Broker position reconciliation failed: %s", exc)
             if trip_kill_switch_on_error:
-                self.risk_manager.trigger_kill_switch(
-                    f"Startup broker position reconciliation failed: {exc}"
-                )
+                if self.risk_manager.persistence_degraded:
+                    self.risk_manager.mark_persistence_degraded(
+                        f"Startup broker position reconciliation failed: {exc}"
+                    )
+                else:
+                    self.risk_manager.trigger_kill_switch(
+                        f"Startup broker position reconciliation failed: {exc}"
+                    )
             return False
 
     async def _fetch_position_marks(self, symbols: list[str]) -> dict[str, float]:
@@ -762,21 +795,19 @@ class TradingBot:
         if res.filled_qty > 0:
             if res.avg_fill_price is None:
                 order_key = f"pending-price-{res.order_id or position.symbol}"
-                self.risk_manager.register_unresolved_order(
-                    order_key,
-                    symbol=position.symbol,
+                self.risk_manager.record_unpriced_exit_fill(
+                    position.symbol,
+                    order_key=order_key,
                     side=exit_side.value,
-                    qty=res.filled_qty,
+                    filled_qty=res.filled_qty,
                     order_id=res.order_id,
                     is_stop_out=is_stop_out,
                     entry_price=position.entry_price if position.basis_known else None,
                     direction=position.direction,
                     order_chain=list(res.order_chain) or ([res.order_id] if res.order_id else None),
-                    is_exit=True,
-                    broker_final=True,
                 )
                 logger.warning(
-                    "EXIT fill %s x%d missing avg_fill_price; holding pending for broker accounting.",
+                    "EXIT fill %s x%d missing avg_fill_price; reduced exposure and holding pending for broker accounting.",
                     position.symbol,
                     res.filled_qty,
                 )
@@ -1064,6 +1095,7 @@ class TradingBot:
                 and self._schedule_unverified_date != bar.session_date
                 and not self.risk_manager.kill_switch_active
                 and not self.risk_manager.flattened_today
+                and not self.risk_manager.has_unknown_pnl
                 and not getattr(self.data_stream, "history_degraded", False)
                 and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
                 and not self.executor.cache_covers_spot(bar.session_date, bar.close)
@@ -1084,11 +1116,14 @@ class TradingBot:
                     dry_run=self.dry_run,
                 )
                 return
+            if not self._startup_ready:
+                self.strategy.seed_snapshot(snapshot)
+                return
             if (
-                self._startup_ready
-                and (self.dry_run or self._schedule_unverified_date != bar.session_date)
+                (self.dry_run or self._schedule_unverified_date != bar.session_date)
                 and not self.risk_manager.kill_switch_active
                 and not self.risk_manager.flattened_today
+                and not self.risk_manager.has_unknown_pnl
                 and not getattr(self.data_stream, "history_degraded", False)
                 and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
             ):
@@ -1128,11 +1163,17 @@ class TradingBot:
                 )
                 if completed:
                     return
-                if not self.dry_run and self.risk_manager.has_unresolved_orders:
+                if not self.dry_run and (
+                    self.risk_manager.has_unresolved_orders
+                    or getattr(self.risk_manager, "has_active_order_identities", False)
+                ):
                     await self.reconcile_broker_positions(now_et=to_et(now_et or self._clock()))
                 return
             self._flatten_abort_event.clear()
-            if not self.dry_run and self.risk_manager.has_unresolved_orders:
+            if not self.dry_run and (
+                self.risk_manager.has_unresolved_orders
+                or getattr(self.risk_manager, "has_active_order_identities", False)
+            ):
                 await self.reconcile_broker_positions(now_et=ts_et)
 
     async def _watchdog_loop(self, shutdown_event: asyncio.Event) -> None:
@@ -1241,10 +1282,14 @@ class TradingBot:
 
             stream_task = asyncio.create_task(self.data_stream.run(event), name="market-data-stream")
             seed_now = to_et(self._clock())
-            if not self.risk_manager.should_flatten(seed_now) and not self.risk_manager.flattened_today:
+            if (
+                not event.is_set()
+                and not self.risk_manager.should_flatten(seed_now)
+                and not self.risk_manager.flattened_today
+            ):
                 await self.seed_session_indicators(now_et=seed_now)
 
-            if hasattr(self.data_stream, "flush_buffered_bars"):
+            if hasattr(self.data_stream, "flush_buffered_bars") and not event.is_set():
                 async def _fill_startup_gap(buffered_bars: list[BarData]) -> None:
                     last_ts = self.indicators.last_minute
                     if buffered_bars:
@@ -1289,10 +1334,17 @@ class TradingBot:
                             else:
                                 self.data_stream.mark_history_degraded(now_after.date())
 
-                await self.data_stream.flush_buffered_bars(on_before_flush=_fill_startup_gap)
+                try:
+                    await self.data_stream.flush_buffered_bars(
+                        on_before_flush=_fill_startup_gap,
+                        shutdown_event=event,
+                    )
+                except TypeError:
+                    await self.data_stream.flush_buffered_bars(on_before_flush=_fill_startup_gap)
 
-            self._startup_ready = True
-            trading_started = True
+            if not event.is_set():
+                self._startup_ready = True
+                trading_started = True
 
             _, pending = await asyncio.wait(
                 {stream_task, watchdog_task},
