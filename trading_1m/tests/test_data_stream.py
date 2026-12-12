@@ -410,7 +410,7 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     bot_config,
     monkeypatch,
 ) -> None:
-    from datetime import timedelta
+    from datetime import date, timedelta
     from alpaca.data.live.stock import StockDataStream
     from conftest import make_bar
     from trading_1m.data_stream import ManagedStockDataStream
@@ -485,15 +485,14 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     assert fatal_hol == []
 
     # 3. Reconnect gap triggers gap recovery BEFORE forwarding resumed bar; failure marks history degraded
-    gap_calls: list[tuple[datetime, datetime]] = []
-    delivered: list[datetime] = []
+    events: list[tuple[Any, ...]] = []
 
     async def _gap_ok(after_min: datetime, before_min: datetime) -> bool:
-        gap_calls.append((after_min, before_min))
+        events.append(("gap", after_min, before_min))
         return True
 
     async def _record_bar(b: BarData) -> None:
-        delivered.append(b.minute_key)
+        events.append(("bar", b.minute_key))
 
     stream_gap = MarketDataStream(
         bot_config,
@@ -505,8 +504,11 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     sh = asyncio.Event()
     assert await stream_gap._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
     await stream_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=501.0))
-    assert gap_calls == [(make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5))]
-    assert delivered == [make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5)]
+    assert events == [
+        ("bar", make_et_dt(2026, 5, 11, 10, 0)),
+        ("gap", make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 5)),
+    ]
     assert stream_gap.history_degraded is False
 
     # Failed gap backfill marks history_degraded=True until next session
@@ -523,8 +525,7 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     assert stream_bad.history_degraded is False
 
     # 4. Duplicate bar after reconnect does NOT consume _needs_gap_recovery before gap bar arrives
-    gap_calls.clear()
-    delivered.clear()
+    events.clear()
     stream_dup = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_gap_ok)
     await stream_dup.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
     assert await stream_dup._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
@@ -532,4 +533,34 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     assert await stream_dup.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0)) is False
     # Advancing 10:05 bar still triggers gap backfill for 10:00..10:05
     assert await stream_dup.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=501.0)) is True
-    assert gap_calls == [(make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5))]
+    assert events == [
+        ("bar", make_et_dt(2026, 5, 11, 10, 0)),
+        ("gap", make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 5)),
+    ]
+
+    # 5. Startup mark_history_degraded(day1) persists across first buffered bar of day1 and clears on day2
+    events.clear()
+    stream_deg = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_gap_ok)
+    stream_deg.start_buffering()
+    stream_deg.mark_history_degraded(date(2026, 5, 11))
+    await stream_deg.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 9, 31), close=500.0))
+    await stream_deg.flush_buffered_bars()
+    assert stream_deg.history_degraded is True
+    await stream_deg.handle_raw_bar(make_bar(make_et_dt(2026, 5, 12, 9, 30), close=501.0))
+    assert stream_deg.history_degraded is False
+
+    # 6. Buffered replay recovers internal gap across disconnect without extra requests when contiguous
+    events.clear()
+    stream_buf_gap = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_gap_ok)
+    stream_buf_gap.start_buffering()
+    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 1), close=500.1))
+    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 4), close=500.4))
+    await stream_buf_gap.flush_buffered_bars()
+    assert events == [
+        ("bar", make_et_dt(2026, 5, 11, 10, 0)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 1)),
+        ("gap", make_et_dt(2026, 5, 11, 10, 1), make_et_dt(2026, 5, 11, 10, 4)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 4)),
+    ]

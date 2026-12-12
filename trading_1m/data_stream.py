@@ -52,9 +52,17 @@ class ManagedStockDataStream(StockDataStream):
             ws = getattr(self, "_ws", None)
             if ws is not None:
                 try:
-                    await ws.close()
+                    await asyncio.wait_for(
+                        ws.close(),
+                        timeout=min(1.0, self._auth_timeout_seconds),
+                    )
                 except Exception:
-                    pass
+                    transport = getattr(ws, "transport", None)
+                    if transport is not None and hasattr(transport, "close"):
+                        try:
+                            transport.close()
+                        except Exception:
+                            pass
             raise
 
     async def _auth(self) -> None:
@@ -133,6 +141,7 @@ class MarketDataStream:
         self._bar_ingest_lock = asyncio.Lock()
         self._needs_gap_recovery: bool = False
         self._history_degraded: bool = False
+        self._degraded_session_date: date | None = None
         self._buffering: bool = False
         self._buffered_bars: list[BarData] = []
 
@@ -140,6 +149,14 @@ class MarketDataStream:
     def history_degraded(self) -> bool:
         """Return True if a reconnect gap backfill failed until next session reset."""
         return self._history_degraded
+
+    def mark_history_degraded(self, session_date: date | None = None) -> None:
+        """Mark session history degraded for session_date without clearing on its first bar."""
+        self._history_degraded = True
+        if session_date is not None:
+            self._degraded_session_date = session_date
+        elif self._session_date is not None:
+            self._degraded_session_date = self._session_date
 
     def start_buffering(self) -> None:
         """Buffer incoming live bars until initial historical backfill + replay finishes."""
@@ -228,7 +245,9 @@ class MarketDataStream:
         self._window.clear()
         self._seen_minutes.clear()
         self._last_minute = None
-        self._history_degraded = False
+        if self._degraded_session_date is None or session_date != self._degraded_session_date:
+            self._history_degraded = False
+            self._degraded_session_date = None
 
     def _accept_bar(self, raw_bar: Any) -> BarData | None:
         bar = self._to_bar_data(raw_bar)
@@ -284,6 +303,35 @@ class MarketDataStream:
                 if on_before_flush is not None:
                     await on_before_flush(sorted_bars)
                 for b in sorted_bars:
+                    if (
+                        self._last_minute is not None
+                        and self._session_date == b.session_date
+                        and (b.minute_key - self._last_minute) > timedelta(minutes=1)
+                    ):
+                        if self._needs_gap_recovery:
+                            self._needs_gap_recovery = False
+                        if self._gap_recovery_handler is not None:
+                            try:
+                                recovered = await self._gap_recovery_handler(
+                                    self._last_minute,
+                                    b.minute_key,
+                                )
+                            except Exception as exc:
+                                logger.warning("Buffered replay gap recovery failed: %s", exc)
+                                recovered = False
+                            if not recovered:
+                                self.mark_history_degraded(b.session_date)
+                                logger.error(
+                                    "Missed bars [%s .. %s) during buffered replay could not be backfilled; marking session history degraded.",
+                                    self._last_minute.isoformat(),
+                                    b.minute_key.isoformat(),
+                                )
+                    elif self._needs_gap_recovery and (
+                        self._last_minute is None
+                        or b.session_date > (self._session_date or b.session_date)
+                        or b.minute_key > self._last_minute
+                    ):
+                        self._needs_gap_recovery = False
                     accepted = self._accept_bar(b)
                     if accepted is not None:
                         self._consecutive_failures = 0
@@ -343,7 +391,7 @@ class MarketDataStream:
                         logger.warning("Gap recovery after reconnect failed: %s", exc)
                         recovered = False
                     if not recovered:
-                        self._history_degraded = True
+                        self.mark_history_degraded(bar_date)
                         logger.error(
                             "Missed bars [%s .. %s) could not be backfilled; marking session history degraded.",
                             self._last_minute.isoformat(),
