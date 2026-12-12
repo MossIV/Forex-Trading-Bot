@@ -143,7 +143,7 @@ class OptionQuote:
     @property
     def mid_price(self) -> float:
         """Return quote midpoint."""
-        return (self.bid_price + self.ask_price) / 2.0
+        return self.bid_price / 2.0 + self.ask_price / 2.0
 
     @property
     def spread(self) -> float:
@@ -173,6 +173,7 @@ class ManagedPosition:
     entry_order_id: str | None = None
     direction: int = 1
     signal_timestamp: datetime | None = None
+    basis_known: bool = True
 
     def __post_init__(self) -> None:
         self.entry_time = to_et(self.entry_time)
@@ -186,7 +187,10 @@ class ManagedPosition:
         if added_qty <= 0:
             return
         total_qty = self.qty + added_qty
-        self.entry_price = ((self.entry_price * self.qty) + (fill_price * added_qty)) / total_qty
+        if self.basis_known:
+            self.entry_price = ((self.entry_price * self.qty) + (fill_price * added_qty)) / total_qty
+        else:
+            self.entry_price = 0.0
         self.qty = total_qty
         norm_time = to_et(fill_time)
         if norm_time < self.entry_time:
@@ -196,22 +200,28 @@ class ManagedPosition:
     @property
     def cost_basis_usd(self) -> float:
         """Total dollar cost basis (100 multiplier per option contract)."""
+        if not self.basis_known:
+            return 0.0
         return self.entry_price * self.qty * 100.0
 
     @property
     def mark_price(self) -> float:
         """Current mark price, falling back to entry price before first quote."""
-        return self.current_price if self.current_price is not None else self.entry_price
+        if self.current_price is not None:
+            return self.current_price
+        return self.entry_price if self.basis_known else 0.0
 
     @property
     def unrealized_pnl_usd(self) -> float:
         """Unrealized PnL in USD assuming 100 shares per contract."""
+        if not self.basis_known:
+            return 0.0
         return (self.mark_price - self.entry_price) * self.qty * 100.0 * self.direction
 
     @property
     def unrealized_pnl_pct(self) -> float:
         """Unrealized PnL fraction relative to entry price."""
-        if self.entry_price <= 0.0:
+        if not self.basis_known or self.entry_price <= 0.0:
             return 0.0
         return ((self.mark_price - self.entry_price) / self.entry_price) * self.direction
 

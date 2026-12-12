@@ -108,8 +108,9 @@ class SessionConfig(_FiniteBaseModel):
         close_secs = (
             self.market_close.hour * 3600 + self.market_close.minute * 60 + self.market_close.second
         )
-        total_secs = max(60, close_secs - open_secs)
-        return max(1, (total_secs + 59) // 60)
+        open_min = (open_secs + 59) // 60
+        close_min = (close_secs + 59) // 60
+        return max(1, close_min - open_min)
 
 
 class IndicatorConfig(_FiniteBaseModel):

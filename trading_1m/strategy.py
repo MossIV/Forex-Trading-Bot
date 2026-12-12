@@ -86,7 +86,7 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
         cfg = self.config
         eval_ts = to_et(now_et) if now_et is not None else bar.timestamp
 
-        if position.current_price is not None:
+        if position.current_price is not None and position.basis_known:
             pnl_pct = position.unrealized_pnl_pct
             if pnl_pct <= -cfg.option_stop_loss_pct + _PNL_BOUNDARY_EPS:
                 return Signal(
