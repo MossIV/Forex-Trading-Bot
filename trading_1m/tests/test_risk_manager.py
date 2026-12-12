@@ -793,3 +793,44 @@ async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None
     )
     assert rm_m2.open_positions[sym].qty == 3
     assert rm_m2.open_positions[sym].entry_price == pytest.approx(3.00)
+
+    # 11. build_state_context remains stable across custom client_order_id_prefix configs
+    from trading_1m.config import BrokerConfig as _BC
+
+    assert build_state_context(_BC(api_key_id="k1", api_secret_key="s1", client_order_id_prefix="t1m-")) == build_state_context(
+        _BC(api_key_id="k1", api_secret_key="s1", client_order_id_prefix="custom-")
+    )
+
+    # 12. Unpriced exit fill immediately reduces position qty and later priced reconciliation does not double-decrement
+    rm_unp = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_unp_qty.json")), SessionConfig())
+    rm_unp.reset_session(date(2026, 5, 11))
+    rm_unp.record_position_opened(
+        ManagedPosition(symbol=sym, underlying_symbol="SPY", contract_type=OptionSideType.CALL, qty=2, entry_price=2.00, entry_time=make_et_dt(2026, 5, 11, 10, 0))
+    )
+    rm_unp.record_unpriced_exit_fill(
+        sym,
+        order_key="pending-price-ord-u1",
+        side="sell",
+        filled_qty=1,
+        order_id="ord-u1",
+        is_stop_out=False,
+        entry_price=2.00,
+        direction=1,
+        order_chain=["ord-u1"],
+    )
+    assert rm_unp.open_positions[sym].qty == 1
+    assert rm_unp.owned_position_qty(sym) == 1
+    pnl_unp = rm_unp.record_fill_pnl(
+        sym,
+        filled_qty=1,
+        fill_price=2.50,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 10, 5),
+        is_stop_out=False,
+        clear_order_key="pending-price-ord-u1",
+        broker_order_ids=["ord-u1"],
+        qty_already_applied=True,
+    )
+    assert pnl_unp == pytest.approx(50.0)
+    assert rm_unp.open_positions[sym].qty == 1

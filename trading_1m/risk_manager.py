@@ -67,10 +67,7 @@ def build_state_context(broker: BrokerConfig) -> str:
     symbol = broker.symbol.upper()
     key_id = broker.api_key_id.get_secret_value()
     key_hash = hashlib.sha256(key_id.encode("utf-8")).hexdigest()[:16] if key_id else "nokey"
-    base = f"{mode}:{symbol}:{key_hash}"
-    if broker.client_order_id_prefix != "t1m-":
-        return f"{base}:{broker.client_order_id_prefix}"
-    return base
+    return f"{mode}:{symbol}:{key_hash}"
 
 
 class FlattenableExecutor(Protocol):
@@ -105,6 +102,7 @@ class RiskManager:
         self._kill_switch_reason: str | None = None
         self._consecutive_api_errors: int = 0
         self._unresolved_orders: dict[str, dict[str, Any]] = {}
+        self._active_order_identities: dict[str, dict[str, Any]] = {}
         self._position_entry_times: dict[str, str] = {}
         self._processed_reconciled_keys: list[str] = []
         self._processed_broker_order_ids: list[str] = []
@@ -112,6 +110,8 @@ class RiskManager:
         self._owned_position_qtys: dict[str, int] = {}
         self._owned_position_entry_prices: dict[str, float] = {}
         self._owned_position_directions: dict[str, int] = {}
+        self._accounting_incomplete: bool = False
+        self._persistence_degraded: bool = False
         self._effective_schedule_date: date | None = None
         self._effective_entry_cutoff: time | None = None
         self._effective_flatten_time: time | None = None
@@ -167,6 +167,97 @@ class RiskManager:
     def has_unresolved_orders(self) -> bool:
         return bool(self._unresolved_orders)
 
+    @property
+    def active_order_identities(self) -> dict[str, dict[str, Any]]:
+        return dict(self._active_order_identities)
+
+    @property
+    def has_active_order_identities(self) -> bool:
+        return bool(self._active_order_identities)
+
+    @property
+    def has_unknown_pnl(self) -> bool:
+        return self._accounting_incomplete or any(
+            not pos.basis_known for pos in self._open_positions.values()
+        )
+
+    @property
+    def persistence_degraded(self) -> bool:
+        return self._persistence_degraded
+
+    def mark_accounting_incomplete(self, reason: str) -> None:
+        """Flag session PnL accounting incomplete, blocking new entries until next session."""
+        if not self._accounting_incomplete:
+            logger.warning("Marking PnL accounting incomplete: %s", reason)
+        self._accounting_incomplete = True
+        self._save_state()
+
+    def mark_persistence_degraded(self, reason: str) -> None:
+        """Enter in-memory degraded persistence mode, latching kill switch without clobbering disk."""
+        self._persistence_degraded = True
+        if not self._kill_switch_active:
+            logger.critical("PERSISTENCE DEGRADED (KILL SWITCH LATCHED): %s", reason)
+        self._kill_switch_active = True
+        self._kill_switch_reason = reason
+
+    def record_order_intent(
+        self,
+        key: str,
+        *,
+        symbol: str,
+        side: str,
+        qty: int,
+        client_order_id: str | None = None,
+        client_order_ids: list[str] | None = None,
+        order_id: str | None = None,
+        order_chain: list[str] | None = None,
+        is_stop_out: bool = False,
+        entry_price: float | None = None,
+        direction: int = 1,
+        is_exit: bool = False,
+    ) -> None:
+        """Persist write-ahead order identity before broker dispatch for restart recovery."""
+        existing = self._active_order_identities.get(key) or {}
+        merged_chain: list[str] = []
+        for oid in list(existing.get("order_chain") or []) + list(order_chain or []):
+            if oid and oid not in merged_chain:
+                merged_chain.append(oid)
+        final_order_id = order_id if order_id is not None else existing.get("order_id")
+        if final_order_id and final_order_id not in merged_chain:
+            merged_chain.append(str(final_order_id))
+
+        final_coid = client_order_id if client_order_id is not None else existing.get("client_order_id")
+        merged_coids: list[str] = []
+        for coid in (
+            list(existing.get("client_order_ids") or [])
+            + list(client_order_ids or [])
+            + ([str(final_coid)] if final_coid else [])
+        ):
+            if coid and coid not in merged_coids:
+                merged_coids.append(coid)
+
+        self._active_order_identities[key] = {
+            "order_key": key,
+            "symbol": symbol,
+            "side": str(side or "unknown").lower(),
+            "qty": int(qty),
+            "client_order_id": final_coid,
+            "client_order_ids": merged_coids,
+            "order_id": final_order_id,
+            "order_chain": merged_chain,
+            "is_stop_out": bool(is_stop_out or existing.get("is_stop_out", False)),
+            "entry_price": entry_price if entry_price is not None else existing.get("entry_price"),
+            "direction": int(direction),
+            "is_exit": bool(is_exit or existing.get("is_exit", False)),
+        }
+        self._save_state()
+
+    def clear_order_intent(self, key: str) -> None:
+        """Remove a settled order intent once no longer needed for recovery."""
+        if key in self._active_order_identities:
+            self._active_order_identities.pop(key, None)
+            self._save_state()
+
     def _save_state(self) -> None:
         if self._state_path is None:
             return
@@ -181,6 +272,7 @@ class RiskManager:
             "kill_switch_reason": self._kill_switch_reason,
             "consecutive_api_errors": self._consecutive_api_errors,
             "unresolved_orders": self._unresolved_orders,
+            "active_order_identities": self._active_order_identities,
             "position_entry_times": self._position_entry_times,
             "processed_reconciled_keys": self._processed_reconciled_keys,
             "processed_broker_order_ids": self._processed_broker_order_ids,
@@ -188,6 +280,7 @@ class RiskManager:
             "owned_position_qtys": dict(sorted(self._owned_position_qtys.items())),
             "owned_position_entry_prices": dict(sorted(self._owned_position_entry_prices.items())),
             "owned_position_directions": dict(sorted(self._owned_position_directions.items())),
+            "accounting_incomplete": self._accounting_incomplete,
         }
         with _state_file_lock(self._state_path):
             if self._state_context is not None:
@@ -262,7 +355,9 @@ class RiskManager:
             self._kill_switch_reason = raw.get("kill_switch_reason")
             self._consecutive_api_errors = int(raw.get("consecutive_api_errors", 0))
             self._unresolved_orders = dict(raw.get("unresolved_orders") or {})
+            self._active_order_identities = dict(raw.get("active_order_identities") or {})
             self._position_entry_times = dict(raw.get("position_entry_times") or {})
+            self._accounting_incomplete = bool(raw.get("accounting_incomplete", False))
             self._processed_reconciled_keys = [
                 str(k) for k in (raw.get("processed_reconciled_keys") or []) if k
             ][-200:]
@@ -297,6 +392,7 @@ class RiskManager:
             )
         except Exception as exc:
             logger.error("Failed to load risk state file %s: %s", self._state_path, exc)
+            self._persistence_degraded = True
             self._kill_switch_active = True
             self._kill_switch_reason = f"Corrupted risk state file: {exc}"
 
@@ -320,6 +416,7 @@ class RiskManager:
         self._cooldown_until = None
         self._flattened_today = False
         self._consecutive_api_errors = 0
+        self._accounting_incomplete = False
         self._position_entry_times.clear()
         if clear_kill_switch:
             self._kill_switch_active = False
@@ -443,6 +540,8 @@ class RiskManager:
                 base = 0
         delta = 0
         for key, info in self._unresolved_orders.items():
+            if bool(info.get("qty_already_applied", False)):
+                continue
             is_acct_only = bool(info.get("broker_final", False)) or str(key).startswith("pending-price-")
             if not is_acct_only or bool(info.get("unscoped", False)):
                 continue
@@ -508,6 +607,7 @@ class RiskManager:
         unscoped: bool = False,
         is_exit: bool | None = None,
         broker_final: bool = False,
+        qty_already_applied: bool = False,
     ) -> None:
         """Record an order whose terminal outcome is unconfirmed pending broker reconciliation."""
         target_key = self._find_alias_unresolved_key(
@@ -595,6 +695,7 @@ class RiskManager:
             "unscoped": final_unscoped,
             "is_exit": final_is_exit,
             "broker_final": bool(broker_final),
+            "qty_already_applied": bool(qty_already_applied or existing.get("qty_already_applied", False)),
         }
         self._save_state()
 
@@ -770,6 +871,15 @@ class RiskManager:
             self._save_state()
             return True
 
+        def _try_persist(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                if not self._persistence_degraded:
+                    raise
+                logger.error("Persistence degraded during flatten; continuing cleanup in memory: %s", exc)
+                return None
+
         all_flat, results = await executor.flatten_all_positions()
         has_unresolved = any(r.unresolved for r in results)
         has_unpriced_fill = False
@@ -794,27 +904,27 @@ class RiskManager:
             if res.avg_fill_price is None:
                 has_unpriced_fill = True
                 order_key = f"pending-price-{res.order_id or res.symbol}"
-                self.register_unresolved_order(
-                    order_key,
-                    symbol=res.symbol,
+                _try_persist(
+                    self.record_unpriced_exit_fill,
+                    res.symbol,
+                    order_key=order_key,
                     side=res.side,
-                    qty=res.filled_qty,
+                    filled_qty=res.filled_qty,
                     order_id=res.order_id,
                     is_stop_out=False,
                     entry_price=basis_entry,
                     direction=direction,
                     order_chain=broker_ids or None,
-                    is_exit=True,
-                    broker_final=True,
                 )
                 logger.warning(
-                    "Flatten fill for %s x%d missing avg_fill_price; keeping pending for accounting.",
+                    "Flatten fill for %s x%d missing avg_fill_price; reduced exposure and holding pending for accounting.",
                     res.symbol,
                     res.filled_qty,
                 )
                 continue
             if pos is not None:
-                self.record_partial_exit(
+                _try_persist(
+                    self.record_partial_exit,
                     res.symbol,
                     filled_qty=res.filled_qty,
                     exit_price=res.avg_fill_price,
@@ -823,7 +933,8 @@ class RiskManager:
                     broker_order_ids=broker_ids,
                 )
             elif basis_entry is not None:
-                self.record_fill_pnl(
+                _try_persist(
+                    self.record_fill_pnl,
                     res.symbol,
                     filled_qty=res.filled_qty,
                     fill_price=res.avg_fill_price,
@@ -840,11 +951,18 @@ class RiskManager:
                     res.filled_qty,
                     res.avg_fill_price,
                 )
+                self._accounting_incomplete = True
                 if broker_ids:
                     self._mark_order_key_processed(None, broker_ids)
                 self._decrement_owned_qty_for_untracked_exit(res.symbol.upper(), res.filled_qty)
 
-        if all_flat and not has_unresolved and not has_unpriced_fill and not self.has_unresolved_orders:
+        if (
+            all_flat
+            and not has_unresolved
+            and not has_unpriced_fill
+            and not self.has_unresolved_orders
+            and not self.has_active_order_identities
+        ):
             self._open_positions.clear()
             self._position_entry_times.clear()
             self._owned_position_symbols.clear()
@@ -852,11 +970,11 @@ class RiskManager:
             self._owned_position_entry_prices.clear()
             self._owned_position_directions.clear()
             self._flattened_today = True
-            self._save_state()
+            _try_persist(self._save_state)
             logger.info("Mandatory flatten completed; all positions and orders confirmed flat.")
             return True
 
-        self._save_state()
+        _try_persist(self._save_state)
         logger.error("Mandatory flatten incomplete or unresolved orders remain. Will retry.")
         return False
 
@@ -870,7 +988,12 @@ class RiskManager:
     def can_submit_entry(self, now_et: datetime) -> bool:
         """Side-effect-free pre-submit gate checking kill switch, flatten, and entry cutoff."""
         ts_et = to_et(now_et)
-        if self._kill_switch_active or self._flattened_today or self.has_unresolved_orders:
+        if (
+            self._kill_switch_active
+            or self._flattened_today
+            or self.has_unresolved_orders
+            or self.has_unknown_pnl
+        ):
             return False
         t = ts_et.timetz().replace(tzinfo=None)
         if not self.session_config.include_extended_hours and t < self.session_config.market_open:
@@ -899,6 +1022,9 @@ class RiskManager:
 
         if self._flattened_today:
             return False, 0, "Trading halted for the day after mandatory flatten."
+
+        if self.has_unknown_pnl:
+            return False, 0, "New entries blocked: incomplete PnL accounting (unknown cost basis)."
 
         t = ts_et.timetz().replace(tzinfo=None)
         if not self.session_config.include_extended_hours and t < self.session_config.market_open:
@@ -1096,8 +1222,10 @@ class RiskManager:
             "owned_prices": dict(self._owned_position_entry_prices),
             "owned_dirs": dict(self._owned_position_directions),
             "unresolved": copy.deepcopy(self._unresolved_orders),
+            "active_intents": copy.deepcopy(self._active_order_identities),
             "proc_keys": list(self._processed_reconciled_keys),
             "proc_bids": list(self._processed_broker_order_ids),
+            "accounting_incomplete": self._accounting_incomplete,
         }
 
     def _restore_pnl_state(self, snap: dict[str, Any]) -> None:
@@ -1115,8 +1243,60 @@ class RiskManager:
         self._owned_position_entry_prices = snap["owned_prices"]
         self._owned_position_directions = snap["owned_dirs"]
         self._unresolved_orders = snap["unresolved"]
+        self._active_order_identities = snap["active_intents"]
         self._processed_reconciled_keys = snap["proc_keys"]
         self._processed_broker_order_ids = snap["proc_bids"]
+        self._accounting_incomplete = snap["accounting_incomplete"]
+
+    def record_unpriced_exit_fill(
+        self,
+        symbol: str,
+        *,
+        order_key: str,
+        side: str,
+        filled_qty: int,
+        order_id: str | None,
+        is_stop_out: bool,
+        entry_price: float | None,
+        direction: int,
+        order_chain: list[str] | tuple[str, ...] | None = None,
+    ) -> None:
+        """Apply confirmed exit fill qty immediately and hold accounting-only record for pricing."""
+        snap = self._snapshot_pnl_state()
+        try:
+            if filled_qty > 0:
+                sym_upper = symbol.upper()
+                pos = self._open_positions.get(symbol)
+                if pos is not None:
+                    if filled_qty >= pos.qty:
+                        self._open_positions.pop(symbol, None)
+                        self._position_entry_times.pop(symbol, None)
+                        self._owned_position_symbols.discard(sym_upper)
+                        self._owned_position_qtys.pop(sym_upper, None)
+                        self._owned_position_entry_prices.pop(sym_upper, None)
+                        self._owned_position_directions.pop(sym_upper, None)
+                    else:
+                        pos.qty -= filled_qty
+                        self._owned_position_qtys[sym_upper] = pos.qty
+                else:
+                    self._decrement_owned_qty_for_untracked_exit(sym_upper, filled_qty)
+            self.register_unresolved_order(
+                order_key,
+                symbol=symbol,
+                side=side,
+                qty=filled_qty,
+                order_id=order_id,
+                is_stop_out=is_stop_out,
+                entry_price=entry_price,
+                direction=direction,
+                order_chain=list(order_chain) if order_chain else None,
+                is_exit=True,
+                broker_final=True,
+                qty_already_applied=filled_qty > 0,
+            )
+        except Exception:
+            self._restore_pnl_state(snap)
+            raise
 
     def record_fill_pnl(
         self,
@@ -1130,6 +1310,7 @@ class RiskManager:
         is_stop_out: bool,
         clear_order_key: str | None = None,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
+        qty_already_applied: bool = False,
     ) -> float:
         """Book realized PnL for a reconciled exit fill atomically with state persistence."""
         probe_bids = {str(bid) for bid in (broker_order_ids or ()) if bid}
@@ -1163,21 +1344,22 @@ class RiskManager:
 
         snap = self._snapshot_pnl_state()
         try:
-            sym_upper = symbol.upper()
-            pos = self._open_positions.get(symbol)
-            if pos is not None:
-                if filled_qty >= pos.qty:
-                    self._open_positions.pop(symbol, None)
-                    self._position_entry_times.pop(symbol, None)
-                    self._owned_position_symbols.discard(sym_upper)
-                    self._owned_position_qtys.pop(sym_upper, None)
-                    self._owned_position_entry_prices.pop(sym_upper, None)
-                    self._owned_position_directions.pop(sym_upper, None)
+            if not qty_already_applied:
+                sym_upper = symbol.upper()
+                pos = self._open_positions.get(symbol)
+                if pos is not None:
+                    if filled_qty >= pos.qty:
+                        self._open_positions.pop(symbol, None)
+                        self._position_entry_times.pop(symbol, None)
+                        self._owned_position_symbols.discard(sym_upper)
+                        self._owned_position_qtys.pop(sym_upper, None)
+                        self._owned_position_entry_prices.pop(sym_upper, None)
+                        self._owned_position_directions.pop(sym_upper, None)
+                    else:
+                        pos.qty -= filled_qty
+                        self._owned_position_qtys[sym_upper] = pos.qty
                 else:
-                    pos.qty -= filled_qty
-                    self._owned_position_qtys[sym_upper] = pos.qty
-            else:
-                self._decrement_owned_qty_for_untracked_exit(sym_upper, filled_qty)
+                    self._decrement_owned_qty_for_untracked_exit(sym_upper, filled_qty)
 
             if clear_order_key is not None or probe_bids:
                 self._mark_order_key_processed(clear_order_key, broker_order_ids)
@@ -1260,6 +1442,7 @@ class RiskManager:
             self._realized_pnl_usd += realized
         else:
             realized = 0.0
+            self._accounting_incomplete = True
             logger.warning(
                 "Partial exit %s x%d @ %.2f lacked cost basis; reducing exposure without booking realized PnL.",
                 symbol,
@@ -1313,6 +1496,7 @@ class RiskManager:
             self._realized_pnl_usd += realized
         else:
             realized = 0.0
+            self._accounting_incomplete = True
             logger.warning(
                 "Closed position %s x%d @ %.2f lacked cost basis; clearing exposure without booking realized PnL.",
                 symbol,
