@@ -86,12 +86,15 @@ class RiskManager:
         *,
         state_file: str | Path | None = None,
         state_context: str | None = None,
+        legacy_state_context: str | None = None,
     ) -> None:
         self.risk_config = risk_config or RiskConfig()
         self.session_config = session_config or SessionConfig()
         resolved_state = state_file if state_file is not None else self.risk_config.state_file
         self._state_path: Path | None = Path(resolved_state) if resolved_state else None
         self._state_context: str | None = state_context
+        self._legacy_state_context: str | None = legacy_state_context
+        self._legacy_handled_key: str | None = None
 
         self._session_date: date | None = None
         self._realized_pnl_usd: float = 0.0
@@ -215,8 +218,11 @@ class RiskManager:
         entry_price: float | None = None,
         direction: int = 1,
         is_exit: bool = False,
-    ) -> None:
-        """Persist write-ahead order identity before broker dispatch for restart recovery."""
+    ) -> bool:
+        """Persist write-ahead order identity before broker dispatch for restart recovery.
+
+        Returns True only when the identity was durably saved (False when no state file is configured).
+        """
         existing = self._active_order_identities.get(key) or {}
         merged_chain: list[str] = []
         for oid in list(existing.get("order_chain") or []) + list(order_chain or []):
@@ -251,6 +257,7 @@ class RiskManager:
             "is_exit": bool(is_exit or existing.get("is_exit", False)),
         }
         self._save_state()
+        return self._state_path is not None
 
     def clear_order_intent(self, key: str) -> None:
         """Remove a settled order intent once no longer needed for recovery."""
@@ -306,6 +313,8 @@ class RiskManager:
                         if isinstance(legacy_ctx, str) and legacy_ctx:
                             contexts[legacy_ctx] = existing
                 contexts[self._state_context] = payload
+                if self._legacy_handled_key and self._legacy_handled_key != self._state_context:
+                    contexts.pop(self._legacy_handled_key, None)
                 file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
             else:
                 file_data = payload
@@ -316,20 +325,82 @@ class RiskManager:
             tmp_path.write_text(json.dumps(file_data, indent=2), encoding="utf-8")
             os.replace(tmp_path, self._state_path)
 
+    def _merge_conflicting_state(self, other: dict[str, Any]) -> None:
+        """Fail closed on two persisted ledgers, unioning safeguards so cleanup stays possible."""
+        logger.error(
+            "Ambiguous persisted risk state: both current and legacy contexts exist in %s; latching kill switch.",
+            self._state_path,
+        )
+        self._kill_switch_active = True
+        self._kill_switch_reason = (
+            "Ambiguous persisted risk state (current and legacy contexts both present); "
+            "manual review required before trading."
+        )
+        try:
+            other_pnl = float(other.get("realized_pnl_usd", 0.0))
+            if other_pnl < self._realized_pnl_usd:
+                self._realized_pnl_usd = other_pnl
+            for key, info in dict(other.get("unresolved_orders") or {}).items():
+                self._unresolved_orders.setdefault(key, info)
+            for key, info in dict(other.get("active_order_identities") or {}).items():
+                self._active_order_identities.setdefault(key, info)
+            for sym in other.get("owned_position_symbols") or []:
+                if sym:
+                    self._owned_position_symbols.add(str(sym).upper())
+            for sym, q in dict(other.get("owned_position_qtys") or {}).items():
+                if sym and int(q) > 0:
+                    key = str(sym).upper()
+                    self._owned_position_qtys[key] = max(self._owned_position_qtys.get(key, 0), int(q))
+            for sym, px in dict(other.get("owned_position_entry_prices") or {}).items():
+                if sym and float(px) > 0.0:
+                    self._owned_position_entry_prices.setdefault(str(sym).upper(), float(px))
+            for sym, d in dict(other.get("owned_position_directions") or {}).items():
+                if sym:
+                    self._owned_position_directions.setdefault(str(sym).upper(), 1 if int(d) >= 0 else -1)
+            for sym, ts in dict(other.get("position_entry_times") or {}).items():
+                self._position_entry_times.setdefault(sym, ts)
+            if bool(other.get("accounting_incomplete", False)):
+                self._accounting_incomplete = True
+            if not bool(other.get("flattened_today", False)):
+                self._flattened_today = False
+        except Exception as exc:
+            logger.error("Failed to fully merge legacy risk state: %s", exc)
+
     def _load_state(self) -> None:
         assert self._state_path is not None
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            extra_raw: dict[str, Any] | None = None
             if self._state_context is not None:
                 if isinstance(raw, dict) and isinstance(raw.get("contexts"), dict):
-                    ctx_data = raw["contexts"].get(self._state_context)
+                    contexts_map = raw["contexts"]
+                    ctx_data = contexts_map.get(self._state_context)
+                    legacy_data = (
+                        contexts_map.get(self._legacy_state_context)
+                        if self._legacy_state_context
+                        and self._legacy_state_context != self._state_context
+                        else None
+                    )
+                    if not isinstance(legacy_data, dict):
+                        legacy_data = None
                     if not isinstance(ctx_data, dict):
-                        logger.info(
-                            "No persisted risk state entry for context %s in %s; starting fresh.",
+                        if legacy_data is None:
+                            logger.info(
+                                "No persisted risk state entry for context %s in %s; starting fresh.",
+                                self._state_context,
+                                self._state_path,
+                            )
+                            return
+                        logger.warning(
+                            "Migrating persisted risk state from legacy context %s to %s.",
+                            self._legacy_state_context,
                             self._state_context,
-                            self._state_path,
                         )
-                        return
+                        ctx_data = legacy_data
+                        self._legacy_handled_key = self._legacy_state_context
+                    elif legacy_data is not None:
+                        extra_raw = legacy_data
+                        self._legacy_handled_key = self._legacy_state_context
                     raw = ctx_data
                 else:
                     saved_context = raw.get("state_context") if isinstance(raw, dict) else None
@@ -382,6 +453,8 @@ class RiskManager:
                 for sym, d in (raw.get("owned_position_directions") or {}).items()
                 if sym
             }
+            if extra_raw is not None:
+                self._merge_conflicting_state(extra_raw)
             logger.info(
                 "Loaded persisted risk state (session=%s realized_pnl=$%.2f flattened=%s kill_switch=%s unresolved=%d)",
                 self._session_date,
@@ -608,6 +681,7 @@ class RiskManager:
         is_exit: bool | None = None,
         broker_final: bool = False,
         qty_already_applied: bool = False,
+        clear_intent_key: str | None = None,
     ) -> None:
         """Record an order whose terminal outcome is unconfirmed pending broker reconciliation."""
         target_key = self._find_alias_unresolved_key(
@@ -697,6 +771,8 @@ class RiskManager:
             "broker_final": bool(broker_final),
             "qty_already_applied": bool(qty_already_applied or existing.get("qty_already_applied", False)),
         }
+        if clear_intent_key is not None:
+            self._active_order_identities.pop(clear_intent_key, None)
         self._save_state()
 
     def has_unresolved_order_for_symbol(
@@ -915,6 +991,7 @@ class RiskManager:
                     entry_price=basis_entry,
                     direction=direction,
                     order_chain=broker_ids or None,
+                    clear_intent_key=res.client_order_id,
                 )
                 logger.warning(
                     "Flatten fill for %s x%d missing avg_fill_price; reduced exposure and holding pending for accounting.",
@@ -931,6 +1008,7 @@ class RiskManager:
                     exit_time=res.filled_at or ts_et,
                     is_stop_out=False,
                     broker_order_ids=broker_ids,
+                    clear_intent_key=res.client_order_id,
                 )
             elif basis_entry is not None:
                 _try_persist(
@@ -943,6 +1021,7 @@ class RiskManager:
                     exit_time=res.filled_at or ts_et,
                     is_stop_out=False,
                     broker_order_ids=broker_ids,
+                    clear_intent_key=res.client_order_id,
                 )
             else:
                 logger.warning(
@@ -952,6 +1031,8 @@ class RiskManager:
                     res.avg_fill_price,
                 )
                 self._accounting_incomplete = True
+                if res.client_order_id:
+                    self._active_order_identities.pop(res.client_order_id, None)
                 if broker_ids:
                     self._mark_order_key_processed(None, broker_ids)
                 self._decrement_owned_qty_for_untracked_exit(res.symbol.upper(), res.filled_qty)
@@ -1100,6 +1181,7 @@ class RiskManager:
         set_owned_qty: int | None = None,
         owned_entry_price: float | None = None,
         preserve_owned_basis: bool = False,
+        clear_intent_key: str | None = None,
     ) -> None:
         """Track a newly opened option position and persist its entry_time and owned basis."""
         sym_upper = position.symbol.upper()
@@ -1138,7 +1220,11 @@ class RiskManager:
             )
             removed = self._mark_order_key_processed(clear_order_key, broker_order_ids)
             key_changed = removed or (not already_tracked)
-        if entry_changed or key_changed or owned_changed:
+        intent_removed = (
+            clear_intent_key is not None
+            and self._active_order_identities.pop(clear_intent_key, None) is not None
+        )
+        if entry_changed or key_changed or owned_changed or intent_removed:
             self._save_state()
 
     def record_or_merge_position(
@@ -1147,6 +1233,7 @@ class RiskManager:
         *,
         clear_order_key: str | None = None,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
+        clear_intent_key: str | None = None,
     ) -> None:
         """Open a new position or merge an additional fill into the same contract."""
         probe_bids = {str(bid) for bid in (broker_order_ids or ()) if bid}
@@ -1154,7 +1241,11 @@ class RiskManager:
             clear_order_key is not None and clear_order_key in self._processed_reconciled_keys
         ) or any(bid in self._processed_broker_order_ids for bid in probe_bids)
         if already_processed:
-            if self._mark_order_key_processed(clear_order_key, broker_order_ids):
+            intent_dropped = (
+                clear_intent_key is not None
+                and self._active_order_identities.pop(clear_intent_key, None) is not None
+            )
+            if self._mark_order_key_processed(clear_order_key, broker_order_ids) or intent_dropped:
                 self._save_state()
             return
 
@@ -1170,6 +1261,8 @@ class RiskManager:
             self._position_entry_times[position.symbol] = existing.entry_time.isoformat()
             if clear_order_key is not None or broker_order_ids:
                 self._mark_order_key_processed(clear_order_key, broker_order_ids)
+            if clear_intent_key is not None:
+                self._active_order_identities.pop(clear_intent_key, None)
             self._save_state()
             return
 
@@ -1206,6 +1299,7 @@ class RiskManager:
             broker_order_ids=broker_order_ids,
             set_owned_qty=new_owned,
             owned_entry_price=merged_owned_px,
+            clear_intent_key=clear_intent_key,
         )
 
     def _snapshot_pnl_state(self) -> dict[str, Any]:
@@ -1260,6 +1354,7 @@ class RiskManager:
         entry_price: float | None,
         direction: int,
         order_chain: list[str] | tuple[str, ...] | None = None,
+        clear_intent_key: str | None = None,
     ) -> None:
         """Apply confirmed exit fill qty immediately and hold accounting-only record for pricing."""
         snap = self._snapshot_pnl_state()
@@ -1293,9 +1388,11 @@ class RiskManager:
                 is_exit=True,
                 broker_final=True,
                 qty_already_applied=filled_qty > 0,
+                clear_intent_key=clear_intent_key,
             )
         except Exception:
-            self._restore_pnl_state(snap)
+            if not self._persistence_degraded:
+                self._restore_pnl_state(snap)
             raise
 
     def record_fill_pnl(
@@ -1311,6 +1408,7 @@ class RiskManager:
         clear_order_key: str | None = None,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
         qty_already_applied: bool = False,
+        clear_intent_key: str | None = None,
     ) -> float:
         """Book realized PnL for a reconciled exit fill atomically with state persistence."""
         probe_bids = {str(bid) for bid in (broker_order_ids or ()) if bid}
@@ -1344,6 +1442,8 @@ class RiskManager:
 
         snap = self._snapshot_pnl_state()
         try:
+            if clear_intent_key is not None:
+                self._active_order_identities.pop(clear_intent_key, None)
             if not qty_already_applied:
                 sym_upper = symbol.upper()
                 pos = self._open_positions.get(symbol)
@@ -1390,7 +1490,8 @@ class RiskManager:
                 self._save_state()
             return realized
         except Exception:
-            self._restore_pnl_state(snap)
+            if not self._persistence_degraded:
+                self._restore_pnl_state(snap)
             raise
 
     def remove_externally_closed_position(self, symbol: str) -> ManagedPosition | None:
@@ -1423,6 +1524,7 @@ class RiskManager:
         exit_time: datetime,
         is_stop_out: bool,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
+        clear_intent_key: str | None = None,
     ) -> float:
         """Record a partial exit, reducing tracked quantity and updating daily PnL/cooldown."""
         ts_et = to_et(exit_time)
@@ -1436,6 +1538,7 @@ class RiskManager:
                 exit_time=ts_et,
                 is_stop_out=is_stop_out,
                 broker_order_ids=broker_order_ids,
+                clear_intent_key=clear_intent_key,
             )
         if pos.basis_known:
             realized = (exit_price - pos.entry_price) * filled_qty * 100.0 * pos.direction
@@ -1451,6 +1554,8 @@ class RiskManager:
             )
         pos.qty -= filled_qty
         self._owned_position_qtys[symbol.upper()] = pos.qty
+        if clear_intent_key is not None:
+            self._active_order_identities.pop(clear_intent_key, None)
         if broker_order_ids:
             self._mark_order_key_processed(None, broker_order_ids)
 
@@ -1475,6 +1580,7 @@ class RiskManager:
         exit_time: datetime,
         is_stop_out: bool,
         broker_order_ids: list[str] | tuple[str, ...] | None = None,
+        clear_intent_key: str | None = None,
     ) -> float:
         """Remove closed position, realize PnL, and enforce cooldown/daily loss limits."""
         ts_et = to_et(exit_time)
@@ -1482,6 +1588,8 @@ class RiskManager:
         if pos is None:
             return 0.0
 
+        if clear_intent_key is not None:
+            self._active_order_identities.pop(clear_intent_key, None)
         sym_upper = symbol.upper()
         self._position_entry_times.pop(symbol, None)
         self._owned_position_symbols.discard(sym_upper)

@@ -245,6 +245,7 @@ class ExecutionResult:
     order_chain: tuple[str, ...] = ()
     position_entry_price: float | None = None
     position_direction: int = 1
+    client_order_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.filled_at is not None:

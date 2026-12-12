@@ -834,3 +834,126 @@ async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None
     )
     assert pnl_unp == pytest.approx(50.0)
     assert rm_unp.open_positions[sym].qty == 1
+
+
+def test_degraded_retention_atomic_intent_retirement_and_legacy_context_handoff(tmp_path) -> None:
+    import json
+
+    sym = "SPY260511C00500000"
+
+    def _open(rm: RiskManager, qty: int = 2) -> None:
+        rm.record_position_opened(
+            ManagedPosition(
+                symbol=sym,
+                underlying_symbol="SPY",
+                contract_type=OptionSideType.CALL,
+                qty=qty,
+                entry_price=2.00,
+                entry_time=make_et_dt(2026, 5, 11, 10, 0),
+            )
+        )
+
+    def _boom() -> None:
+        raise OSError("disk full")
+
+    unpriced = dict(
+        order_key="pending-price-o1",
+        side="sell",
+        filled_qty=2,
+        order_id="o1",
+        is_stop_out=False,
+        entry_price=2.00,
+        direction=1,
+    )
+
+    # 1. Degraded persistence keeps the confirmed unpriced fill in memory; healthy persistence rolls back
+    rm_deg = RiskManager(RiskConfig(state_file=str(tmp_path / "deg.json")), SessionConfig())
+    rm_deg.reset_session(date(2026, 5, 11))
+    _open(rm_deg)
+    rm_deg.mark_persistence_degraded("test")
+    rm_deg._save_state = _boom  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        rm_deg.record_unpriced_exit_fill(sym, **unpriced)
+    assert sym not in rm_deg.open_positions
+    assert "pending-price-o1" in rm_deg.unresolved_orders
+
+    rm_ok = RiskManager(RiskConfig(state_file=str(tmp_path / "ok.json")), SessionConfig())
+    rm_ok.reset_session(date(2026, 5, 11))
+    _open(rm_ok)
+    rm_ok._save_state = _boom  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        rm_ok.record_unpriced_exit_fill(sym, **unpriced)
+    assert rm_ok.open_positions[sym].qty == 2
+    assert rm_ok.unresolved_orders == {}
+
+    # 2. Order intent requires durable state and is retired atomically with the fill record
+    assert RiskManager(RiskConfig(), SessionConfig()).record_order_intent("k", symbol=sym, side="buy", qty=1) is False
+    intent_path = tmp_path / "intent.json"
+    rm_i = RiskManager(RiskConfig(state_file=str(intent_path)), SessionConfig())
+    rm_i.reset_session(date(2026, 5, 11))
+    _open(rm_i, qty=1)
+    assert rm_i.record_order_intent("t1m-x", symbol=sym, side="sell", qty=1, client_order_id="t1m-x") is True
+    assert "t1m-x" in RiskManager(RiskConfig(state_file=str(intent_path)), SessionConfig()).active_order_identities
+    rm_i.record_position_closed(
+        sym,
+        exit_price=2.50,
+        exit_time=make_et_dt(2026, 5, 11, 10, 5),
+        is_stop_out=False,
+        clear_intent_key="t1m-x",
+    )
+    assert RiskManager(RiskConfig(state_file=str(intent_path)), SessionConfig()).active_order_identities == {}
+
+    # 3. Legacy prefix-scoped snapshot migrates; conflicting snapshots fail closed with safeguards unioned
+    cur = "paper:SPY:abc"
+    legacy = f"{cur}:bot-"
+    one_path = tmp_path / "handoff_one.json"
+    one_path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "contexts": {
+                    legacy: {
+                        "session_date": "2026-05-11",
+                        "realized_pnl_usd": -120.0,
+                        "kill_switch_active": True,
+                        "kill_switch_reason": "loss",
+                        "unresolved_orders": {"k1": {"symbol": sym, "side": "buy", "qty": 1}},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rm_h = RiskManager(
+        RiskConfig(state_file=str(one_path)), SessionConfig(), state_context=cur, legacy_state_context=legacy
+    )
+    assert rm_h.realized_pnl_usd == pytest.approx(-120.0)
+    assert rm_h.kill_switch_active is True
+    assert "k1" in rm_h.unresolved_orders
+    rm_h.trigger_kill_switch("persist migrated ledger")
+    saved = json.loads(one_path.read_text(encoding="utf-8"))
+    assert cur in saved["contexts"] and legacy not in saved["contexts"]
+
+    both_path = tmp_path / "handoff_both.json"
+    both_path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "contexts": {
+                    cur: {"session_date": "2026-05-11", "realized_pnl_usd": -10.0},
+                    legacy: {
+                        "session_date": "2026-05-11",
+                        "realized_pnl_usd": -50.0,
+                        "unresolved_orders": {"k2": {"symbol": sym, "side": "buy", "qty": 1}},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rm_b = RiskManager(
+        RiskConfig(state_file=str(both_path)), SessionConfig(), state_context=cur, legacy_state_context=legacy
+    )
+    assert rm_b.kill_switch_active is True
+    assert "k2" in rm_b.unresolved_orders
+    assert rm_b.realized_pnl_usd == pytest.approx(-50.0)
