@@ -1676,12 +1676,33 @@ async def test_cli_review_hardening_quote_replace_cursor_and_404_chain(bot_confi
     assert "tok-retry" not in exec_handoff._unacknowledged_mutations
     assert len(rec_retry) == 1
 
-    # 8. Shared-mode default prefix ignores uncorroborated sibling t1m-* orders while cancelling own orders
+    # 8. Shared mode requires corroborated ownership (rejects both uncorroborated default & custom prefixes)
+    #    and recovers pre-dispatch persisted order intents after restart
     bot_config.broker.exclusive_target_control = False
-    rm_sib = RiskManager(bot_config.risk, bot_config.session)
+    intent_path = tmp_path / "rm_intent_restart.json"
+    rm_sib = RiskManager(RiskConfig(state_file=str(intent_path)), bot_config.session)
+    rm_sib.reset_session(date(2026, 5, 11))
     exec_sib = OptionsExecutor(bot_config, trading_client=_FakeTradingClient([]), option_data_client=_FakeOptionDataClient({}), risk_manager=rm_sib)
     exec_sib._known_order_ids.add("my-ord-1")
     assert exec_sib.is_bot_owned_order(SimpleNamespace(id="sibling-ord-9", client_order_id="t1m-sibling-9")) is False
     assert exec_sib.is_bot_owned_order(SimpleNamespace(id="my-ord-1", client_order_id="t1m-mine-1")) is True
-    bot_config.broker.client_order_id_prefix = "botA-"
-    assert exec_sib.is_bot_owned_order(SimpleNamespace(id="other-id", client_order_id="botA-123")) is True
+    bot_config.broker.client_order_id_prefix = "bot-"
+    assert exec_sib.is_bot_owned_order(SimpleNamespace(id="other-id", client_order_id="bot-2-123")) is False
+
+    # Crash after pre-dispatch intent persistence -> restarted executor owns & reconciles the working order
+    rm_sib.record_order_intent(
+        "t1m-crash-1",
+        symbol=sym,
+        side="buy",
+        qty=1,
+        client_order_id="t1m-crash-1",
+        client_order_ids=["t1m-crash-1"],
+    )
+    rm_sib_restarted = RiskManager(RiskConfig(state_file=str(intent_path)), bot_config.session)
+    exec_sib_restarted = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient([]),
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_sib_restarted,
+    )
+    assert exec_sib_restarted.is_bot_owned_order(SimpleNamespace(id="broker-assigned-99", client_order_id="t1m-crash-1")) is True

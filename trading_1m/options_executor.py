@@ -979,6 +979,11 @@ class OptionsExecutor:
                 order_chain=order_chain,
                 is_exit=is_exit,
             )
+            if client_order_id and hasattr(self.risk_manager, "clear_order_intent"):
+                try:
+                    self.risk_manager.clear_order_intent(client_order_id)
+                except Exception as exc:
+                    logger.warning("Failed to clear order intent %s after unresolved registration: %s", client_order_id, exc)
         return ExecutionResult(
             success=False,
             symbol=symbol,
@@ -1458,6 +1463,15 @@ class OptionsExecutor:
             raise
         if client_order_id not in self._inflight_tokens.values():
             self._unacknowledged_mutations.pop(client_order_id, None)
+            if (
+                not result.unresolved
+                and self.risk_manager is not None
+                and hasattr(self.risk_manager, "clear_order_intent")
+            ):
+                try:
+                    self.risk_manager.clear_order_intent(client_order_id)
+                except Exception as exc:
+                    logger.warning("Failed to clear settled order intent %s: %s", client_order_id, exc)
         else:
             entry = self._unacknowledged_mutations.get(client_order_id)
             if entry is not None:
@@ -1508,6 +1522,43 @@ class OptionsExecutor:
             if abort_event is not None and abort_event.is_set():
                 return False
             return True
+
+        if (
+            self.risk_manager is not None
+            and hasattr(self.risk_manager, "record_order_intent")
+            and _can_submit_now()
+        ):
+            try:
+                self.risk_manager.record_order_intent(
+                    client_order_id,
+                    symbol=symbol,
+                    side=side.value,
+                    qty=target_qty,
+                    client_order_id=client_order_id,
+                    client_order_ids=[client_order_id],
+                    is_stop_out=is_stop_out,
+                    entry_price=position_entry_price,
+                    direction=position_direction,
+                    is_exit=is_exit,
+                )
+            except Exception as exc:
+                logger.error("Failed to persist write-ahead order intent %s: %s", client_order_id, exc)
+                if not self.config.broker.exclusive_target_control and not is_exit:
+                    return ExecutionResult(
+                        success=False,
+                        symbol=symbol,
+                        side=side.value,
+                        requested_qty=target_qty,
+                        filled_qty=0,
+                        avg_fill_price=None,
+                        order_id=None,
+                        status="intent_persist_failed",
+                        attempts=0,
+                        reason=f"Could not persist shared-mode order identity before submit: {exc}",
+                        unresolved=False,
+                        position_entry_price=position_entry_price,
+                        position_direction=position_direction,
+                    )
 
         order: Any = None
         try:
@@ -1607,6 +1658,24 @@ class OptionsExecutor:
         self._known_order_ids.add(current_order_id)
         order_chain: list[str] = [current_order_id]
         client_order_ids: list[str] = [client_order_id]
+        if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
+            try:
+                self.risk_manager.record_order_intent(
+                    client_order_id,
+                    symbol=symbol,
+                    side=side.value,
+                    qty=target_qty,
+                    client_order_id=client_order_id,
+                    client_order_ids=client_order_ids,
+                    order_id=current_order_id,
+                    order_chain=order_chain,
+                    is_stop_out=is_stop_out,
+                    entry_price=position_entry_price,
+                    direction=position_direction,
+                    is_exit=is_exit,
+                )
+            except Exception as exc:
+                logger.warning("Failed to update order intent %s with broker order_id %s: %s", client_order_id, current_order_id, exc)
         known_successors: dict[str, str] = {}
         attempts = 1
         max_attempts = 1 + opt_cfg.max_order_replaces
@@ -1776,6 +1845,27 @@ class OptionsExecutor:
                 )
                 self._known_client_order_ids.add(replace_client_order_id)
                 client_order_ids.append(replace_client_order_id)
+                if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
+                    try:
+                        self.risk_manager.record_order_intent(
+                            client_order_id,
+                            symbol=symbol,
+                            side=side.value,
+                            qty=new_qty,
+                            client_order_id=client_order_id,
+                            client_order_ids=list(client_order_ids),
+                            order_id=current_order_id,
+                            order_chain=list(order_chain),
+                            is_stop_out=is_stop_out,
+                            entry_price=position_entry_price,
+                            direction=position_direction,
+                            is_exit=is_exit,
+                        )
+                    except Exception as exc:
+                        logger.error("Failed to persist replace intent %s: %s", replace_client_order_id, exc)
+                        if not self.config.broker.exclusive_target_control and not is_exit:
+                            client_order_ids.pop()
+                            break
                 replace_req = (
                     ReplaceOrderRequest(
                         limit_price=new_limit,
@@ -1819,6 +1909,24 @@ class OptionsExecutor:
                     known_successors[current_order_id] = new_order_id
                     current_order_id = new_order_id
                     order_chain.append(current_order_id)
+                    if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
+                        try:
+                            self.risk_manager.record_order_intent(
+                                client_order_id,
+                                symbol=symbol,
+                                side=side.value,
+                                qty=new_qty,
+                                client_order_id=client_order_id,
+                                client_order_ids=list(client_order_ids),
+                                order_id=current_order_id,
+                                order_chain=list(order_chain),
+                                is_stop_out=is_stop_out,
+                                entry_price=position_entry_price,
+                                direction=position_direction,
+                                is_exit=is_exit,
+                            )
+                        except Exception as exc:
+                            logger.warning("Failed to update order intent %s after replace %s: %s", client_order_id, current_order_id, exc)
                     current_limit = new_limit
                     target_qty = new_qty
                     latest_order = replaced
@@ -2095,30 +2203,32 @@ class OptionsExecutor:
         """Return True if an order belongs to this bot under current ownership rules."""
         if self.config.broker.exclusive_target_control:
             return True
-        prefix = self.config.broker.client_order_id_prefix
         coid = str(getattr(order, "client_order_id", "") or "")
         oid = str(getattr(order, "id", "") or "")
         if oid and oid in self._known_order_ids:
             return True
         if coid and coid in self._known_client_order_ids:
             return True
-        for info in self._unacknowledged_mutations.values():
+
+        def _matches_record(info: dict[str, Any]) -> bool:
             if oid and (info.get("order_id") == oid or oid in (info.get("order_chain") or [])):
                 return True
             cid = str(info.get("client_order_id") or "")
             cids = info.get("client_order_ids") or ()
             if (cid and cid == coid) or (coid and coid in cids):
                 return True
+            return False
+
+        for info in self._unacknowledged_mutations.values():
+            if _matches_record(info):
+                return True
         if self.risk_manager is not None:
             for info in self.risk_manager.unresolved_orders.values():
-                if oid and (info.get("order_id") == oid or oid in (info.get("order_chain") or [])):
+                if _matches_record(info):
                     return True
-                cid = str(info.get("client_order_id") or "")
-                cids = info.get("client_order_ids") or ()
-                if (cid and cid == coid) or (coid and coid in cids):
+            for info in getattr(self.risk_manager, "active_order_identities", {}).values():
+                if _matches_record(info):
                     return True
-        if prefix != "t1m-" and coid.startswith(prefix):
-            return True
         return False
 
     async def cancel_and_confirm_all_open_orders_detailed(
@@ -2383,6 +2493,16 @@ class OptionsExecutor:
             return []
 
         self.handoff_completed_unacknowledged_mutations()
+        if hasattr(self.risk_manager, "active_order_identities"):
+            active_tokens = set(self._inflight_tokens.values())
+            for intent_key, intent_meta in list(self.risk_manager.active_order_identities.items()):
+                if intent_key in active_tokens:
+                    continue
+                if self._handoff_mutation_to_risk_manager(dict(intent_meta)):
+                    try:
+                        self.risk_manager.clear_order_intent(intent_key)
+                    except Exception as exc:
+                        logger.warning("Failed to clear promoted order intent %s: %s", intent_key, exc)
 
         if not self.risk_manager.unresolved_orders:
             return []
