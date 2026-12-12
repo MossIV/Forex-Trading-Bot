@@ -593,3 +593,58 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     sh_replay.set()
     await asyncio.wait_for(flush_task, timeout=1.0)
     assert gap_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_buffered_duplicate_keeps_recovery_and_caller_cancel_joins_work(bot_config) -> None:
+    from conftest import make_bar
+
+    events: list[tuple] = []
+
+    async def _gap(after_min, before_min) -> bool:
+        events.append(("gap", after_min, before_min))
+        return True
+
+    async def _on_bar(b: BarData) -> None:
+        events.append(("bar", b.minute_key))
+
+    # 1. Duplicate 10:00 after disconnect must not consume the pending recovery before advancing 10:05
+    stream = MarketDataStream(bot_config, on_bar=_on_bar, gap_recovery_handler=_gap)
+    await stream.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    stream.start_buffering()
+    sh = asyncio.Event()
+    assert await stream._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
+    await stream.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    await stream.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=501.0))
+    await stream.flush_buffered_bars()
+    assert events == [
+        ("bar", make_et_dt(2026, 5, 11, 10, 0)),
+        ("gap", make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 5)),
+    ]
+    assert stream.history_degraded is False
+
+    # 2. Cancelling the flush caller cancels and joins the in-flight gap-recovery task
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def _slow_gap(_a, _b) -> bool:
+        started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return True
+
+    stream2 = MarketDataStream(bot_config, on_bar=_on_bar, gap_recovery_handler=_slow_gap)
+    await stream2.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    stream2.start_buffering()
+    assert await stream2._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
+    await stream2.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 4), close=500.4))
+    flush_task = asyncio.create_task(stream2.flush_buffered_bars(shutdown_event=asyncio.Event()))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    flush_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await flush_task
+    assert cancelled.is_set()

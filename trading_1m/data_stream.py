@@ -145,6 +145,7 @@ class MarketDataStream:
         self._buffering: bool = False
         self._buffered_bars: list[BarData] = []
         self._buffered_disconnect_minutes: set[datetime] = set()
+        self._buffered_max_minute: datetime | None = None
 
     @property
     def history_degraded(self) -> bool:
@@ -163,6 +164,7 @@ class MarketDataStream:
         """Buffer incoming live bars until initial historical backfill + replay finishes."""
         self._buffered_bars.clear()
         self._buffered_disconnect_minutes.clear()
+        self._buffered_max_minute = None
         self._buffering = True
 
     def _is_market_active(self, now_et: datetime) -> bool:
@@ -314,6 +316,9 @@ class MarketDataStream:
                 return True, None
             return False, await work_task
         finally:
+            if not work_task.done():
+                work_task.cancel()
+                await asyncio.gather(work_task, return_exceptions=True)
             if not stop_task.done():
                 stop_task.cancel()
                 await asyncio.gather(stop_task, return_exceptions=True)
@@ -335,6 +340,7 @@ class MarketDataStream:
                 disconnect_minutes = set(self._buffered_disconnect_minutes)
                 self._buffered_bars.clear()
                 self._buffered_disconnect_minutes.clear()
+                self._buffered_max_minute = None
                 self._buffering = False
                 if shutdown_event is not None and shutdown_event.is_set():
                     return
@@ -393,6 +399,7 @@ class MarketDataStream:
                 self._buffering = False
                 self._buffered_bars.clear()
                 self._buffered_disconnect_minutes.clear()
+                self._buffered_max_minute = None
 
     async def handle_raw_bar(self, raw_bar: Any) -> bool:
         """Normalize, filter, deduplicate, buffer, and forward an incoming 1m bar.
@@ -410,9 +417,16 @@ class MarketDataStream:
                 return False
 
             if self._buffering:
-                if self._needs_gap_recovery:
+                is_advancing = (
+                    bar.minute_key not in self._seen_minutes
+                    and (self._last_minute is None or bar.minute_key > self._last_minute)
+                    and (self._buffered_max_minute is None or bar.minute_key > self._buffered_max_minute)
+                )
+                if self._needs_gap_recovery and is_advancing:
                     self._buffered_disconnect_minutes.add(bar.minute_key)
                     self._needs_gap_recovery = False
+                if self._buffered_max_minute is None or bar.minute_key > self._buffered_max_minute:
+                    self._buffered_max_minute = bar.minute_key
                 self._buffered_bars.append(bar)
                 return True
 
