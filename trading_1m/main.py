@@ -169,6 +169,7 @@ class TradingBot:
         self._flatten_abort_event = asyncio.Event()
         self._schedule_checked_date: date | None = None
         self._schedule_cache: dict[date, tuple[time, time] | None] = {}
+        self._last_seed_failed: bool = False
 
     async def _ensure_session_schedule(self, session_date: date) -> tuple[time, time] | None | str:
         """Fetch broker calendar for session_date and sync RiskManager cutoff/flatten times."""
@@ -297,9 +298,11 @@ class TradingBot:
         if end_dt < session_open_dt:
             return 0
 
+        self._last_seed_failed = False
         try:
             raw_bars = await self._fetch_raw_session_bars(session_open_dt, end_dt)
         except Exception as exc:
+            self._last_seed_failed = True
             logger.warning("Failed to seed session bars from %s ET: %s", session_open_dt, exc)
             return 0
 
@@ -1104,6 +1107,7 @@ class TradingBot:
                 side=str(meta.get("side") or "unknown"),
                 qty=int(meta.get("qty") or 0),
                 client_order_id=coid,
+                client_order_ids=list(meta.get("client_order_ids") or []),
                 order_id=oid,
                 is_stop_out=bool(meta.get("is_stop_out", False)),
                 entry_price=meta.get("entry_price"),
@@ -1204,10 +1208,26 @@ class TradingBot:
                                 if not ok:
                                     self.data_stream._history_degraded = True
                     else:
-                        cur_min = to_et(self._clock()).replace(second=0, microsecond=0)
+                        now_after = to_et(self._clock())
+                        cur_min = now_after.replace(second=0, microsecond=0)
                         if last_ts is not None and (cur_min - last_ts) > timedelta(minutes=1):
                             ok = await self.backfill_bar_gap(last_ts, cur_min)
                             if not ok:
+                                self.data_stream._history_degraded = True
+                        elif last_ts is None and self._last_seed_failed and self.stock_data_client is not None:
+                            open_dt = datetime.combine(
+                                now_after.date(),
+                                self.config.session.market_open,
+                                tzinfo=ET_TZ,
+                            )
+                            if cur_min > open_dt:
+                                ok = await self.backfill_bar_gap(
+                                    open_dt - timedelta(minutes=1),
+                                    cur_min,
+                                )
+                                if not ok:
+                                    self.data_stream._history_degraded = True
+                            else:
                                 self.data_stream._history_degraded = True
 
                 await self.data_stream.flush_buffered_bars(on_before_flush=_fill_startup_gap)

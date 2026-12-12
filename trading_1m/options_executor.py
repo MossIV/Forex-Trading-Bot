@@ -380,6 +380,7 @@ class OptionsExecutor:
                 side=str(entry.get("side") or "unknown"),
                 qty=int(entry.get("qty") or 0),
                 client_order_id=coid,
+                client_order_ids=list(entry.get("client_order_ids") or []),
                 order_id=oid,
                 is_stop_out=bool(entry.get("is_stop_out", False)),
                 entry_price=entry.get("entry_price"),
@@ -551,6 +552,12 @@ class OptionsExecutor:
                                 merged_chain.append(cid)
                         if merged_chain:
                             merged_unacked["order_chain"] = merged_chain
+                        merged_coids = list(existing_unacked.get("client_order_ids") or [])
+                        for coid in self._inflight_meta[worker_task].get("client_order_ids") or []:
+                            if coid and coid not in merged_coids:
+                                merged_coids.append(coid)
+                        if merged_coids:
+                            merged_unacked["client_order_ids"] = merged_coids
                         if existing_unacked.get("order_id") and not self._inflight_meta[worker_task].get("order_id"):
                             merged_unacked["order_id"] = existing_unacked["order_id"]
                     merged_unacked["completed"] = False
@@ -932,6 +939,7 @@ class OptionsExecutor:
         reason: str,
         order_id: str | None = None,
         client_order_id: str | None = None,
+        client_order_ids: list[str] | None = None,
         is_stop_out: bool = False,
         entry_price: float | None = None,
         direction: int = 1,
@@ -945,6 +953,7 @@ class OptionsExecutor:
                 side=side.value,
                 qty=requested_qty,
                 client_order_id=client_order_id,
+                client_order_ids=client_order_ids,
                 order_id=order_id,
                 is_stop_out=is_stop_out,
                 entry_price=entry_price,
@@ -1079,6 +1088,7 @@ class OptionsExecutor:
         attempts: int,
         order_chain: list[str],
         client_order_id: str | None = None,
+        client_order_ids: list[str] | None = None,
         is_stop_out: bool = False,
         entry_price: float | None = None,
         direction: int = 1,
@@ -1111,6 +1121,7 @@ class OptionsExecutor:
                 reason=f"Cancel confirmation failed: {exc}",
                 order_id=order_id,
                 client_order_id=client_order_id,
+                client_order_ids=client_order_ids,
                 is_stop_out=is_stop_out,
                 entry_price=entry_price,
                 direction=direction,
@@ -1134,6 +1145,7 @@ class OptionsExecutor:
                     reason=f"Cancel polling failed: {exc}",
                     order_id=order_id,
                     client_order_id=client_order_id,
+                    client_order_ids=client_order_ids,
                     is_stop_out=is_stop_out,
                     entry_price=entry_price,
                     direction=direction,
@@ -1574,6 +1586,7 @@ class OptionsExecutor:
 
         current_order_id = str(order.id)
         order_chain: list[str] = [current_order_id]
+        client_order_ids: list[str] = [client_order_id]
         known_successors: dict[str, str] = {}
         attempts = 1
         max_attempts = 1 + opt_cfg.max_order_replaces
@@ -1741,6 +1754,7 @@ class OptionsExecutor:
                 replace_client_order_id = (
                     f"{self.config.broker.client_order_id_prefix}{uuid4().hex[:20]}"
                 )
+                client_order_ids.append(replace_client_order_id)
                 replace_req = (
                     ReplaceOrderRequest(
                         limit_price=new_limit,
@@ -1770,6 +1784,7 @@ class OptionsExecutor:
                             "side": side.value,
                             "qty": new_qty,
                             "client_order_id": client_order_id,
+                            "client_order_ids": list(client_order_ids),
                             "order_id": current_order_id,
                             "is_stop_out": is_stop_out,
                             "entry_price": position_entry_price,
@@ -1790,6 +1805,7 @@ class OptionsExecutor:
                     if unacked is not None:
                         unacked["order_id"] = current_order_id
                         unacked["order_chain"] = list(order_chain)
+                        unacked["client_order_ids"] = list(client_order_ids)
                         unacked["qty"] = target_qty
                 except _SubmissionAbortedError:
                     break
@@ -1870,6 +1886,7 @@ class OptionsExecutor:
                 reason=str(exc),
                 order_id=current_order_id,
                 client_order_id=client_order_id,
+                client_order_ids=client_order_ids,
                 is_stop_out=is_stop_out,
                 entry_price=position_entry_price,
                 direction=position_direction,
@@ -1885,6 +1902,7 @@ class OptionsExecutor:
             attempts=attempts,
             order_chain=order_chain,
             client_order_id=client_order_id,
+            client_order_ids=client_order_ids,
             is_stop_out=is_stop_out,
             entry_price=position_entry_price,
             direction=position_direction,
@@ -2065,7 +2083,8 @@ class OptionsExecutor:
                 if info.get("order_id") == oid or oid in (info.get("order_chain") or []):
                     return True
                 cid = str(info.get("client_order_id") or "")
-                if cid and cid == coid:
+                cids = info.get("client_order_ids") or ()
+                if (cid and cid == coid) or (coid and coid in cids):
                     return True
         return False
 
@@ -2327,11 +2346,14 @@ class OptionsExecutor:
         Callers must invoke ``risk_manager.clear_unresolved_order(order_key)`` only
         after durably booking any realized PnL/position updates.
         """
-        if self.risk_manager is None or not self.risk_manager.unresolved_orders:
+        if self.risk_manager is None:
             return []
 
         for pending_meta in self.pop_completed_unacknowledged_mutations():
             self._handoff_mutation_to_risk_manager(pending_meta)
+
+        if not self.risk_manager.unresolved_orders:
+            return []
 
         from .models import ET_TZ, to_et
 
@@ -2379,6 +2401,9 @@ class OptionsExecutor:
                             known_ids = {str(cid) for cid in chain_ids if cid}
                             if order_id:
                                 known_ids.add(str(order_id))
+                            known_coids = {str(c) for c in (info.get("client_order_ids") or []) if c}
+                            if client_order_id:
+                                known_coids.add(str(client_order_id))
                             try:
                                 open_orders, scan_ok = await self._list_all_open_orders()
                                 if not scan_ok:
@@ -2387,7 +2412,7 @@ class OptionsExecutor:
                                     for o in open_orders:
                                         o_id = str(getattr(o, "id", "") or "")
                                         o_coid = getattr(o, "client_order_id", None)
-                                        if (client_order_id and o_coid == client_order_id) or (
+                                        if (o_coid and str(o_coid) in known_coids) or (
                                             o_id and o_id in known_ids
                                         ):
                                             still_open = True

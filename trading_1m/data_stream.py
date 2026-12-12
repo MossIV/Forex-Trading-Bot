@@ -311,6 +311,24 @@ class MarketDataStream:
                 self._buffered_bars.append(bar)
                 return True
 
+            bar_date = ts_et.date()
+            if self._session_date is not None and bar_date < self._session_date:
+                return False
+            if self._session_date == bar_date:
+                if bar.minute_key in self._seen_minutes:
+                    logger.debug(
+                        "Stream ignored duplicate/recalculated bar at %s",
+                        bar.minute_key.isoformat(),
+                    )
+                    return False
+                if self._last_minute is not None and bar.minute_key <= self._last_minute:
+                    logger.debug(
+                        "Stream ignored out-of-order bar %s <= %s",
+                        bar.minute_key.isoformat(),
+                        self._last_minute.isoformat(),
+                    )
+                    return False
+
             if self._needs_gap_recovery:
                 self._needs_gap_recovery = False
                 if (
