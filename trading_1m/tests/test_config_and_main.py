@@ -2049,3 +2049,35 @@ async def test_cli_review_config_calendar_startup_locks_and_shutdown_registratio
     assert rm_sa_restarted.open_positions[sym].qty == 1
     assert rm_sa_restarted.open_positions[sym].entry_price == pytest.approx(2.00)
     assert sym_short not in rm_sa_restarted.open_positions
+
+    # 8. Uniform finite validation rejects inf/nan across OptionsExecutionConfig, StrategyConfig, ReconnectConfig, BotConfig
+    from trading_1m.config import OptionsExecutionConfig, ReconnectConfig, StrategyConfig
+
+    with pytest.raises(ValidationError):
+        OptionsExecutionConfig(order_timeout_seconds=float("inf"))
+    with pytest.raises(ValidationError):
+        StrategyConfig(rvol_threshold=float("nan"))
+    with pytest.raises(ValidationError):
+        ReconnectConfig(max_delay_seconds=float("inf"))
+    with pytest.raises(ValidationError):
+        BotConfig(watchdog_interval_seconds=float("nan"))
+
+    # 9. Transient mid-session seed failure with empty live buffer marks history_degraded=True
+    rm_deg = RiskManager(bot_config.risk, bot_config.session)
+    rm_deg.reset_session(date(2026, 5, 11))
+
+    class _FailStockClient:
+        def get_stock_bars(self, _req):
+            raise OSError("historical bars unavailable")
+
+    bot_deg = TradingBot(
+        bot_config,
+        dry_run=True,
+        risk_manager=rm_deg,
+        stock_data_client=_FailStockClient(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 5),
+    )
+    bot_deg.data_stream.run = lambda ev: asyncio.sleep(0)  # type: ignore[method-assign]
+    bot_deg.config.watchdog_interval_seconds = 10.0
+    await bot_deg.run(asyncio.Event())
+    assert bot_deg.data_stream.history_degraded is True

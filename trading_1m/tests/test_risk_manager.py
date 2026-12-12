@@ -731,3 +731,32 @@ async def test_ownership_lifecycle_and_state_context_isolation(tmp_path) -> None
         )
         == pytest.approx(0.0)
     )
+
+    # 7. Multi-context lock-protected writes preserve sibling records and merge client_order_ids
+    lock_path = tmp_path / "rm_locked_multi.json"
+    rm_a = RiskManager(RiskConfig(state_file=str(lock_path)), SessionConfig(), state_context="paper:SPY:ctxA")
+    rm_b = RiskManager(RiskConfig(state_file=str(lock_path)), SessionConfig(), state_context="live:SPY:ctxB")
+    rm_a.reset_session(date(2026, 5, 11))
+    rm_b.reset_session(date(2026, 5, 11))
+    rm_a.register_unresolved_order(
+        "k-a",
+        symbol=sym,
+        side="buy",
+        qty=1,
+        client_order_id="t1m-c1",
+        client_order_ids=["t1m-c1", "t1m-c2"],
+        is_exit=False,
+    )
+    rm_b.record_fill_pnl(
+        sym,
+        filled_qty=1,
+        fill_price=3.00,
+        entry_price=2.00,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 11, 5),
+        is_stop_out=False,
+    )
+    rm_a_reloaded = RiskManager(RiskConfig(state_file=str(lock_path)), SessionConfig(), state_context="paper:SPY:ctxA")
+    rm_b_reloaded = RiskManager(RiskConfig(state_file=str(lock_path)), SessionConfig(), state_context="live:SPY:ctxB")
+    assert rm_a_reloaded.unresolved_orders["k-a"]["client_order_ids"] == ["t1m-c1", "t1m-c2"]
+    assert rm_b_reloaded.realized_pnl_usd == pytest.approx(100.0)

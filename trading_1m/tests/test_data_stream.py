@@ -521,3 +521,15 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     # Next session resets history_degraded
     await stream_bad.handle_raw_bar(make_bar(make_et_dt(2026, 5, 12, 9, 30), close=502.0))
     assert stream_bad.history_degraded is False
+
+    # 4. Duplicate bar after reconnect does NOT consume _needs_gap_recovery before gap bar arrives
+    gap_calls.clear()
+    delivered.clear()
+    stream_dup = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_gap_ok)
+    await stream_dup.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    assert await stream_dup._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
+    # Duplicate 10:00 bar is ignored and preserves _needs_gap_recovery
+    assert await stream_dup.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0)) is False
+    # Advancing 10:05 bar still triggers gap backfill for 10:00..10:05
+    assert await stream_dup.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=501.0)) is True
+    assert gap_calls == [(make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 5))]

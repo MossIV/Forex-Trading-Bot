@@ -1564,3 +1564,79 @@ async def test_cli_review_hardening_quote_replace_cursor_and_404_chain(bot_confi
     )
     rec_nolist = await exec_404_nolist.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5))
     assert rec_nolist == []
+
+    # 5. reconcile_unresolved_orders drains completed unacknowledged mutations even if unresolved_orders starts empty
+    rm_drain_empty = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_drain_empty.json")), bot_config.session)
+    rm_drain_empty.reset_session(date(2026, 5, 11))
+
+    class _FilledDrainTrading(_FakeTradingClient):
+        def get_order_by_id(self, oid: str):
+            return SimpleNamespace(
+                id=oid,
+                symbol=sym,
+                side=OrderSide.SELL,
+                qty="1",
+                status=OrderStatus.FILLED,
+                filled_qty="1",
+                filled_avg_price="2.10",
+            )
+
+    exec_drain_empty = OptionsExecutor(
+        bot_config,
+        trading_client=_FilledDrainTrading([]),
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_drain_empty,
+    )
+    exec_drain_empty._unacknowledged_mutations["t1m-unacked-1"] = {
+        "order_key": "t1m-unacked-1",
+        "symbol": sym,
+        "side": "sell",
+        "qty": 1,
+        "client_order_id": "t1m-unacked-1",
+        "client_order_ids": ["t1m-unacked-1"],
+        "order_id": "ord-unacked-1",
+        "order_chain": ["ord-unacked-1"],
+        "is_exit": True,
+        "completed": True,
+    }
+    rec_empty = await exec_drain_empty.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5))
+    assert len(rec_empty) == 1
+    assert rec_empty[0][1] is not None and rec_empty[0][1].filled_qty == 1
+
+    # 6. 404 scan retains unresolved order when replacement client_order_id is still open
+    rm_coid = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_coid.json")), bot_config.session)
+    rm_coid.reset_session(date(2026, 5, 11))
+    rm_coid.register_unresolved_order(
+        "k-coid-404",
+        symbol=sym,
+        side="sell",
+        qty=1,
+        client_order_id="t1m-orig-coid",
+        client_order_ids=["t1m-orig-coid", "t1m-rep-coid-99"],
+        order_id="ord-orig",
+        created_at=old_created,
+        is_exit=True,
+    )
+
+    class _RepCoid404Trading:
+        def get_order_by_id(self, _oid: str):
+            err_resp = SimpleNamespace(status_code=404, headers={})
+            raise APIError("not found", http_error=SimpleNamespace(response=err_resp))
+
+        def get_orders(self, _req=None):
+            return [
+                SimpleNamespace(
+                    id="ord-new-unknown-id",
+                    client_order_id="t1m-rep-coid-99",
+                    symbol=sym,
+                    side=OrderSide.SELL,
+                )
+            ]
+
+    exec_rep_coid = OptionsExecutor(
+        bot_config,
+        trading_client=_RepCoid404Trading(),  # type: ignore[arg-type]
+        option_data_client=_FakeOptionDataClient({}),
+        risk_manager=rm_coid,
+    )
+    assert await exec_rep_coid.reconcile_unresolved_orders(now_et=make_et_dt(2026, 5, 11, 10, 5)) == []
