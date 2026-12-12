@@ -102,14 +102,16 @@ class SessionConfig(_FiniteBaseModel):
         """Return the maximum number of 1-minute bars fitting inside one session."""
         if self.include_extended_hours:
             return 1440
-        open_secs = (
-            self.market_open.hour * 3600 + self.market_open.minute * 60 + self.market_open.second
+        open_min = (
+            self.market_open.hour * 60
+            + self.market_open.minute
+            + (1 if (self.market_open.second > 0 or self.market_open.microsecond > 0) else 0)
         )
-        close_secs = (
-            self.market_close.hour * 3600 + self.market_close.minute * 60 + self.market_close.second
+        close_min = (
+            self.market_close.hour * 60
+            + self.market_close.minute
+            + (1 if (self.market_close.second > 0 or self.market_close.microsecond > 0) else 0)
         )
-        open_min = (open_secs + 59) // 60
-        close_min = (close_secs + 59) // 60
         return max(1, close_min - open_min)
 
 

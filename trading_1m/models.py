@@ -143,7 +143,7 @@ class OptionQuote:
     @property
     def mid_price(self) -> float:
         """Return quote midpoint."""
-        return self.bid_price / 2.0 + self.ask_price / 2.0
+        return self.bid_price + (self.ask_price - self.bid_price) / 2.0
 
     @property
     def spread(self) -> float:
