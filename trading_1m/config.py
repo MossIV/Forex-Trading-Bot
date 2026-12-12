@@ -11,7 +11,13 @@ from zoneinfo import ZoneInfo
 
 from alpaca.data.enums import DataFeed
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+
+
+class _FiniteBaseModel(BaseModel):
+    """Base Pydantic model rejecting non-finite floats (inf/nan)."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 
@@ -27,7 +33,7 @@ class DataFeedChoice(str, Enum):
         return DataFeed.SIP if self is DataFeedChoice.SIP else DataFeed.IEX
 
 
-class BrokerConfig(BaseModel):
+class BrokerConfig(_FiniteBaseModel):
     """Alpaca broker credentials, trading mode, and feed configuration."""
 
     api_key_id: SecretStr = Field(default=SecretStr(""))
@@ -67,7 +73,7 @@ class BrokerConfig(BaseModel):
             raise ValueError("Missing APCA_API_SECRET_KEY.")
 
 
-class SessionConfig(BaseModel):
+class SessionConfig(_FiniteBaseModel):
     """Regular trading session schedule and 0DTE flatten timing in ET."""
 
     timezone: str = Field(default="America/New_York")
@@ -106,7 +112,7 @@ class SessionConfig(BaseModel):
         return max(1, (total_secs + 59) // 60)
 
 
-class IndicatorConfig(BaseModel):
+class IndicatorConfig(_FiniteBaseModel):
     """Parameters for session-anchored VWAP bands and RVOL."""
 
     rvol_window: int = Field(default=20, ge=2, le=390)
@@ -123,7 +129,7 @@ class IndicatorConfig(BaseModel):
         return self
 
 
-class StrategyConfig(BaseModel):
+class StrategyConfig(_FiniteBaseModel):
     """Thresholds for VWAP reclaim/rejection + RVOL spike strategy."""
 
     rvol_threshold: float = Field(default=1.5, gt=0.0)
@@ -137,7 +143,7 @@ class StrategyConfig(BaseModel):
     allow_rejection_short: bool = Field(default=True)
 
 
-class OptionsExecutionConfig(BaseModel):
+class OptionsExecutionConfig(_FiniteBaseModel):
     """Contract selection filters and limit-order execution parameters."""
 
     target_dte: Literal[0, 1] = Field(default=0)
@@ -165,7 +171,7 @@ class OptionsExecutionConfig(BaseModel):
         return self
 
 
-class RiskConfig(BaseModel):
+class RiskConfig(_FiniteBaseModel):
     """Hard daily loss, position sizing, cooldown, and API error guardrails."""
 
     max_daily_loss_usd: float = Field(default=300.0, gt=0.0, allow_inf_nan=False)
@@ -178,7 +184,7 @@ class RiskConfig(BaseModel):
     state_file: str | None = Field(default=None)
 
 
-class ReconnectConfig(BaseModel):
+class ReconnectConfig(_FiniteBaseModel):
     """Exponential backoff parameters for StockDataStream reconnection."""
 
     initial_delay_seconds: float = Field(default=1.0, gt=0.0)
@@ -196,7 +202,7 @@ class ReconnectConfig(BaseModel):
         return self
 
 
-class LoggingConfig(BaseModel):
+class LoggingConfig(_FiniteBaseModel):
     """Console and rotating file logger settings."""
 
     level: str = Field(default="INFO")
@@ -213,7 +219,7 @@ class LoggingConfig(BaseModel):
         return upper
 
 
-class BotConfig(BaseModel):
+class BotConfig(_FiniteBaseModel):
     """Top-level configuration bundle for the SPY 1m trading bot."""
 
     broker: BrokerConfig = Field(default_factory=BrokerConfig)

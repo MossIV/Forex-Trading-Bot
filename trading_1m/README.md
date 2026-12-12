@@ -62,7 +62,7 @@ Set your Alpaca paper API credentials in `trading_1m/.env`:
 - `APCA_API_SECRET_KEY`
 - Keep `PAPER=true` and `DATA_FEED=IEX` (or `SIP` if your Alpaca plan includes real-time SIP).
 - `EXCLUSIVE_TARGET_CONTROL=true` (recommended) assumes dedicated control of `SYMBOL` options on the Alpaca account (adopting/flattening all matching option positions and orders). Setting `EXCLUSIVE_TARGET_CONTROL=false` on shared accounts scopes cancellations by `CLIENT_ORDER_ID_PREFIX`, skips entries into contracts already held externally, caps reconciliation/flatten closes to attributable bot-owned quantities, and refuses automated closes when bot-owned quantity cannot be attributed. Because Alpaca maintains a single net position per option symbol, a dedicated account (or non-overlapping contract series) is still recommended.
-- Persisted risk state (`RISK_STATE_FILE`) is scoped by an account/mode/symbol context fingerprint (`paper`/`live`, `SYMBOL`, and a non-secret SHA-256 prefix of `APCA_API_KEY_ID`), so toggling `PAPER` or switching credentials starts with fresh intraday risk counters instead of reusing another account's PnL or flatten state.
+- Persisted risk state (`RISK_STATE_FILE`) is stored in cross-process lock-protected (`<RISK_STATE_FILE>.lock`), per-context records keyed by an account/mode/symbol context fingerprint (`paper`/`live`, `SYMBOL`, and a non-secret SHA-256 prefix of `APCA_API_KEY_ID`), so toggling `PAPER` or switching credentials preserves sibling records without reusing another account's PnL or flatten state (distinct `RISK_STATE_FILE` paths are still recommended for independent concurrent deployments).
 
 ### 3. Run the Bot
 

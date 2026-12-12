@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import os
+import time as time_module
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -16,6 +18,47 @@ from .config import BrokerConfig, RiskConfig, SessionConfig
 from .models import ET_TZ, ExecutionResult, ManagedPosition, to_et
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _state_file_lock(state_path: Path):
+    """Cross-process advisory lock protecting multi-context read-modify-write."""
+    lock_path = state_path.with_name(f"{state_path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0, os.SEEK_END)
+            if lock_file.tell() == 0:
+                lock_file.write(b"0")
+                lock_file.flush()
+            deadline = time_module.monotonic() + 5.0
+            while True:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time_module.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring state lock {lock_path}")
+                    time_module.sleep(0.01)
+            try:
+                yield
+            finally:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def build_state_context(broker: BrokerConfig) -> str:
@@ -143,30 +186,35 @@ class RiskManager:
             "owned_position_entry_prices": dict(sorted(self._owned_position_entry_prices.items())),
             "owned_position_directions": dict(sorted(self._owned_position_directions.items())),
         }
-        if self._state_context is not None:
-            contexts: dict[str, Any] = {}
-            if self._state_path.exists():
-                try:
-                    existing = json.loads(self._state_path.read_text(encoding="utf-8"))
-                    if isinstance(existing, dict):
-                        if isinstance(existing.get("contexts"), dict):
-                            contexts = dict(existing["contexts"])
-                        else:
-                            legacy_ctx = existing.get("state_context")
-                            if isinstance(legacy_ctx, str) and legacy_ctx:
-                                contexts[legacy_ctx] = existing
-                except Exception as exc:
-                    logger.warning("Failed to preserve sibling contexts from %s: %s", self._state_path, exc)
-            contexts[self._state_context] = payload
-            file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
-        else:
-            file_data = payload
+        with _state_file_lock(self._state_path):
+            if self._state_context is not None:
+                contexts: dict[str, Any] = {}
+                if self._state_path.exists():
+                    try:
+                        existing = json.loads(self._state_path.read_text(encoding="utf-8"))
+                        if isinstance(existing, dict):
+                            if isinstance(existing.get("contexts"), dict):
+                                contexts = dict(existing["contexts"])
+                            else:
+                                legacy_ctx = existing.get("state_context")
+                                if isinstance(legacy_ctx, str) and legacy_ctx:
+                                    contexts[legacy_ctx] = existing
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to preserve sibling contexts from %s: %s",
+                            self._state_path,
+                            exc,
+                        )
+                contexts[self._state_context] = payload
+                file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
+            else:
+                file_data = payload
 
-        tmp_path = self._state_path.with_name(
-            f"{self._state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
-        )
-        tmp_path.write_text(json.dumps(file_data, indent=2), encoding="utf-8")
-        os.replace(tmp_path, self._state_path)
+            tmp_path = self._state_path.with_name(
+                f"{self._state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+            )
+            tmp_path.write_text(json.dumps(file_data, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
 
     def _load_state(self) -> None:
         assert self._state_path is not None
@@ -285,6 +333,7 @@ class RiskManager:
     ) -> bool:
         removed_any = False
         id_set = {str(bid) for bid in (broker_order_ids or ()) if bid}
+        coid_set: set[str] = set()
         if order_key is not None:
             existing = self._unresolved_orders.pop(order_key, None)
             if existing is not None:
@@ -294,6 +343,13 @@ class RiskManager:
                 for cid in existing.get("order_chain") or []:
                     if cid:
                         id_set.add(str(cid))
+                if existing.get("client_order_id"):
+                    coid_set.add(str(existing["client_order_id"]))
+                for coid in existing.get("client_order_ids") or []:
+                    if coid:
+                        coid_set.add(str(coid))
+            else:
+                coid_set.add(order_key)
             self._append_processed_key(order_key)
 
         for bid in sorted(id_set):
@@ -307,9 +363,13 @@ class RiskManager:
             rec = self._unresolved_orders[alias_key]
             rec_oid = str(rec.get("order_id") or "")
             rec_cid = str(rec.get("client_order_id") or "")
+            rec_coids = {str(x) for x in (rec.get("client_order_ids") or []) if x}
+            if rec_cid:
+                rec_coids.add(rec_cid)
             rec_chain = {str(x) for x in (rec.get("order_chain") or []) if x}
             if (
                 (id_set and (rec_oid in id_set or bool(rec_chain & id_set)))
+                or (coid_set and bool(rec_coids & coid_set))
                 or (order_key is not None and rec_cid == order_key)
             ):
                 self._unresolved_orders.pop(alias_key, None)
@@ -322,6 +382,7 @@ class RiskManager:
         order_key: str,
         *,
         client_order_id: str | None,
+        client_order_ids: list[str] | None,
         order_id: str | None,
         order_chain: list[str] | None,
     ) -> str:
@@ -330,11 +391,14 @@ class RiskManager:
         probe_ids: set[str] = {str(x) for x in (order_chain or []) if x}
         if order_id:
             probe_ids.add(str(order_id))
+        probe_coids: set[str] = {str(x) for x in (client_order_ids or []) if x}
+        if client_order_id:
+            probe_coids.add(str(client_order_id))
         for existing_key, existing in self._unresolved_orders.items():
-            ex_cid = existing.get("client_order_id")
-            if client_order_id and ex_cid and client_order_id == ex_cid:
-                return existing_key
-            if client_order_id and existing_key == client_order_id:
+            ex_coids = {str(x) for x in (existing.get("client_order_ids") or []) if x}
+            if existing.get("client_order_id"):
+                ex_coids.add(str(existing["client_order_id"]))
+            if probe_coids and ((probe_coids & ex_coids) or (existing_key in probe_coids)):
                 return existing_key
             if order_id and existing_key == order_id:
                 return existing_key
@@ -427,6 +491,7 @@ class RiskManager:
         side: str,
         qty: int,
         client_order_id: str | None = None,
+        client_order_ids: list[str] | None = None,
         order_id: str | None = None,
         is_stop_out: bool = False,
         entry_price: float | None = None,
@@ -441,6 +506,7 @@ class RiskManager:
         target_key = self._find_alias_unresolved_key(
             order_key,
             client_order_id=client_order_id,
+            client_order_ids=client_order_ids,
             order_id=order_id,
             order_chain=order_chain,
         )
@@ -498,11 +564,21 @@ class RiskManager:
         else:
             final_created_at = datetime.now(ET_TZ).isoformat()
 
+        merged_coids: list[str] = []
+        for coid in (
+            list(existing.get("client_order_ids") or [])
+            + list(client_order_ids or [])
+            + ([final_client_order_id] if final_client_order_id else [])
+        ):
+            if coid and coid not in merged_coids:
+                merged_coids.append(coid)
+
         self._unresolved_orders[target_key] = {
             "symbol": final_symbol,
             "side": final_side,
             "qty": final_qty,
             "client_order_id": final_client_order_id,
+            "client_order_ids": merged_coids,
             "order_id": final_order_id,
             "is_stop_out": final_is_stop_out,
             "entry_price": final_entry_price,
