@@ -83,6 +83,15 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
             self.orders = []
             self.cancel_all_calls = 0
 
+        def get_calendar(self, _req):
+            return [
+                SimpleNamespace(
+                    date=date(2026, 5, 11),
+                    open=make_et_dt(2026, 5, 11, 9, 30),
+                    close=make_et_dt(2026, 5, 11, 16, 0),
+                )
+            ]
+
         def get_option_contracts(self, _req):
             return SimpleNamespace(option_contracts=contracts, next_page_token=None)
 
@@ -391,6 +400,15 @@ async def test_1530_flatten_runs_before_contract_discovery_and_without_429_block
             self.contract_calls = 0
             self.cancel_calls = 0
             self.open_polls = 0
+
+        def get_calendar(self, _req):
+            return [
+                SimpleNamespace(
+                    date=date(2026, 5, 11),
+                    open=make_et_dt(2026, 5, 11, 9, 30),
+                    close=make_et_dt(2026, 5, 11, 16, 0),
+                )
+            ]
 
         def get_option_contracts(self, _req):
             self.contract_calls += 1
@@ -868,6 +886,15 @@ async def test_live_clock_cutoff_filled_at_merge_dry_run_isolation_and_fatal_str
             self.contract_queries = 0
             self.orders = []
 
+        def get_calendar(self, _req):
+            return [
+                SimpleNamespace(
+                    date=date(2026, 5, 11),
+                    open=make_et_dt(2026, 5, 11, 9, 30),
+                    close=make_et_dt(2026, 5, 11, 16, 0),
+                )
+            ]
+
         def get_option_contracts(self, _req):
             self.contract_queries += 1
             strike = 500.0 if self.contract_queries == 1 else 520.0
@@ -960,7 +987,7 @@ async def test_live_clock_cutoff_filled_at_merge_dry_run_isolation_and_fatal_str
 
 
 @pytest.mark.asyncio
-async def test_main_hardening_findings_coverage(bot_config, tmp_path) -> None:
+async def test_main_hardening_findings_coverage(bot_config, tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
     from alpaca.trading.enums import AssetClass, OrderSide, OrderStatus
     from trading_1m.models import ManagedPosition, OptionQuote, OptionSideType
@@ -1741,7 +1768,7 @@ async def test_shutdown_reconciles_completed_fill_and_flags_failed_reconcile(bot
 
 @pytest.mark.asyncio
 async def test_cli_review_config_calendar_startup_locks_and_shutdown_registration(
-    bot_config, tmp_path, caplog
+    bot_config, tmp_path, caplog, monkeypatch
 ) -> None:
     import logging
     from datetime import time
@@ -1767,8 +1794,13 @@ async def test_cli_review_config_calendar_startup_locks_and_shutdown_registratio
         )
     with pytest.raises(FileNotFoundError):
         load_config(tmp_path / "does_not_exist.env", require_credentials=False)
-    # env_file=None still loads from environment cleanly
-    assert isinstance(load_config(None, require_credentials=False), BotConfig)
+    # env_file=None loads from a controlled environment cleanly without inheriting PAPER=false
+    monkeypatch.setenv("PAPER", "true")
+    monkeypatch.delenv("ALLOW_LIVE_TRADING", raising=False)
+    monkeypatch.setenv("MAX_DAILY_LOSS_USD", "425")
+    env_cfg = load_config(None, require_credentials=False)
+    assert isinstance(env_cfg, BotConfig)
+    assert env_cfg.risk.max_daily_loss_usd == pytest.approx(425.0)
 
     # 2. Half-day calendar (13:00 ET close) shifts entry_cutoff -> 12:15 & flatten -> 12:30; full day stays 15:30
     half_day = date(2026, 11, 27)
@@ -2081,3 +2113,179 @@ async def test_cli_review_config_calendar_startup_locks_and_shutdown_registratio
     bot_deg.config.watchdog_interval_seconds = 10.0
     await bot_deg.run(asyncio.Event())
     assert bot_deg.data_stream.history_degraded is True
+
+
+@pytest.mark.asyncio
+async def test_pr_review_round_6_main_config_and_model_fixes(bot_config, tmp_path) -> None:
+    import math
+    from datetime import time
+    from trading_1m.config import BotConfig, IndicatorConfig, SessionConfig
+    from trading_1m.models import OptionQuote
+
+    # 1. Sub-minute session boundaries count only minute starts inside [open, close)
+    sub_sess = SessionConfig(
+        market_open=time(9, 30, 1),
+        entry_cutoff_time=time(9, 31, 0),
+        flatten_time=time(9, 31, 30),
+        market_close=time(9, 32, 0),
+    )
+    assert sub_sess.max_session_bars() == 1
+    with pytest.raises(ValidationError):
+        BotConfig(
+            session=sub_sess,
+            indicators=IndicatorConfig(rvol_window=2, rvol_min_periods=1),
+        )
+
+    # 2. OptionQuote.mid_price avoids float overflow on large finite prices
+    big_q = OptionQuote(
+        symbol="SPY260511C00500000",
+        bid_price=1e308,
+        ask_price=1.2e308,
+        bid_size=1,
+        ask_size=1,
+    )
+    assert math.isfinite(big_q.mid_price)
+    assert big_q.mid_price == pytest.approx(1.1e308)
+
+    # 3. Shared-mode adoption with missing basis marks basis_known=False and skips fake PnL on close
+    bot_config.broker.exclusive_target_control = False
+    rm_unk = RiskManager(RiskConfig(state_file=str(tmp_path / "rm_unk.json")), bot_config.session)
+    rm_unk.reset_session(date(2026, 5, 11))
+    sym = "SPY260511C00500000"
+    rm_unk._owned_position_symbols.add(sym)
+    rm_unk._owned_position_qtys[sym] = 1
+    rm_unk._owned_position_directions[sym] = 1
+    bot_unk = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_unk,
+        executor=OptionsExecutor(
+            bot_config,
+            trading_client=SimpleNamespace(
+                get_all_positions=lambda: [
+                    SimpleNamespace(
+                        symbol=sym,
+                        qty="3",
+                        avg_entry_price="2.50",
+                        current_price="2.40",
+                        asset_class=AssetClass.US_OPTION,
+                        underlying_symbol="SPY",
+                    )
+                ]
+            ),  # type: ignore[arg-type]
+            option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+            risk_manager=rm_unk,
+        ),
+        stock_data_client=SimpleNamespace(get_stock_bars=lambda _r: SimpleNamespace(data={"SPY": []})),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 10),
+    )
+    assert await bot_unk.reconcile_broker_positions() is True
+    pos_unk = rm_unk.open_positions[sym]
+    assert pos_unk.qty == 1
+    assert pos_unk.basis_known is False
+    assert pos_unk.unrealized_pnl_usd == 0.0
+    assert rm_unk.record_position_closed(sym, exit_price=2.40, exit_time=make_et_dt(2026, 5, 11, 10, 15), is_stop_out=False) == 0.0
+    assert rm_unk.realized_pnl_usd == 0.0
+
+    # 4. Unavailable calendar blocks new entries and applies conservative 12:30 flatten
+    bot_config.broker.exclusive_target_control = True
+    bot_config.indicators.rvol_window = 2
+    bot_config.indicators.rvol_min_periods = 1
+    bot_config.strategy.min_bars_since_open = 1
+    bot_config.strategy.rvol_threshold = 0.5
+    rm_uncal = RiskManager(bot_config.risk, bot_config.session)
+    rm_uncal.reset_session(date(2026, 5, 11))
+    submitted_uncal: list[Any] = []
+
+    class _ErrCalTrading:
+        def get_calendar(self, _r):
+            raise OSError("calendar timeout")
+
+        def get_option_contracts(self, _r):
+            raise AssertionError("Should not query contracts when calendar is unverified")
+
+        def submit_order(self, req):
+            submitted_uncal.append(req)
+            return SimpleNamespace(id="flat-uncal-1", status=OrderStatus.FILLED, filled_qty="1", filled_avg_price="2.00")
+
+        def get_orders(self, _r=None):
+            return []
+
+        def get_all_positions(self):
+            return []
+
+    clk_uncal = [make_et_dt(2026, 5, 11, 10, 0)]
+    bot_uncal = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_uncal,
+        executor=OptionsExecutor(bot_config, trading_client=_ErrCalTrading(), option_data_client=SimpleNamespace(), risk_manager=rm_uncal),  # type: ignore[arg-type]
+        clock=lambda: clk_uncal[0],
+    )
+    await bot_uncal.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 30), open_=500.0, close=499.5, volume=1000.0, vwap=500.0))
+    await bot_uncal.handle_bar(make_bar(make_et_dt(2026, 5, 11, 9, 31), open_=499.6, close=500.5, volume=2000.0, vwap=500.0))
+    assert rm_uncal.open_positions == {}
+    assert submitted_uncal == []
+    clk_uncal[0] = make_et_dt(2026, 5, 11, 12, 30)
+    await bot_uncal.watchdog_tick()
+    assert rm_uncal.flattened_today is True
+
+    # 5. backfill_bar_gap rejects incomplete minute coverage
+    bot_cov = TradingBot(
+        bot_config,
+        dry_run=True,
+        stock_data_client=SimpleNamespace(
+            get_stock_bars=lambda _r: SimpleNamespace(
+                data={"SPY": [make_bar(make_et_dt(2026, 5, 11, 10, 1), close=500.0)]}
+            )
+        ),  # type: ignore[arg-type]
+    )
+    assert await bot_cov.backfill_bar_gap(make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 3)) is False
+    assert await bot_cov.backfill_bar_gap(make_et_dt(2026, 5, 11, 10, 0), make_et_dt(2026, 5, 11, 10, 2)) is True
+
+    # 6. Watchdog starts before stalled seed_session_indicators and entries stay gated until flush finishes
+    rm_wd = RiskManager(bot_config.risk, bot_config.session)
+    rm_wd.reset_session(date(2026, 5, 11))
+    rm_wd.record_position_opened(
+        ManagedPosition(symbol=sym, underlying_symbol="SPY", contract_type=OptionSideType.CALL, qty=1, entry_price=2.0, entry_time=make_et_dt(2026, 5, 11, 10, 0))
+    )
+    seed_started = asyncio.Event()
+    release_seed = asyncio.Event()
+    wd_clock = [make_et_dt(2026, 5, 11, 15, 29, 55)]
+
+    class _SlowSeedClient:
+        def get_stock_bars(self, _r):
+            return SimpleNamespace(data={"SPY": []})
+
+    bot_wd = TradingBot(
+        bot_config,
+        dry_run=True,
+        risk_manager=rm_wd,
+        stock_data_client=_SlowSeedClient(),  # type: ignore[arg-type]
+        clock=lambda: wd_clock[0],
+    )
+    bot_wd.config.watchdog_interval_seconds = 0.02
+
+    async def _stalled_seed(*, now_et=None):
+        seed_started.set()
+        await release_seed.wait()
+        return 0
+
+    bot_wd.seed_session_indicators = _stalled_seed  # type: ignore[method-assign]
+    sh_wd = asyncio.Event()
+
+    async def _wait_stream(ev: asyncio.Event) -> None:
+        await ev.wait()
+
+    bot_wd.data_stream.run = _wait_stream  # type: ignore[method-assign]
+    run_task = asyncio.create_task(bot_wd.run(sh_wd))
+    await asyncio.wait_for(seed_started.wait(), timeout=2.0)
+    wd_clock[0] = make_et_dt(2026, 5, 11, 15, 30, 1)
+    for _ in range(40):
+        if rm_wd.flattened_today:
+            break
+        await asyncio.sleep(0.02)
+    assert rm_wd.flattened_today is True
+    release_seed.set()
+    sh_wd.set()
+    await asyncio.wait_for(run_task, timeout=2.0)
