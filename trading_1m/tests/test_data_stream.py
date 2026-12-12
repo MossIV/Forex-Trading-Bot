@@ -550,17 +550,46 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     await stream_deg.handle_raw_bar(make_bar(make_et_dt(2026, 5, 12, 9, 30), close=501.0))
     assert stream_deg.history_degraded is False
 
-    # 6. Buffered replay recovers internal gap across disconnect without extra requests when contiguous
+    # 6. Buffered replay recovers internal gap across disconnect, ignores uninterrupted no-trade minutes, and aborts on shutdown
     events.clear()
     stream_buf_gap = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_gap_ok)
     stream_buf_gap.start_buffering()
     await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
-    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 1), close=500.1))
-    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 4), close=500.4))
+    # Uninterrupted 10:02 (no eligible trades at 10:01) makes no backfill request
+    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 2), close=500.2))
+    # Disconnect before 10:05 marks 10:05 for gap recovery during buffered replay
+    assert await stream_buf_gap._handle_internal_disconnect("drop", sh, is_data_timeout=False) is True
+    await stream_buf_gap.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 5), close=500.5))
     await stream_buf_gap.flush_buffered_bars()
     assert events == [
         ("bar", make_et_dt(2026, 5, 11, 10, 0)),
-        ("bar", make_et_dt(2026, 5, 11, 10, 1)),
-        ("gap", make_et_dt(2026, 5, 11, 10, 1), make_et_dt(2026, 5, 11, 10, 4)),
-        ("bar", make_et_dt(2026, 5, 11, 10, 4)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 2)),
+        ("gap", make_et_dt(2026, 5, 11, 10, 2), make_et_dt(2026, 5, 11, 10, 5)),
+        ("bar", make_et_dt(2026, 5, 11, 10, 5)),
     ]
+    assert stream_buf_gap.history_degraded is False
+
+    # 7. Buffered gap recovery aborts promptly when shutdown_event is set
+    gap_started = asyncio.Event()
+    gap_cancelled = asyncio.Event()
+
+    async def _slow_gap(_a: datetime, _b: datetime) -> bool:
+        gap_started.set()
+        try:
+            await asyncio.sleep(5.0)
+            return True
+        except asyncio.CancelledError:
+            gap_cancelled.set()
+            raise
+
+    sh_replay = asyncio.Event()
+    stream_abort = MarketDataStream(bot_config, on_bar=_record_bar, gap_recovery_handler=_slow_gap)
+    stream_abort.start_buffering()
+    await stream_abort.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 0), close=500.0))
+    assert await stream_abort._handle_internal_disconnect("drop", sh_replay, is_data_timeout=False) is True
+    await stream_abort.handle_raw_bar(make_bar(make_et_dt(2026, 5, 11, 10, 4), close=500.4))
+    flush_task = asyncio.create_task(stream_abort.flush_buffered_bars(shutdown_event=sh_replay))
+    await asyncio.wait_for(gap_started.wait(), timeout=2.0)
+    sh_replay.set()
+    await asyncio.wait_for(flush_task, timeout=1.0)
+    assert gap_cancelled.is_set()

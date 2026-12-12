@@ -144,6 +144,7 @@ class MarketDataStream:
         self._degraded_session_date: date | None = None
         self._buffering: bool = False
         self._buffered_bars: list[BarData] = []
+        self._buffered_disconnect_minutes: set[datetime] = set()
 
     @property
     def history_degraded(self) -> bool:
@@ -161,6 +162,7 @@ class MarketDataStream:
     def start_buffering(self) -> None:
         """Buffer incoming live bars until initial historical backfill + replay finishes."""
         self._buffered_bars.clear()
+        self._buffered_disconnect_minutes.clear()
         self._buffering = True
 
     def _is_market_active(self, now_et: datetime) -> bool:
@@ -286,9 +288,41 @@ class MarketDataStream:
         """Buffer a historical regular-session bar without triggering live callbacks."""
         return self._accept_bar(raw_bar)
 
+    async def _await_with_shutdown(
+        self,
+        coro: Awaitable[Any],
+        shutdown_event: asyncio.Event | None,
+    ) -> tuple[bool, Any]:
+        """Await coro unless shutdown_event triggers, cancelling in-flight work immediately."""
+        if shutdown_event is None:
+            return False, await coro
+        if shutdown_event.is_set():
+            close = getattr(coro, "close", None)
+            if callable(close):
+                close()
+            return True, None
+        work_task = asyncio.create_task(coro)
+        stop_task = asyncio.create_task(shutdown_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {work_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done and work_task not in done:
+                work_task.cancel()
+                await asyncio.gather(work_task, return_exceptions=True)
+                return True, None
+            return False, await work_task
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+
     async def flush_buffered_bars(
         self,
         on_before_flush: Callable[[list[BarData]], Awaitable[None]] | None = None,
+        *,
+        shutdown_event: asyncio.Event | None = None,
     ) -> None:
         """Disable live buffering and replay sorted buffered bars under ingestion lock."""
         async with self._bar_ingest_lock:
@@ -298,27 +332,46 @@ class MarketDataStream:
                     if b.minute_key not in by_minute:
                         by_minute[b.minute_key] = b
                 sorted_bars = sorted(by_minute.values(), key=lambda x: x.timestamp)
+                disconnect_minutes = set(self._buffered_disconnect_minutes)
                 self._buffered_bars.clear()
+                self._buffered_disconnect_minutes.clear()
                 self._buffering = False
+                if shutdown_event is not None and shutdown_event.is_set():
+                    return
                 if on_before_flush is not None:
-                    await on_before_flush(sorted_bars)
+                    aborted, _ = await self._await_with_shutdown(
+                        on_before_flush(sorted_bars),
+                        shutdown_event,
+                    )
+                    if aborted:
+                        return
                 for b in sorted_bars:
+                    if shutdown_event is not None and shutdown_event.is_set():
+                        return
+                    has_disconnect = (
+                        b.minute_key in disconnect_minutes or self._needs_gap_recovery
+                    )
                     if (
-                        self._last_minute is not None
+                        has_disconnect
+                        and self._last_minute is not None
                         and self._session_date == b.session_date
                         and (b.minute_key - self._last_minute) > timedelta(minutes=1)
                     ):
-                        if self._needs_gap_recovery:
-                            self._needs_gap_recovery = False
+                        self._needs_gap_recovery = False
                         if self._gap_recovery_handler is not None:
                             try:
-                                recovered = await self._gap_recovery_handler(
-                                    self._last_minute,
-                                    b.minute_key,
+                                aborted, recovered = await self._await_with_shutdown(
+                                    self._gap_recovery_handler(
+                                        self._last_minute,
+                                        b.minute_key,
+                                    ),
+                                    shutdown_event,
                                 )
                             except Exception as exc:
                                 logger.warning("Buffered replay gap recovery failed: %s", exc)
-                                recovered = False
+                                aborted, recovered = False, False
+                            if aborted:
+                                return
                             if not recovered:
                                 self.mark_history_degraded(b.session_date)
                                 logger.error(
@@ -326,7 +379,7 @@ class MarketDataStream:
                                     self._last_minute.isoformat(),
                                     b.minute_key.isoformat(),
                                 )
-                    elif self._needs_gap_recovery and (
+                    elif has_disconnect and (
                         self._last_minute is None
                         or b.session_date > (self._session_date or b.session_date)
                         or b.minute_key > self._last_minute
@@ -339,6 +392,7 @@ class MarketDataStream:
             finally:
                 self._buffering = False
                 self._buffered_bars.clear()
+                self._buffered_disconnect_minutes.clear()
 
     async def handle_raw_bar(self, raw_bar: Any) -> bool:
         """Normalize, filter, deduplicate, buffer, and forward an incoming 1m bar.
@@ -356,6 +410,9 @@ class MarketDataStream:
                 return False
 
             if self._buffering:
+                if self._needs_gap_recovery:
+                    self._buffered_disconnect_minutes.add(bar.minute_key)
+                    self._needs_gap_recovery = False
                 self._buffered_bars.append(bar)
                 return True
 
