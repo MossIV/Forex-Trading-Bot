@@ -94,7 +94,7 @@ class RiskManager:
         self._state_path: Path | None = Path(resolved_state) if resolved_state else None
         self._state_context: str | None = state_context
         self._legacy_state_context: str | None = legacy_state_context
-        self._legacy_handled_key: str | None = None
+        self._mirror_legacy_key: str | None = None
 
         self._session_date: date | None = None
         self._realized_pnl_usd: float = 0.0
@@ -313,8 +313,12 @@ class RiskManager:
                         if isinstance(legacy_ctx, str) and legacy_ctx:
                             contexts[legacy_ctx] = existing
                 contexts[self._state_context] = payload
-                if self._legacy_handled_key and self._legacy_handled_key != self._state_context:
-                    contexts.pop(self._legacy_handled_key, None)
+                if self._mirror_legacy_key and self._mirror_legacy_key != self._state_context:
+                    contexts[self._mirror_legacy_key] = {
+                        **payload,
+                        "state_context": self._mirror_legacy_key,
+                        "mirrored_to": self._state_context,
+                    }
                 file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
             else:
                 file_data = payload
@@ -326,7 +330,7 @@ class RiskManager:
             os.replace(tmp_path, self._state_path)
 
     def _merge_conflicting_state(self, other: dict[str, Any]) -> None:
-        """Fail closed on two persisted ledgers, unioning safeguards so cleanup stays possible."""
+        """Fail closed on two persisted ledgers, quarantining disputed ownership while unioning safeguards."""
         logger.error(
             "Ambiguous persisted risk state: both current and legacy contexts exist in %s; latching kill switch.",
             self._state_path,
@@ -340,31 +344,86 @@ class RiskManager:
             other_pnl = float(other.get("realized_pnl_usd", 0.0))
             if other_pnl < self._realized_pnl_usd:
                 self._realized_pnl_usd = other_pnl
+        except Exception as exc:
+            logger.error("Failed to parse legacy realized_pnl_usd during conflict merge: %s", exc)
+
+        try:
             for key, info in dict(other.get("unresolved_orders") or {}).items():
                 self._unresolved_orders.setdefault(key, info)
+        except Exception as exc:
+            logger.error("Failed to merge legacy unresolved_orders during conflict merge: %s", exc)
+
+        try:
             for key, info in dict(other.get("active_order_identities") or {}).items():
                 self._active_order_identities.setdefault(key, info)
-            for sym in other.get("owned_position_symbols") or []:
-                if sym:
-                    self._owned_position_symbols.add(str(sym).upper())
+        except Exception as exc:
+            logger.error("Failed to merge legacy active_order_identities during conflict merge: %s", exc)
+
+        try:
+            cur_qtys = dict(self._owned_position_qtys)
+            other_qtys: dict[str, int] = {}
             for sym, q in dict(other.get("owned_position_qtys") or {}).items():
-                if sym and int(q) > 0:
-                    key = str(sym).upper()
-                    self._owned_position_qtys[key] = max(self._owned_position_qtys.get(key, 0), int(q))
+                if sym:
+                    q_int = int(q)
+                    if q_int > 0:
+                        other_qtys[str(sym).upper()] = q_int
+            all_owned_syms = (
+                set(self._owned_position_symbols)
+                | set(cur_qtys.keys())
+                | {str(s).upper() for s in (other.get("owned_position_symbols") or []) if s}
+                | set(other_qtys.keys())
+            )
+            for sym in all_owned_syms:
+                q_cur = cur_qtys.get(sym, 0)
+                q_other = other_qtys.get(sym, 0)
+                agreed = min(q_cur, q_other)
+                if q_cur != q_other:
+                    logger.warning(
+                        "Quarantining disputed ownership for %s (current_qty=%d, legacy_qty=%d -> agreed=%d).",
+                        sym,
+                        q_cur,
+                        q_other,
+                        agreed,
+                    )
+                if agreed > 0:
+                    self._owned_position_symbols.add(sym)
+                    self._owned_position_qtys[sym] = agreed
+                else:
+                    self._owned_position_symbols.discard(sym)
+                    self._owned_position_qtys.pop(sym, None)
+                    self._owned_position_entry_prices.pop(sym, None)
+                    self._owned_position_directions.pop(sym, None)
+        except Exception as exc:
+            logger.error("Failed to reconcile legacy ownership quantities during conflict merge: %s", exc)
+
+        try:
             for sym, px in dict(other.get("owned_position_entry_prices") or {}).items():
                 if sym and float(px) > 0.0:
-                    self._owned_position_entry_prices.setdefault(str(sym).upper(), float(px))
+                    sym_u = str(sym).upper()
+                    if sym_u in self._owned_position_qtys:
+                        self._owned_position_entry_prices.setdefault(sym_u, float(px))
+        except Exception as exc:
+            logger.error("Failed to merge legacy owned_position_entry_prices: %s", exc)
+
+        try:
             for sym, d in dict(other.get("owned_position_directions") or {}).items():
                 if sym:
-                    self._owned_position_directions.setdefault(str(sym).upper(), 1 if int(d) >= 0 else -1)
+                    sym_u = str(sym).upper()
+                    if sym_u in self._owned_position_qtys:
+                        self._owned_position_directions.setdefault(sym_u, 1 if int(d) >= 0 else -1)
+        except Exception as exc:
+            logger.error("Failed to merge legacy owned_position_directions: %s", exc)
+
+        try:
             for sym, ts in dict(other.get("position_entry_times") or {}).items():
                 self._position_entry_times.setdefault(sym, ts)
-            if bool(other.get("accounting_incomplete", False)):
-                self._accounting_incomplete = True
-            if not bool(other.get("flattened_today", False)):
-                self._flattened_today = False
         except Exception as exc:
-            logger.error("Failed to fully merge legacy risk state: %s", exc)
+            logger.error("Failed to merge legacy position_entry_times: %s", exc)
+
+        if bool(other.get("accounting_incomplete", False)):
+            self._accounting_incomplete = True
+        if not bool(other.get("flattened_today", False)):
+            self._flattened_today = False
 
     def _load_state(self) -> None:
         assert self._state_path is not None
@@ -397,10 +456,13 @@ class RiskManager:
                             self._state_context,
                         )
                         ctx_data = legacy_data
-                        self._legacy_handled_key = self._legacy_state_context
+                        self._mirror_legacy_key = self._legacy_state_context
                     elif legacy_data is not None:
-                        extra_raw = legacy_data
-                        self._legacy_handled_key = self._legacy_state_context
+                        if legacy_data.get("mirrored_to") == self._state_context:
+                            self._mirror_legacy_key = self._legacy_state_context
+                        else:
+                            extra_raw = legacy_data
+                            self._mirror_legacy_key = None
                     raw = ctx_data
                 else:
                     saved_context = raw.get("state_context") if isinstance(raw, dict) else None
@@ -1540,17 +1602,21 @@ class RiskManager:
                 broker_order_ids=broker_order_ids,
                 clear_intent_key=clear_intent_key,
             )
+        same_session = (self._session_date is None) or (ts_et.date() == self._session_date)
         if pos.basis_known:
             realized = (exit_price - pos.entry_price) * filled_qty * 100.0 * pos.direction
-            self._realized_pnl_usd += realized
+            if same_session:
+                self._realized_pnl_usd += realized
         else:
             realized = 0.0
-            self._accounting_incomplete = True
+            if same_session:
+                self._accounting_incomplete = True
             logger.warning(
-                "Partial exit %s x%d @ %.2f lacked cost basis; reducing exposure without booking realized PnL.",
+                "Partial exit %s x%d @ %.2f lacked cost basis; reducing exposure without booking realized PnL (same_session=%s).",
                 symbol,
                 filled_qty,
                 exit_price,
+                same_session,
             )
         pos.qty -= filled_qty
         self._owned_position_qtys[symbol.upper()] = pos.qty
@@ -1599,17 +1665,21 @@ class RiskManager:
         if broker_order_ids:
             self._mark_order_key_processed(None, broker_order_ids)
 
+        same_session = (self._session_date is None) or (ts_et.date() == self._session_date)
         if pos.basis_known:
             realized = (exit_price - pos.entry_price) * pos.qty * 100.0 * pos.direction
-            self._realized_pnl_usd += realized
+            if same_session:
+                self._realized_pnl_usd += realized
         else:
             realized = 0.0
-            self._accounting_incomplete = True
+            if same_session:
+                self._accounting_incomplete = True
             logger.warning(
-                "Closed position %s x%d @ %.2f lacked cost basis; clearing exposure without booking realized PnL.",
+                "Closed position %s x%d @ %.2f lacked cost basis; clearing exposure without booking realized PnL (same_session=%s).",
                 symbol,
                 pos.qty,
                 exit_price,
+                same_session,
             )
 
         if is_stop_out and self.risk_config.cooldown_after_stopout_seconds > 0:

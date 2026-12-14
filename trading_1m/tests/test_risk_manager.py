@@ -901,7 +901,11 @@ def test_degraded_retention_atomic_intent_retirement_and_legacy_context_handoff(
         is_stop_out=False,
         clear_intent_key="t1m-x",
     )
-    assert RiskManager(RiskConfig(state_file=str(intent_path)), SessionConfig()).active_order_identities == {}
+    reloaded_i = RiskManager(RiskConfig(state_file=str(intent_path)), SessionConfig())
+    assert reloaded_i.active_order_identities == {}
+    assert reloaded_i.realized_pnl_usd == pytest.approx(50.0)
+    assert reloaded_i.is_owned_position(sym) is False
+    assert reloaded_i.owned_position_qty(sym) == 0
 
     # 3. Legacy prefix-scoped snapshot migrates; conflicting snapshots fail closed with safeguards unioned
     cur = "paper:SPY:abc"
@@ -932,19 +936,35 @@ def test_degraded_retention_atomic_intent_retirement_and_legacy_context_handoff(
     assert "k1" in rm_h.unresolved_orders
     rm_h.trigger_kill_switch("persist migrated ledger")
     saved = json.loads(one_path.read_text(encoding="utf-8"))
-    assert cur in saved["contexts"] and legacy not in saved["contexts"]
+    assert cur in saved["contexts"]
+    assert saved["contexts"][legacy]["mirrored_to"] == cur
+    # Reloading again with rollback mirror present must NOT trigger a conflict
+    rm_h_again = RiskManager(
+        RiskConfig(state_file=str(one_path)), SessionConfig(), state_context=cur, legacy_state_context=legacy
+    )
+    assert rm_h_again.kill_switch_reason == "persist migrated ledger"
 
+    # Conflicting ledgers: quarantine disputed ownership (min agreed qty), parse fields independently,
+    # and preserve legacy ledger intact on disk
+    sym2 = "SPY260511P00495000"
     both_path = tmp_path / "handoff_both.json"
     both_path.write_text(
         json.dumps(
             {
                 "version": 2,
                 "contexts": {
-                    cur: {"session_date": "2026-05-11", "realized_pnl_usd": -10.0},
+                    cur: {
+                        "session_date": "2026-05-11",
+                        "realized_pnl_usd": -10.0,
+                        "owned_position_symbols": [sym],
+                        "owned_position_qtys": {sym: 1},
+                    },
                     legacy: {
                         "session_date": "2026-05-11",
-                        "realized_pnl_usd": -50.0,
+                        "realized_pnl_usd": "corrupt-pnl",
                         "unresolved_orders": {"k2": {"symbol": sym, "side": "buy", "qty": 1}},
+                        "owned_position_symbols": [sym, sym2],
+                        "owned_position_qtys": {sym: 2, sym2: 2},
                     },
                 },
             }
@@ -956,4 +976,10 @@ def test_degraded_retention_atomic_intent_retirement_and_legacy_context_handoff(
     )
     assert rm_b.kill_switch_active is True
     assert "k2" in rm_b.unresolved_orders
-    assert rm_b.realized_pnl_usd == pytest.approx(-50.0)
+    assert rm_b.owned_position_qty(sym) == 1
+    assert rm_b.is_owned_position(sym2) is False
+    assert rm_b.owned_position_qty(sym2) == 0
+    rm_b.record_api_error("preserve_legacy_check")
+    saved_both = json.loads(both_path.read_text(encoding="utf-8"))
+    assert legacy in saved_both["contexts"]
+    assert saved_both["contexts"][legacy]["realized_pnl_usd"] == "corrupt-pnl"
