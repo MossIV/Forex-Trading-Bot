@@ -1522,43 +1522,59 @@ class OptionsExecutor:
                 return False
             return True
 
+        if not _can_submit_now():
+            return ExecutionResult(
+                success=False,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=target_qty,
+                filled_qty=0,
+                avg_fill_price=None,
+                order_id=None,
+                status="aborted_before_submit",
+                attempts=0,
+                reason="Initial pre-submit eligibility check returned False.",
+                unresolved=False,
+                position_entry_price=position_entry_price,
+                position_direction=position_direction,
+            )
+
         shared_entry = not self.config.broker.exclusive_target_control and not is_exit
-        if _can_submit_now():
-            intent_persisted = False
-            if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
-                try:
-                    intent_persisted = bool(
-                        self.risk_manager.record_order_intent(
-                            client_order_id,
-                            symbol=symbol,
-                            side=side.value,
-                            qty=target_qty,
-                            client_order_id=client_order_id,
-                            client_order_ids=[client_order_id],
-                            is_stop_out=is_stop_out,
-                            entry_price=position_entry_price,
-                            direction=position_direction,
-                            is_exit=is_exit,
-                        )
+        intent_persisted = False
+        if self.risk_manager is not None and hasattr(self.risk_manager, "record_order_intent"):
+            try:
+                intent_persisted = bool(
+                    self.risk_manager.record_order_intent(
+                        client_order_id,
+                        symbol=symbol,
+                        side=side.value,
+                        qty=target_qty,
+                        client_order_id=client_order_id,
+                        client_order_ids=[client_order_id],
+                        is_stop_out=is_stop_out,
+                        entry_price=position_entry_price,
+                        direction=position_direction,
+                        is_exit=is_exit,
                     )
-                except Exception as exc:
-                    logger.error("Failed to persist write-ahead order intent %s: %s", client_order_id, exc)
-            if shared_entry and not intent_persisted:
-                return ExecutionResult(
-                    success=False,
-                    symbol=symbol,
-                    side=side.value,
-                    requested_qty=target_qty,
-                    filled_qty=0,
-                    avg_fill_price=None,
-                    order_id=None,
-                    status="intent_persist_failed",
-                    attempts=0,
-                    reason="Shared-mode entry requires durable state persistence (RISK_STATE_FILE) before dispatch.",
-                    unresolved=False,
-                    position_entry_price=position_entry_price,
-                    position_direction=position_direction,
                 )
+            except Exception as exc:
+                logger.error("Failed to persist write-ahead order intent %s: %s", client_order_id, exc)
+        if shared_entry and not intent_persisted:
+            return ExecutionResult(
+                success=False,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=target_qty,
+                filled_qty=0,
+                avg_fill_price=None,
+                order_id=None,
+                status="intent_persist_failed",
+                attempts=0,
+                reason="Shared-mode entry requires durable state persistence (RISK_STATE_FILE) before dispatch.",
+                unresolved=False,
+                position_entry_price=position_entry_price,
+                position_direction=position_direction,
+            )
 
         order: Any = None
         try:

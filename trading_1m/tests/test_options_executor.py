@@ -1761,3 +1761,22 @@ async def test_shared_mode_entry_requires_durable_intent_and_filled_intent_is_re
         clear_intent_key=res.client_order_id,
     )
     assert rm_on.active_order_identities == {}
+
+    # 3. Initial False from can_submit aborts immediately without skipping intent write or dispatching later
+    tr_flip = _FakeTradingClient([])
+    ex_flip = OptionsExecutor(
+        bot_config,
+        trading_client=tr_flip,
+        option_data_client=_FakeOptionDataClient({sym: _make_quote(2.00, 2.04)}),
+        risk_manager=rm_on,
+    )
+    checks = [False, True, True]
+    res_flip = await ex_flip.execute_limit_order(
+        symbol=sym,
+        qty=1,
+        side=OrderSide.BUY,
+        is_exit=False,
+        can_submit=lambda: checks.pop(0) if checks else True,
+    )
+    assert res_flip.status == "aborted_before_submit"
+    assert tr_flip.submitted_orders == []
