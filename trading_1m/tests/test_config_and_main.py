@@ -2398,9 +2398,23 @@ async def test_pr_review_round_7_unknown_basis_reconcile_and_startup_replay_erro
             basis_known=False,
         )
     )
+    rm.register_unresolved_order(
+        "k-unk",
+        symbol=sym,
+        side="sell",
+        qty=1,
+        order_id="o-unk",
+        is_exit=True,
+    )
+    positions_checked: list[bool] = []
+
+    def _positions_after_settlement():
+        positions_checked.append((sym not in rm.open_positions) and ("k-unk" not in rm.unresolved_orders))
+        return []
+
     ex = OptionsExecutor(
         bot_config,
-        trading_client=SimpleNamespace(get_all_positions=lambda: []),  # type: ignore[arg-type]
+        trading_client=SimpleNamespace(get_all_positions=_positions_after_settlement),  # type: ignore[arg-type]
         option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
         risk_manager=rm,
     )
@@ -2433,10 +2447,68 @@ async def test_pr_review_round_7_unknown_basis_reconcile_and_startup_replay_erro
         clock=lambda: make_et_dt(2026, 5, 11, 10, 10),
     )
     assert await bot.reconcile_broker_positions() is True
+    assert positions_checked == [True]
     assert rm.realized_pnl_usd == 0.0
     assert sym not in rm.open_positions
     assert rm.has_unknown_pnl is True
     assert rm.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 11), 1.00)[0] is False
+
+    # 1b. Prior-session unknown-basis exit settles exposure and retires unresolved key without blocking today's entries
+    rm_prev = RiskManager(RiskConfig(state_file=str(tmp_path / "unk_prev.json")), bot_config.session)
+    rm_prev.reset_session(date(2026, 5, 11))
+    rm_prev.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=0.0,
+            entry_time=make_et_dt(2026, 5, 10, 15, 0),
+            basis_known=False,
+        )
+    )
+    rm_prev.reset_session(date(2026, 5, 11))
+    rm_prev.register_unresolved_order("k-prev", symbol=sym, side="sell", qty=1, order_id="o-prev", is_exit=True)
+    ex_prev = OptionsExecutor(
+        bot_config,
+        trading_client=SimpleNamespace(get_all_positions=lambda: []),  # type: ignore[arg-type]
+        option_data_client=SimpleNamespace(),  # type: ignore[arg-type]
+        risk_manager=rm_prev,
+    )
+
+    async def _fake_prev_reconcile(*, now_et=None):
+        return [
+            (
+                "k-prev",
+                ExecutionResult(
+                    success=True,
+                    symbol=sym,
+                    side="sell",
+                    requested_qty=1,
+                    filled_qty=1,
+                    avg_fill_price=2.40,
+                    order_id="o-prev",
+                    status="filled",
+                    attempts=1,
+                    filled_at=make_et_dt(2026, 5, 10, 15, 30),
+                ),
+                {"entry_price": None, "direction": 1, "is_exit": True},
+            )
+        ]
+
+    ex_prev.reconcile_unresolved_orders = _fake_prev_reconcile  # type: ignore[method-assign]
+    bot_prev = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_prev,
+        executor=ex_prev,
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 10),
+    )
+    assert await bot_prev.reconcile_broker_positions() is True
+    assert sym not in rm_prev.open_positions
+    assert "k-prev" not in rm_prev.unresolved_orders
+    assert rm_prev.has_unknown_pnl is False
+    assert rm_prev.check_entry_allowed(make_et_dt(2026, 5, 11, 10, 11), 1.00)[0] is True
 
     # 2. A TypeError raised during startup replay propagates instead of being retried on an emptied buffer
     rm_err = RiskManager(bot_config.risk, bot_config.session)

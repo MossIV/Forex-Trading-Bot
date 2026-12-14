@@ -512,19 +512,24 @@ class TradingBot:
                             qty_already_applied=bool(info.get("qty_already_applied", False)),
                         )
                     else:
+                        exit_dt = to_et(res.filled_at or ts_et)
+                        same_session = (
+                            self.risk_manager.session_date is None
+                            or exit_dt.date() == self.risk_manager.session_date
+                        )
                         logger.warning(
-                            "Reconciled %s %s x%d has no persisted entry basis; clearing without PnL.",
+                            "Reconciled %s %s x%d has no persisted entry basis; clearing without PnL (same_session=%s).",
                             res.side.upper(),
                             res.symbol,
                             res.filled_qty,
+                            same_session,
                         )
-                        if hasattr(self.risk_manager, "mark_accounting_incomplete"):
+                        if same_session and hasattr(self.risk_manager, "mark_accounting_incomplete"):
                             self.risk_manager.mark_accounting_incomplete(
                                 f"Reconciled exit fill for {res.symbol} lacked entry basis"
                             )
                         if not bool(info.get("qty_already_applied", False)):
                             if tracked is not None:
-                                exit_dt = res.filled_at or ts_et
                                 if res.filled_qty >= tracked.qty:
                                     self.risk_manager.record_position_closed(
                                         res.symbol,
