@@ -167,16 +167,41 @@ class MarketDataStream:
         self._buffered_max_minute = None
         self._buffering = True
 
-    def _is_market_active(self, now_et: datetime) -> bool:
+    def _is_within_session(
+        self,
+        ts_et: datetime,
+        open_t: time,
+        close_t: time,
+        *,
+        lead_minutes: int = 0,
+    ) -> bool:
+        t = ts_et.timetz().replace(tzinfo=None)
+        if self.config.session.include_extended_hours:
+            open_eff = time(4, 0)
+            close_eff = time(20, 0)
+        else:
+            open_eff = open_t
+            close_eff = close_t
+        if lead_minutes > 0:
+            day = ts_et.date()
+            open_eff = max(
+                datetime.combine(day, time(0, 0)),
+                datetime.combine(day, open_eff) - timedelta(minutes=lead_minutes),
+            ).time()
+        return open_eff <= t < close_eff
+
+    def _is_market_active(self, now_et: datetime, *, lead_minutes: int = 0) -> bool:
         ts_et = to_et(now_et)
         if ts_et.weekday() >= 5:
             return False
-        t = ts_et.timetz().replace(tzinfo=None)
-        if self.config.session.include_extended_hours:
-            return time(4, 0) <= t < time(20, 0)
-        return self.config.session.market_open <= t < self.config.session.market_close
+        return self._is_within_session(
+            ts_et,
+            self.config.session.market_open,
+            self.config.session.market_close,
+            lead_minutes=lead_minutes,
+        )
 
-    async def _is_market_active_async(self, now_et: datetime) -> bool:
+    async def _is_market_active_async(self, now_et: datetime, *, lead_minutes: int = 0) -> bool:
         ts_et = to_et(now_et)
         if ts_et.weekday() >= 5:
             return False
@@ -189,13 +214,23 @@ class MarketDataStream:
                     return False
                 if isinstance(res, tuple) and len(res) == 2:
                     cal_open, cal_close = res
-                    t = ts_et.timetz().replace(tzinfo=None)
-                    if self.config.session.include_extended_hours:
-                        return time(4, 0) <= t < time(20, 0)
-                    return cal_open <= t < cal_close
+                    return self._is_within_session(
+                        ts_et,
+                        cal_open,
+                        cal_close,
+                        lead_minutes=lead_minutes,
+                    )
             except Exception as exc:
                 logger.debug("Session schedule check failed during inactivity guard: %s", exc)
-        return self._is_market_active(ts_et)
+        return self._is_market_active(ts_et, lead_minutes=lead_minutes)
+
+    async def _is_market_active_or_pre_open_async(
+        self,
+        now_et: datetime,
+        *,
+        lead_minutes: int = 2,
+    ) -> bool:
+        return await self._is_market_active_async(now_et, lead_minutes=lead_minutes)
 
     @property
     def bars(self) -> list[BarData]:
@@ -503,20 +538,26 @@ class MarketDataStream:
             return False
 
         if is_data_timeout and not await self._is_market_active_async(self._clock()):
-            delay = self.compute_backoff_delay(1)
+            poll_secs = self.config.reconnect.closed_market_poll_seconds
             logger.info(
-                "%s occurred while market is closed; resetting stream without counting fatal failure (backoff %.2fs).",
+                "%s occurred while market is closed; pausing reconnects until next market session (poll=%.0fs).",
                 reason,
-                delay,
+                poll_secs,
             )
-            try:
-                await asyncio.wait_for(shutdown_event.wait(), timeout=delay)
-                return False
-            except asyncio.TimeoutError:
-                if not shutdown_event.is_set():
-                    self._needs_gap_recovery = True
-                    return True
-                return False
+            while not shutdown_event.is_set():
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=poll_secs)
+                    return False
+                except asyncio.TimeoutError:
+                    if shutdown_event.is_set():
+                        return False
+                    if await self._is_market_active_or_pre_open_async(self._clock()):
+                        logger.info(
+                            "Market session approaching/open; resuming StockDataStream connection."
+                        )
+                        self._needs_gap_recovery = True
+                        return True
+            return False
 
         rc = self.config.reconnect
         self._consecutive_failures += 1

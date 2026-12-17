@@ -339,6 +339,7 @@ async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config, 
     bot_config.reconnect.max_consecutive_failures = 2
     bot_config.reconnect.initial_delay_seconds = 0.005
     bot_config.reconnect.jitter_fraction = 0.0
+    bot_config.reconnect.closed_market_poll_seconds = 0.01
 
     class _BaseStubStream(ManagedStockDataStream):
         async def _start_ws(self) -> None:
@@ -347,19 +348,20 @@ async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config, 
         async def _send_subscribe_msg(self) -> None:
             return None
 
-    # Evening closed market (20:30 ET on weekday) -> production ManagedStockDataStream._consume classifies True from StockDataStream._consume
+    # Evening closed market (20:30 ET) pauses reconnects without churn until 09:28 ET pre-open
     stale_count = 0
     fatal_closed: list[str] = []
     shutdown_closed = asyncio.Event()
+    closed_clock = [make_et_dt(2026, 5, 11, 20, 30)]
 
     async def _closed_consume(self, _run=None) -> bool:
         nonlocal stale_count
         stale_count += 1
-        if stale_count >= 4:
-            shutdown_closed.set()
-            self.stop()
-            return False
-        return True
+        if stale_count == 1:
+            return True
+        shutdown_closed.set()
+        self.stop()
+        return False
 
     monkeypatch.setattr(StockDataStream, "_consume", _closed_consume)
     stream_closed = MarketDataStream(
@@ -373,10 +375,18 @@ async def test_closed_market_data_timeout_does_not_trip_kill_switch(bot_config, 
             data_timeout=cfg.reconnect.data_timeout_seconds,
             auth_timeout_seconds=cfg.reconnect.auth_timeout_seconds,
         ),
-        clock=lambda: make_et_dt(2026, 5, 11, 20, 30),
+        clock=lambda: closed_clock[0],
     )
-    await stream_closed.run(shutdown_closed)
-    assert stale_count == 4
+    run_task = asyncio.create_task(stream_closed.run(shutdown_closed))
+    await asyncio.sleep(0.05)
+    # Still at 20:30 ET -> paused on the first disconnect with zero reconnect churn
+    assert stale_count == 1
+    assert stream_closed.consecutive_failures == 0
+    assert fatal_closed == []
+    # Advance to 09:28 ET next morning -> stream resumes automatically
+    closed_clock[0] = make_et_dt(2026, 5, 12, 9, 28)
+    await asyncio.wait_for(run_task, timeout=2.0)
+    assert stale_count == 2
     assert stream_closed.consecutive_failures == 0
     assert fatal_closed == []
 
@@ -430,12 +440,14 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
     with pytest.raises((asyncio.TimeoutError, TimeoutError)):
         await managed._connect()
 
-    # 2. Weekday market holiday (calendar returning None) does not count toward fatal inactivity limit
+    # 2. Weekday market holiday (calendar returning None) pauses reconnects without counting fatal inactivity
     bot_config.reconnect.max_consecutive_failures = 2
     bot_config.reconnect.initial_delay_seconds = 0.01
     bot_config.reconnect.jitter_fraction = 0.0
+    bot_config.reconnect.closed_market_poll_seconds = 0.01
     fatal_hol: list[str] = []
     holiday_polls = 0
+    holiday_paused = asyncio.Event()
 
     class _HolidayStream:
         def __init__(self) -> None:
@@ -459,16 +471,12 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
 
         async def _run_forever(self) -> None:
             nonlocal holiday_polls
-            shutdown_hol.set() if holiday_polls >= 3 else None
-            while not self._stopping:
-                holiday_polls += 1
-                if holiday_polls >= 3:
-                    shutdown_hol.set()
-                    return
-                assert self._handler is not None
-                if not await self._handler("stale holiday feed", is_data_timeout=True):
-                    self.stop()
-                    return
+            holiday_polls += 1
+            assert self._handler is not None
+            holiday_paused.set()
+            if not await self._handler("stale holiday feed", is_data_timeout=True):
+                self.stop()
+                return
 
     shutdown_hol = asyncio.Event()
     stream_hol = MarketDataStream(
@@ -479,8 +487,12 @@ async def test_connect_greeting_timeout_holiday_calendar_and_reconnect_gap_recov
         clock=lambda: make_et_dt(2026, 5, 25, 10, 0),  # Monday holiday at 10:00 ET
         session_schedule_provider=lambda _d: None,
     )
-    await stream_hol.run(shutdown_hol)
-    assert holiday_polls >= 3
+    hol_task = asyncio.create_task(stream_hol.run(shutdown_hol))
+    await asyncio.wait_for(holiday_paused.wait(), timeout=2.0)
+    await asyncio.sleep(0.04)
+    assert holiday_polls == 1
+    shutdown_hol.set()
+    await asyncio.wait_for(hol_task, timeout=2.0)
     assert stream_hol.consecutive_failures == 0
     assert fatal_hol == []
 

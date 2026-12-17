@@ -197,6 +197,7 @@ class ReconnectConfig(_FiniteBaseModel):
     max_consecutive_failures: int = Field(default=10, ge=1)
     data_timeout_seconds: float | None = Field(default=90.0, gt=0.0)
     auth_timeout_seconds: float = Field(default=15.0, gt=0.0)
+    closed_market_poll_seconds: float = Field(default=60.0, gt=0.0)
 
     @model_validator(mode="after")
     def _validate_delays(self) -> ReconnectConfig:
