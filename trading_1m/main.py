@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import json
 import logging
+import os
 import re
 import signal
 import sys
@@ -24,9 +26,11 @@ from alpaca.trading.enums import OrderSide
 # Support running both as `python -m trading_1m.main` and `python main.py` inside trading_1m/.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from trading_1m.alerts import AlertManager, format_daily_summary
     from trading_1m.config import BotConfig, DataFeedChoice, LoggingConfig, load_config
     from trading_1m.data_stream import MarketDataStream
     from trading_1m.indicators import SessionIndicatorEngine, build_tod_volume_profile
+    from trading_1m.journal import TradeJournal
     from trading_1m.models import (
         ET_TZ,
         BarData,
@@ -45,9 +49,11 @@ if __package__ in (None, ""):
     from trading_1m.risk_manager import RiskManager, build_state_context
     from trading_1m.strategy import BaseStrategy, VwapReclaimRejectionStrategy
 else:
+    from .alerts import AlertManager, format_daily_summary
     from .config import BotConfig, DataFeedChoice, LoggingConfig, load_config
     from .data_stream import MarketDataStream
     from .indicators import SessionIndicatorEngine, build_tod_volume_profile
+    from .journal import TradeJournal
     from .models import (
         ET_TZ,
         BarData,
@@ -69,6 +75,22 @@ else:
 logger = logging.getLogger("trading_1m")
 
 _OCC_SIDE_RE = re.compile(r"^[A-Z]{1,6}\d{6}([CP])\d{8}$")
+
+
+def write_health_heartbeat(path: str | Path | None, payload: dict[str, Any]) -> bool:
+    """Atomically write watchdog health snapshot JSON without ever raising."""
+    if not path:
+        return False
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+        return True
+    except Exception as exc:
+        logger.debug("Failed to write health heartbeat %s: %s", path, exc)
+        return False
 
 
 def setup_logging(cfg: LoggingConfig) -> logging.Logger:
@@ -115,6 +137,8 @@ class TradingBot:
         data_stream: MarketDataStream | None = None,
         stock_data_client: StockHistoricalDataClient | None = None,
         clock: Callable[[], datetime] | None = None,
+        journal: TradeJournal | None = None,
+        alerts: AlertManager | None = None,
     ) -> None:
         self.config = config
         self.dry_run = dry_run
@@ -190,6 +214,15 @@ class TradingBot:
         self._schedule_cache: dict[date, tuple[time, time] | None] = {}
         self._last_seed_failed: bool = False
         self._startup_ready: bool = True
+        self.journal = journal if journal is not None else TradeJournal(
+            None if dry_run else config.journal_db_path
+        )
+        self.alerts = alerts if alerts is not None else AlertManager(config.alert)
+        self._entry_telemetry: dict[str, dict[str, Any]] = {}
+        self._last_entry_context: dict[str, Any] = {}
+        self._kill_switch_alerted: bool = False
+        self._persistence_alerted: bool = False
+        self._daily_summary_sent_date: date | None = None
 
     async def _ensure_session_schedule(self, session_date: date) -> tuple[time, time] | None | str:
         """Fetch broker calendar for session_date and sync RiskManager cutoff/flatten times."""
@@ -831,6 +864,59 @@ class TradingBot:
                 marks[sym] = quote.mid_price
         return marks
 
+    def _update_position_telemetry(self, position: ManagedPosition) -> None:
+        meta = self._entry_telemetry.get(position.symbol)
+        if meta is None:
+            return
+        pnl_pct = position.unrealized_pnl_pct
+        meta["mfe_pct"] = max(float(meta.get("mfe_pct", pnl_pct)), pnl_pct)
+        meta["mae_pct"] = min(float(meta.get("mae_pct", pnl_pct)), pnl_pct)
+
+    def _emit_watchdog_telemetry(self, ts_et: datetime) -> None:
+        last_bar = self.indicators.last_minute
+        write_health_heartbeat(
+            self.config.health_file_path,
+            {
+                "pid": os.getpid(),
+                "ts_et": ts_et.isoformat(),
+                "last_bar_et": last_bar.isoformat() if last_bar is not None else None,
+                "open_positions_count": len(self.risk_manager.open_positions),
+                "daily_pnl_usd": round(self.risk_manager.daily_pnl_usd, 2),
+                "kill_switch_active": self.risk_manager.kill_switch_active,
+                "history_degraded": bool(getattr(self.data_stream, "history_degraded", False)),
+                "persistence_degraded": bool(getattr(self.risk_manager, "persistence_degraded", False)),
+            },
+        )
+        if self.risk_manager.kill_switch_active and not self._kill_switch_alerted:
+            self._kill_switch_alerted = True
+            self.alerts.emit(
+                "kill_switch",
+                "CRITICAL",
+                f"Kill switch activated: {self.risk_manager.kill_switch_reason}",
+                now_et=ts_et,
+            )
+        if getattr(self.risk_manager, "persistence_degraded", False) and not self._persistence_alerted:
+            self._persistence_alerted = True
+            self.alerts.emit(
+                "persistence_degraded",
+                "ERROR",
+                "Risk state persistence degraded; inspect disk state.",
+                now_et=ts_et,
+            )
+        if ts_et.timetz().replace(tzinfo=None) >= time(15, 35) and self._daily_summary_sent_date != ts_et.date():
+            self._daily_summary_sent_date = ts_et.date()
+            self.alerts.emit(
+                "daily_summary",
+                "INFO",
+                format_daily_summary(
+                    ts_et.date(),
+                    realized_pnl_usd=self.risk_manager.realized_pnl_usd,
+                    open_positions_count=len(self.risk_manager.open_positions),
+                    kill_switch_active=self.risk_manager.kill_switch_active,
+                ),
+                now_et=ts_et,
+            )
+
     async def _handle_exit(
         self,
         position: ManagedPosition,
@@ -880,6 +966,12 @@ class TradingBot:
             is_exit=True,
         )
         if res.unresolved:
+            self.alerts.emit(
+                "unresolved_order",
+                "ERROR",
+                f"EXIT order unresolved for {position.symbol} ({res.status}): {res.reason}",
+                now_et=exit_time,
+            )
             logger.error(
                 "EXIT order unresolved for %s (status=%s): %s. Awaiting broker reconciliation.",
                 position.symbol,
@@ -913,12 +1005,39 @@ class TradingBot:
             fill_price = res.avg_fill_price
             actual_exit_time = res.filled_at or exit_time
             if res.filled_qty >= position.qty:
+                meta = self._entry_telemetry.pop(position.symbol, {})
                 realized = self.risk_manager.record_position_closed(
                     position.symbol,
                     exit_price=fill_price,
                     exit_time=actual_exit_time,
                     is_stop_out=is_stop_out,
                     clear_intent_key=res.client_order_id,
+                )
+                self.journal.record_trade(
+                    symbol=position.symbol,
+                    underlying=position.underlying_symbol,
+                    contract_type=position.contract_type.value,
+                    qty=res.filled_qty,
+                    entry_time_et=position.entry_time,
+                    exit_time_et=actual_exit_time,
+                    expected_mid=meta.get("expected_mid"),
+                    fill_price=meta.get("fill_price", position.entry_price),
+                    exit_price=fill_price,
+                    realized_pnl_usd=realized,
+                    exit_reason=reason,
+                    mfe_pct=meta.get("mfe_pct"),
+                    mae_pct=meta.get("mae_pct"),
+                    delta=meta.get("delta"),
+                    iv=meta.get("iv"),
+                    dte=meta.get("dte"),
+                    rvol=meta.get("rvol"),
+                    vwap_dist_sigma=meta.get("vwap_dist_sigma"),
+                )
+                self.alerts.emit(
+                    "exit_fill",
+                    "INFO",
+                    f"EXIT {position.symbol} x{res.filled_qty} @ {fill_price:.2f} | pnl=${realized:.2f} | {reason}",
+                    now_et=actual_exit_time,
                 )
                 logger.info(
                     "EXIT FILLED %s x%d @ %.2f | pnl=$%.2f | reason=%s",
@@ -929,6 +1048,7 @@ class TradingBot:
                     reason,
                 )
             else:
+                meta = self._entry_telemetry.get(position.symbol, {})
                 realized = self.risk_manager.record_partial_exit(
                     position.symbol,
                     filled_qty=res.filled_qty,
@@ -936,6 +1056,32 @@ class TradingBot:
                     exit_time=actual_exit_time,
                     is_stop_out=is_stop_out,
                     clear_intent_key=res.client_order_id,
+                )
+                self.journal.record_trade(
+                    symbol=position.symbol,
+                    underlying=position.underlying_symbol,
+                    contract_type=position.contract_type.value,
+                    qty=res.filled_qty,
+                    entry_time_et=position.entry_time,
+                    exit_time_et=actual_exit_time,
+                    expected_mid=meta.get("expected_mid"),
+                    fill_price=meta.get("fill_price", position.entry_price),
+                    exit_price=fill_price,
+                    realized_pnl_usd=realized,
+                    exit_reason=f"partial:{reason}",
+                    mfe_pct=meta.get("mfe_pct"),
+                    mae_pct=meta.get("mae_pct"),
+                    delta=meta.get("delta"),
+                    iv=meta.get("iv"),
+                    dte=meta.get("dte"),
+                    rvol=meta.get("rvol"),
+                    vwap_dist_sigma=meta.get("vwap_dist_sigma"),
+                )
+                self.alerts.emit(
+                    "exit_fill",
+                    "INFO",
+                    f"PARTIAL EXIT {position.symbol} {res.filled_qty}/{res.requested_qty} @ {fill_price:.2f} | pnl=${realized:.2f}",
+                    now_et=actual_exit_time,
                 )
                 logger.warning(
                     "PARTIAL EXIT %s filled %d/%d @ %.2f | pnl=$%.2f | remaining=%d",
@@ -1142,6 +1288,23 @@ class TradingBot:
                 ),
                 clear_intent_key=res.client_order_id,
             )
+            self._entry_telemetry[candidate.symbol] = {
+                "expected_mid": quote.mid_price,
+                "fill_price": fill_price,
+                "delta": quote.delta,
+                "iv": quote.implied_volatility,
+                "dte": candidate.dte,
+                "rvol": self._last_entry_context.get("rvol"),
+                "vwap_dist_sigma": self._last_entry_context.get("vwap_dist_sigma"),
+                "mfe_pct": 0.0,
+                "mae_pct": 0.0,
+            }
+            self.alerts.emit(
+                "entry_fill",
+                "INFO",
+                f"BUY_{side_type.value} {candidate.symbol} x{res.filled_qty} @ {fill_price:.2f}",
+                now_et=fill_time,
+            )
             logger.info(
                 "ENTRY FILLED %s x%d/%d @ %.2f (status=%s) | %s",
                 candidate.symbol,
@@ -1152,6 +1315,12 @@ class TradingBot:
                 reason,
             )
         elif res.unresolved:
+            self.alerts.emit(
+                "unresolved_order",
+                "ERROR",
+                f"ENTRY order unresolved for {candidate.symbol} ({res.status}): {res.reason}",
+                now_et=to_et(self._clock()),
+            )
             logger.error(
                 "Entry order unresolved for %s (status=%s): %s",
                 candidate.symbol,
@@ -1226,6 +1395,7 @@ class TradingBot:
                 pos = self.risk_manager.open_positions.get(sym)
                 if pos is not None:
                     pos.update_mark(mid_px)
+                    self._update_position_telemetry(pos)
 
             # Evaluate daily-loss and strategy exits BEFORE any optional contract discovery.
             if self.risk_manager.open_positions and self.risk_manager.check_daily_loss_breached():
@@ -1292,6 +1462,28 @@ class TradingBot:
                 and len(self.risk_manager.open_positions) < self.config.risk.max_concurrent_positions
             ):
                 sig = self.strategy.evaluate(snapshot, None, now_et=now_et)
+                vwap_dist_sigma = (
+                    (bar.close - snapshot.vwap) / snapshot.vwap_std
+                    if snapshot.vwap_std > 0.0
+                    else 0.0
+                )
+                eff_rvol = sig.metadata.get("rvol", snapshot.rvol)
+                if sig.signal_type in (SignalType.BUY_CALL, SignalType.BUY_PUT):
+                    self.journal.record_signal(
+                        ts_et=bar.timestamp,
+                        symbol=bar.symbol,
+                        signal_type=sig.signal_type.value,
+                        reason=sig.reason,
+                        rvol=eff_rvol,
+                        vwap=snapshot.vwap,
+                        vwap_dist_sigma=vwap_dist_sigma,
+                        bar_close=bar.close,
+                        metadata=dict(sig.metadata),
+                    )
+                    self._last_entry_context = {
+                        "rvol": eff_rvol,
+                        "vwap_dist_sigma": vwap_dist_sigma,
+                    }
                 logger.debug(
                     "BAR %s close=%.2f vwap=%.2f rvol=%s signal=%s (%s)",
                     bar.timestamp.strftime("%H:%M"),
@@ -1326,12 +1518,14 @@ class TradingBot:
                     dry_run=self.dry_run,
                 )
                 if completed:
+                    self._emit_watchdog_telemetry(ts_et)
                     return
                 if not self.dry_run and (
                     self.risk_manager.has_unresolved_orders
                     or getattr(self.risk_manager, "has_active_order_identities", False)
                 ):
                     await self.reconcile_broker_positions(now_et=to_et(now_et or self._clock()))
+                self._emit_watchdog_telemetry(to_et(now_et or self._clock()))
                 return
             self._flatten_abort_event.clear()
             if not self.dry_run and (
@@ -1339,6 +1533,7 @@ class TradingBot:
                 or getattr(self.risk_manager, "has_active_order_identities", False)
             ):
                 await self.reconcile_broker_positions(now_et=ts_et)
+            self._emit_watchdog_telemetry(ts_et)
 
     async def position_monitor_tick(self, now_et: datetime | None = None) -> None:
         """Poll option marks outside _bar_lock and enforce sub-minute risk exits."""
@@ -1374,6 +1569,7 @@ class TradingBot:
                 pos = self.risk_manager.open_positions.get(sym)
                 if pos is not None:
                     pos.update_mark(mid_px)
+                    self._update_position_telemetry(pos)
 
             if self.risk_manager.check_daily_loss_breached():
                 for pos in list(self.risk_manager.open_positions.values()):
@@ -1509,6 +1705,7 @@ class TradingBot:
 
             watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
             monitor_task = asyncio.create_task(self._position_monitor_loop(event), name="position-monitor")
+            self.alerts.start()
 
             if hasattr(self.data_stream, "start_buffering"):
                 self.data_stream.start_buffering()
@@ -1682,6 +1879,8 @@ class TradingBot:
                 logger.info("SPY 1m bot shut down cleanly.")
             else:
                 logger.error("SPY 1m bot shut down with incomplete broker cleanup; unresolved state retained.")
+            await self.alerts.stop(drain_timeout=1.5)
+            self.journal.close()
 
         if stream_exc is not None:
             raise stream_exc
