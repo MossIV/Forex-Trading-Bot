@@ -230,3 +230,26 @@ def test_exit_triggers_for_option_sl_tp_time_and_vwap_invalidation() -> None:
         strategy.evaluate(snap, pos_fill_timer, now_et=entry_t + timedelta(minutes=1)).signal_type
         == SignalType.EXIT
     )
+
+
+def test_managed_position_high_water_mark_ratchets() -> None:
+    import pytest
+
+    entry_t = make_et_dt(2026, 5, 11, 10, 0)
+    pos = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t,
+    )
+    assert pos.high_water_mark_price == pytest.approx(2.00)
+    pos.update_mark(2.30)
+    assert pos.current_price == pytest.approx(2.30)
+    assert pos.high_water_mark_price == pytest.approx(2.30)
+    pos.update_mark(2.10)
+    assert pos.current_price == pytest.approx(2.10)
+    assert pos.high_water_mark_price == pytest.approx(2.30)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        pos.update_mark(-0.5)
