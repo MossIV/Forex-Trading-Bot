@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import time as time_mod
 
 import pytest
 
+from trading_1m.alerts import AlertManager, format_daily_summary
+from trading_1m.config import AlertConfig
 from trading_1m.journal import TradeJournal, compute_slippage
 from trading_1m.tests.conftest import make_et_dt
 
@@ -102,3 +106,70 @@ def test_trade_journal_write_failures_never_raise(tmp_path) -> None:
     slip_usd, slip_bps = compute_slippage(2.00, 1.98, 2, side="sell")
     assert slip_usd == pytest.approx(4.0)
     assert slip_bps == pytest.approx(100.0)
+
+
+@pytest.mark.asyncio
+async def test_alert_manager_nonblocking_severity_filter_and_rate_limit() -> None:
+    sent: list[tuple[str, dict, float]] = []
+
+    def _slow_sender(url: str, body: dict, timeout: float) -> None:
+        sent.append((url, body, timeout))
+
+    mgr = AlertManager(
+        AlertConfig(
+            webhook_url="https://example.invalid/webhook",
+            min_level="WARNING",
+            timeout_seconds=3.0,
+            rate_limit_seconds=60.0,
+            max_queue_size=2,
+        ),
+        sender=_slow_sender,
+    )
+    # INFO filtered out
+    assert mgr.emit("entry_fill", "INFO", "ignored info") is False
+    # WARNING queued without blocking
+    t0 = time_mod.perf_counter()
+    assert mgr.emit("kill_switch", "CRITICAL", "daily loss breached") is True
+    assert (time_mod.perf_counter() - t0) < 0.05
+    # Same category throttled within 60s
+    assert mgr.emit("kill_switch", "CRITICAL", "duplicate") is False
+    # Different category queued
+    assert mgr.emit("unresolved_order", "ERROR", "order timeout") is True
+
+    await mgr.stop(drain_timeout=1.0)
+    assert len(sent) == 2
+    assert sent[0][2] <= 3.0
+    assert sent[0][1]["category"] == "kill_switch"
+    assert sent[1][1]["category"] == "unresolved_order"
+
+
+@pytest.mark.asyncio
+async def test_alert_manager_bounded_queue_drops_without_blocking_and_enforces_timeout() -> None:
+    def _blocking_sender(_url: str, _body: dict, timeout: float) -> None:
+        assert timeout <= 3.0
+        time_mod.sleep(0.2)
+
+    mgr = AlertManager(
+        AlertConfig(
+            webhook_url="https://example.invalid/hook",
+            min_level="INFO",
+            timeout_seconds=0.1,
+            rate_limit_seconds=0.0,
+            max_queue_size=2,
+        ),
+        sender=_blocking_sender,
+    )
+    # Emit without starting worker -> 3rd item drops cleanly when queue full
+    assert mgr.emit("a", "INFO", "1") is True
+    assert mgr.emit("b", "INFO", "2") is True
+    assert mgr.emit("c", "INFO", "3") is False
+    assert mgr.dropped_count == 1
+    await mgr.stop(drain_timeout=0.5)
+
+    msg = format_daily_summary(
+        make_et_dt(2026, 5, 11, 15, 35).date(),
+        realized_pnl_usd=125.5,
+        open_positions_count=0,
+        kill_switch_active=False,
+    )
+    assert "2026-05-11" in msg and "$125.50" in msg

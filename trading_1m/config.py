@@ -257,6 +257,23 @@ class LoggingConfig(_FiniteBaseModel):
         return upper
 
 
+class AlertConfig(_FiniteBaseModel):
+    """Async webhook alerting configuration."""
+
+    webhook_url: str | None = Field(default=None)
+    min_level: Literal["INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO")
+    timeout_seconds: float = Field(default=3.0, gt=0.0, le=3.0)
+    rate_limit_seconds: float = Field(default=5.0, ge=0.0)
+    max_queue_size: int = Field(default=100, ge=1, le=10000)
+
+    @field_validator("min_level", mode="before")
+    @classmethod
+    def _normalize_min_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+
 class BotConfig(_FiniteBaseModel):
     """Top-level configuration bundle for the SPY 1m trading bot."""
 
@@ -268,6 +285,7 @@ class BotConfig(_FiniteBaseModel):
     risk: RiskConfig = Field(default_factory=RiskConfig)
     reconnect: ReconnectConfig = Field(default_factory=ReconnectConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    alert: AlertConfig = Field(default_factory=AlertConfig)
     watchdog_interval_seconds: float = Field(default=5.0, gt=0.0)
     position_monitor_interval_seconds: float = Field(default=2.0, gt=0.0)
     journal_db_path: str | None = Field(default=None)
@@ -496,6 +514,14 @@ def load_config(
     )
     journal_db_path = resolve_path(get_env("JOURNAL_DB_PATH"), Path("state") / "trades.db")
     health_file_path = resolve_path(get_env("HEALTH_FILE_PATH"), Path("state") / "health.json")
+    raw_webhook = get_env("ALERT_WEBHOOK_URL")
+    webhook_url = raw_webhook.strip() if raw_webhook and raw_webhook.strip() else None
+    alert_cfg = AlertConfig(
+        webhook_url=webhook_url,
+        min_level=opt_str("ALERT_MIN_LEVEL", "INFO"),  # type: ignore[arg-type]
+        timeout_seconds=min(3.0, opt_float("ALERT_TIMEOUT_SECONDS", 3.0)),
+        rate_limit_seconds=opt_float("ALERT_RATE_LIMIT_SECONDS", 5.0),
+    )
 
     return BotConfig(
         broker=broker,
@@ -506,6 +532,7 @@ def load_config(
         risk=risk,
         reconnect=reconnect,
         logging=logging_cfg,
+        alert=alert_cfg,
         watchdog_interval_seconds=opt_float("WATCHDOG_INTERVAL_SECONDS", 5.0),
         position_monitor_interval_seconds=opt_float("POSITION_MONITOR_INTERVAL_SECONDS", 2.0),
         journal_db_path=journal_db_path,
