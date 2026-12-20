@@ -185,6 +185,10 @@ def _build_synthetic_session(
 
 @pytest.mark.asyncio
 async def test_backtest_signal_parity_with_trading_bot(bot_config) -> None:
+    from pydantic import SecretStr
+
+    bot_config.broker.api_key_id = SecretStr("")
+    bot_config.broker.api_secret_key = SecretStr("")
     bot_config.risk.state_file = None
     bot_config.strategy.rvol_threshold = 1.5
     bot_config.strategy.min_bars_since_open = 20

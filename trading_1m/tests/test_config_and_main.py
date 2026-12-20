@@ -2535,3 +2535,139 @@ async def test_pr_review_round_7_unknown_basis_reconcile_and_startup_replay_erro
     with pytest.raises(TypeError):
         await bot_err.run(asyncio.Event())
     assert flush_calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_uses_live_contract_selection_and_mtm(bot_config, caplog) -> None:
+    from trading_1m.models import OptionContractCandidate, OptionQuote
+
+    bot_config.indicators.rvol_min_periods = 2
+    bot_config.strategy.min_bars_since_open = 2
+    bot_config.strategy.rvol_threshold = 1.2
+    bot_config.options.slippage_offset = 0.01
+
+    live_sym = "SPY260511C00500000"
+    cand = OptionContractCandidate(
+        symbol=live_sym,
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        strike_price=500.0,
+        expiration_date=date(2026, 5, 11),
+        open_interest=2500,
+        dte=0,
+    )
+    entry_quote = OptionQuote(
+        symbol=live_sym,
+        bid_price=2.10,
+        ask_price=2.14,
+        bid_size=20,
+        ask_size=20,
+        timestamp=make_et_dt(2026, 5, 11, 9, 32),
+    )
+    mtm_quote = OptionQuote(
+        symbol=live_sym,
+        bid_price=2.38,
+        ask_price=2.42,
+        bid_size=20,
+        ask_size=20,
+        timestamp=make_et_dt(2026, 5, 11, 9, 33),
+    )
+
+    class _LiveReadOnlyExecutor:
+        def __init__(self) -> None:
+            self.select_calls = 0
+            self.quote_calls: list[list[str]] = []
+            self.has_broker_mutation = False
+
+        async def select_contract(self, contract_type, spot_price, session_date):
+            self.select_calls += 1
+            return cand, entry_quote
+
+        async def get_latest_quotes(self, symbols):
+            self.quote_calls.append(list(symbols))
+            return {live_sym: mtm_quote}
+
+    exec_mock = _LiveReadOnlyExecutor()
+    cur_ts = [make_et_dt(2026, 5, 11, 9, 30)]
+    bot = TradingBot(
+        bot_config,
+        dry_run=True,
+        executor=exec_mock,  # type: ignore[arg-type]
+        clock=lambda: cur_ts[0],
+    )
+    with caplog.at_level("INFO", logger="trading_1m"):
+        # Bar 1-2: warmup below VWAP
+        for i, c in enumerate([499.8, 499.6]):
+            ts = make_et_dt(2026, 5, 11, 9, 30 + i)
+            cur_ts[0] = ts
+            await bot.handle_bar(make_bar(ts, open_=500.0, high=500.1, low=499.5, close=c, volume=1000.0, vwap=500.0))
+
+        # Bar 3: VWAP reclaim with RVOL spike -> live contract selected
+        ts3 = make_et_dt(2026, 5, 11, 9, 32)
+        cur_ts[0] = ts3
+        await bot.handle_bar(make_bar(ts3, open_=499.7, high=500.3, low=499.6, close=500.2, volume=2000.0, vwap=500.0))
+
+        assert exec_mock.select_calls == 1
+        assert live_sym in bot.risk_manager.open_positions
+        pos = bot.risk_manager.open_positions[live_sym]
+        assert pos.entry_price == pytest.approx(2.13)
+        assert any(live_sym in rec.message and "mid=2.12" in rec.message for rec in caplog.records)
+
+        # Bar 4: open dry-run position marks to live quote mid (2.40)
+        ts4 = make_et_dt(2026, 5, 11, 9, 33)
+        cur_ts[0] = ts4
+        await bot.handle_bar(make_bar(ts4, open_=500.4, high=500.6, low=500.2, close=500.5, volume=1000.0, vwap=500.2))
+        assert exec_mock.quote_calls == [[live_sym]]
+        assert pos.current_price == pytest.approx(2.40)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_falls_back_to_150_when_offline_or_unconfigured(bot_config) -> None:
+    from pydantic import SecretStr
+
+    bot_config.indicators.rvol_min_periods = 2
+    bot_config.strategy.min_bars_since_open = 2
+    bot_config.strategy.rvol_threshold = 1.2
+
+    # Case 1: unconfigured credentials -> $1.50 fallback without calling executor
+    bot_config.broker.api_key_id = SecretStr("")
+    bot_config.broker.api_secret_key = SecretStr("")
+    cur_ts = [make_et_dt(2026, 5, 11, 9, 30)]
+    bot_unconf = TradingBot(bot_config, dry_run=True, clock=lambda: cur_ts[0])
+    for i, c in enumerate([499.8, 499.6]):
+        ts = make_et_dt(2026, 5, 11, 9, 30 + i)
+        cur_ts[0] = ts
+        await bot_unconf.handle_bar(make_bar(ts, open_=500.0, high=500.1, low=499.5, close=c, volume=1000.0, vwap=500.0))
+    ts3 = make_et_dt(2026, 5, 11, 9, 32)
+    cur_ts[0] = ts3
+    await bot_unconf.handle_bar(make_bar(ts3, open_=499.7, high=500.3, low=499.6, close=500.2, volume=2000.0, vwap=500.0))
+    assert len(bot_unconf.risk_manager.open_positions) == 1
+    pos1 = next(iter(bot_unconf.risk_manager.open_positions.values()))
+    assert pos1.entry_price == pytest.approx(1.50)
+
+    # Case 2: offline/failing select_contract -> $1.50 fallback
+    class _FailingExecutor:
+        has_broker_mutation = False
+
+        async def select_contract(self, contract_type, spot_price, session_date):
+            raise ConnectionError("offline")
+
+        async def get_latest_quotes(self, symbols):
+            raise ConnectionError("offline")
+
+    cur_ts2 = [make_et_dt(2026, 5, 11, 9, 30)]
+    bot_off = TradingBot(
+        bot_config,
+        dry_run=True,
+        executor=_FailingExecutor(),  # type: ignore[arg-type]
+        clock=lambda: cur_ts2[0],
+    )
+    for i, c in enumerate([499.8, 499.6]):
+        ts = make_et_dt(2026, 5, 11, 9, 30 + i)
+        cur_ts2[0] = ts
+        await bot_off.handle_bar(make_bar(ts, open_=500.0, high=500.1, low=499.5, close=c, volume=1000.0, vwap=500.0))
+    cur_ts2[0] = ts3
+    await bot_off.handle_bar(make_bar(ts3, open_=499.7, high=500.3, low=499.6, close=500.2, volume=2000.0, vwap=500.0))
+    assert len(bot_off.risk_manager.open_positions) == 1
+    pos2 = next(iter(bot_off.risk_manager.open_positions.values()))
+    assert pos2.entry_price == pytest.approx(1.50)

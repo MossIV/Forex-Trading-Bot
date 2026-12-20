@@ -144,10 +144,20 @@ class TradingBot:
                     else None
                 ),
             )
-        self.executor = executor or OptionsExecutor(
-            config,
-            risk_manager=self.risk_manager,
+        self._custom_executor = executor is not None
+        has_creds = bool(
+            config.broker.api_key_id.get_secret_value().strip()
+            and config.broker.api_secret_key.get_secret_value().strip()
         )
+        if executor is not None:
+            self.executor: Any = executor
+        elif dry_run and not has_creds:
+            self.executor = None
+        else:
+            self.executor = OptionsExecutor(
+                config,
+                risk_manager=self.risk_manager,
+            )
         self.data_stream = data_stream or MarketDataStream(
             config,
             on_bar=self.handle_bar,
@@ -164,7 +174,9 @@ class TradingBot:
             secret_key = config.broker.api_secret_key.get_secret_value()
             if api_key and secret_key:
                 client = StockHistoricalDataClient(api_key=api_key, secret_key=secret_key)
-                _configure_sdk_client(client, self.executor._http_session)
+                http_session = getattr(self.executor, "_http_session", None)
+                if http_session is not None:
+                    _configure_sdk_client(client, http_session)
                 self.stock_data_client = client
             else:
                 self.stock_data_client = None
@@ -751,9 +763,20 @@ class TradingBot:
                     )
             return False
 
+    def _can_query_dry_run_market_data(self) -> bool:
+        """Return True when live/mock option data can be queried in dry-run mode."""
+        if self.executor is None:
+            return False
+        if self._custom_executor:
+            return True
+        return bool(
+            self.config.broker.api_key_id.get_secret_value().strip()
+            and self.config.broker.api_secret_key.get_secret_value().strip()
+        )
+
     async def _fetch_position_marks(self, symbols: list[str]) -> dict[str, float]:
         """Fetch mark quotes outside _bar_lock, aborting immediately on flatten signal."""
-        if self.dry_run or not symbols:
+        if not symbols or (self.dry_run and not self._can_query_dry_run_market_data()):
             return {}
         try:
             quotes = await _await_or_abort(
@@ -902,6 +925,39 @@ class TradingBot:
 
         if self.dry_run:
             est_price = 1.50
+            sim_symbol = (
+                f"{bar.symbol}{bar.session_date:%y%m%d}"
+                f"{'C' if side_type == OptionSideType.CALL else 'P'}"
+                f"{int(round(bar.close * 1000)):08d}"
+            )
+            if self._can_query_dry_run_market_data():
+                try:
+                    selection = await self.executor.select_contract(
+                        side_type,
+                        bar.close,
+                        bar.session_date,
+                    )
+                    if selection is not None:
+                        candidate, quote = selection
+                        sim_symbol = candidate.symbol
+                        est_price = compute_limit_price(
+                            quote,
+                            OrderSide.BUY,
+                            self.config.options.slippage_offset,
+                            tick_size=self.config.options.option_tick_size,
+                        )
+                        logger.info(
+                            "[DRY-RUN] Selected live contract %s | bid=%.2f ask=%.2f mid=%.2f",
+                            candidate.symbol,
+                            quote.bid_price,
+                            quote.ask_price,
+                            quote.mid_price,
+                        )
+                except Exception as exc:
+                    logger.debug(
+                        "[DRY-RUN] Live contract selection unavailable (%s); falling back to $1.50.",
+                        exc,
+                    )
             allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(
                 to_et(self._clock()),
                 est_price,
@@ -909,7 +965,6 @@ class TradingBot:
             if not allowed:
                 logger.info("[DRY-RUN] Entry blocked (%s): %s", side_type.value, risk_reason)
                 return
-            sim_symbol = f"{bar.symbol}{bar.session_date:%y%m%d}{'C' if side_type == OptionSideType.CALL else 'P'}{int(round(bar.close * 1000)):08d}"
             self.risk_manager.record_or_merge_position(
                 ManagedPosition(
                     symbol=sim_symbol,
@@ -1072,7 +1127,7 @@ class TradingBot:
             has_open = bool(self.risk_manager.open_positions)
             if not has_open and self.risk_manager.kill_switch_active:
                 return
-            if has_open and not self.dry_run:
+            if has_open and (not self.dry_run or self._can_query_dry_run_market_data()):
                 mark_symbols = list(self.risk_manager.open_positions.keys())
 
         # Refresh option marks outside _bar_lock so watchdog flatten is never blocked.
