@@ -270,6 +270,8 @@ class BotConfig(_FiniteBaseModel):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     watchdog_interval_seconds: float = Field(default=5.0, gt=0.0)
     position_monitor_interval_seconds: float = Field(default=2.0, gt=0.0)
+    journal_db_path: str | None = Field(default=None)
+    health_file_path: str | None = Field(default=None)
 
     @model_validator(mode="after")
     def _validate_session_rvol(self) -> BotConfig:
@@ -492,6 +494,8 @@ def load_config(
         level=opt_str("LOG_LEVEL", "INFO"),
         log_file=resolved_log_file,
     )
+    journal_db_path = resolve_path(get_env("JOURNAL_DB_PATH"), Path("state") / "trades.db")
+    health_file_path = resolve_path(get_env("HEALTH_FILE_PATH"), Path("state") / "health.json")
 
     return BotConfig(
         broker=broker,
@@ -504,4 +508,6 @@ def load_config(
         logging=logging_cfg,
         watchdog_interval_seconds=opt_float("WATCHDOG_INTERVAL_SECONDS", 5.0),
         position_monitor_interval_seconds=opt_float("POSITION_MONITOR_INTERVAL_SECONDS", 2.0),
+        journal_db_path=journal_db_path,
+        health_file_path=health_file_path,
     )
