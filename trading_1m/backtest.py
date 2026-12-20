@@ -571,7 +571,14 @@ class BacktestEngine:
         )
 
     def _effective_dte(self, ts_et: datetime) -> int:
-        return self.config.options.target_dte
+        opt_cfg = self.config.options
+        if (
+            opt_cfg.target_dte == 0
+            and opt_cfg.roll_to_1dte_after_et is not None
+            and to_et(ts_et).timetz().replace(tzinfo=None) >= opt_cfg.roll_to_1dte_after_et
+        ):
+            return 1
+        return opt_cfg.target_dte
 
     def run(
         self,

@@ -18,7 +18,7 @@ from uuid import uuid4
 import requests
 from alpaca.common.exceptions import APIError
 from alpaca.data.historical.option import OptionHistoricalDataClient
-from alpaca.data.requests import OptionLatestQuoteRequest
+from alpaca.data.requests import OptionLatestQuoteRequest, OptionSnapshotRequest
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import (
     AssetClass,
@@ -44,6 +44,7 @@ from .models import (
     OptionContractCandidate,
     OptionQuote,
     OptionSideType,
+    to_et,
 )
 
 if TYPE_CHECKING:
@@ -744,8 +745,11 @@ class OptionsExecutor:
         contract_type: OptionSideType,
         spot_price: float,
         session_date: date,
+        *,
+        effective_dte: int | None = None,
     ) -> list[OptionContractCandidate]:
         opt_cfg = self.config.options
+        target_dte = opt_cfg.target_dte if effective_dte is None else effective_dte
         typed = [
             c
             for c in contracts
@@ -754,7 +758,7 @@ class OptionsExecutor:
         if not typed:
             return []
 
-        if opt_cfg.target_dte == 0:
+        if target_dte == 0:
             same_day = [c for c in typed if c.expiration_date == session_date]
             if same_day:
                 chosen_exp = session_date
@@ -830,10 +834,81 @@ class OptionsExecutor:
             )
         return parsed
 
-    def _quote_passes_liquidity(self, quote: OptionQuote) -> bool:
+    async def get_option_snapshots(
+        self,
+        symbols: list[str],
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, OptionQuote]:
+        """Fetch option snapshots (quote + Greeks + IV), falling back to latest quotes."""
+        if not symbols:
+            return {}
+        snapshot_fn = getattr(self.option_data_client, "get_option_snapshot", None)
+        if not callable(snapshot_fn):
+            return await self.get_latest_quotes(symbols, deadline=deadline)
+
+        req = OptionSnapshotRequest(symbol_or_symbols=symbols)
+        try:
+            raw_snaps = await self._call_with_retry(
+                "get_option_snapshot",
+                snapshot_fn,
+                req,
+                deadline=deadline,
+            )
+        except Exception as exc:
+            logger.debug("get_option_snapshot failed (%s); falling back to latest quotes.", exc)
+            return await self.get_latest_quotes(symbols, deadline=deadline)
+
+        parsed: dict[str, OptionQuote] = {}
+        for sym, snap in (raw_snaps or {}).items():
+            q = getattr(snap, "latest_quote", None)
+            if q is None:
+                continue
+            greeks = getattr(snap, "greeks", None)
+            delta_raw = getattr(greeks, "delta", None) if greeks is not None else None
+            gamma_raw = getattr(greeks, "gamma", None) if greeks is not None else None
+            theta_raw = getattr(greeks, "theta", None) if greeks is not None else None
+            iv_raw = getattr(snap, "implied_volatility", None)
+
+            def _opt_finite(val: Any) -> float | None:
+                if val is None:
+                    return None
+                f = _safe_float(val, float("nan"))
+                return f if math.isfinite(f) else None
+
+            parsed[sym] = OptionQuote(
+                symbol=sym,
+                bid_price=_safe_float(getattr(q, "bid_price", 0.0), 0.0),
+                ask_price=_safe_float(getattr(q, "ask_price", 0.0), 0.0),
+                bid_size=_safe_int(getattr(q, "bid_size", 0), 0),
+                ask_size=_safe_int(getattr(q, "ask_size", 0), 0),
+                timestamp=getattr(q, "timestamp", None),
+                delta=_opt_finite(delta_raw),
+                gamma=_opt_finite(gamma_raw),
+                theta=_opt_finite(theta_raw),
+                implied_volatility=_opt_finite(iv_raw),
+            )
+        if not parsed:
+            return await self.get_latest_quotes(symbols, deadline=deadline)
+        return parsed
+
+    def _quote_passes_liquidity(
+        self,
+        quote: OptionQuote,
+        *,
+        now_et: datetime | None = None,
+    ) -> bool:
         opt_cfg = self.config.options
         if not quote.is_valid:
             return False
+        if now_et is not None and quote.timestamp is not None:
+            age_seconds = (to_et(now_et) - quote.timestamp).total_seconds()
+            if age_seconds > opt_cfg.max_quote_age_seconds:
+                return False
+        if opt_cfg.target_delta is not None and quote.delta is not None:
+            abs_delta = abs(quote.delta)
+            if abs_delta < opt_cfg.min_delta or abs_delta > opt_cfg.max_delta:
+                return False
         mid = quote.mid_price
         if mid < opt_cfg.min_option_price or mid > opt_cfg.max_option_price:
             return False
@@ -848,46 +923,77 @@ class OptionsExecutor:
         contract_type: OptionSideType,
         spot_price: float,
         session_date: date,
+        *,
+        now_et: datetime | None = None,
     ) -> tuple[OptionContractCandidate, OptionQuote] | None:
-        """Select the most suitable liquid option contract and fetch its live quote."""
+        """Select the most suitable liquid option contract and fetch its live snapshot/quote."""
         if not self.cache_covers_spot(session_date, spot_price):
             await self.refresh_contract_cache(session_date, spot_price)
+
+        opt_cfg = self.config.options
+        effective_dte = opt_cfg.target_dte
+        if (
+            effective_dte == 0
+            and opt_cfg.roll_to_1dte_after_et is not None
+            and now_et is not None
+            and to_et(now_et).timetz().replace(tzinfo=None) >= opt_cfg.roll_to_1dte_after_et
+        ):
+            effective_dte = 1
 
         ranked = self._filter_and_rank_candidates(
             self._cached_contracts,
             contract_type,
             spot_price,
             session_date,
+            effective_dte=effective_dte,
         )
         if not ranked:
             logger.warning(
                 "No %s %s option contracts matched DTE=%s / OI>=%d filters.",
                 self.config.broker.symbol,
                 contract_type.value,
-                self.config.options.target_dte,
-                self.config.options.min_open_interest,
+                effective_dte,
+                opt_cfg.min_open_interest,
             )
             return None
 
-        top_candidates = ranked[: self.config.options.quote_candidate_count]
-        quotes = await self.get_latest_quotes([c.symbol for c in top_candidates])
+        top_candidates = ranked[: opt_cfg.quote_candidate_count]
+        quotes = await self.get_option_snapshots([c.symbol for c in top_candidates])
 
+        passing: list[tuple[OptionContractCandidate, OptionQuote]] = []
         for candidate in top_candidates:
             quote = quotes.get(candidate.symbol)
             if quote is None:
                 continue
-            if self._quote_passes_liquidity(quote):
-                return candidate, quote
-            logger.debug(
-                "Candidate %s rejected on quote: bid=%.2f ask=%.2f spread=%.2f (%.2f%%)",
-                candidate.symbol,
-                quote.bid_price,
-                quote.ask_price,
-                quote.spread,
-                quote.spread_pct * 100.0,
-            )
+            if self._quote_passes_liquidity(quote, now_et=now_et):
+                passing.append((candidate, quote))
+            else:
+                logger.debug(
+                    "Candidate %s rejected on quote: bid=%.2f ask=%.2f spread=%.2f (%.2f%%) delta=%s",
+                    candidate.symbol,
+                    quote.bid_price,
+                    quote.ask_price,
+                    quote.spread,
+                    quote.spread_pct * 100.0,
+                    quote.delta,
+                )
 
-        logger.warning("No candidate %s contracts passed bid-ask spread thresholds.", contract_type.value)
+        if passing:
+            target_delta = opt_cfg.target_delta
+            if target_delta is not None:
+                with_delta = [pair for pair in passing if pair[1].delta is not None]
+                if with_delta:
+                    with_delta.sort(
+                        key=lambda pair: (
+                            abs(abs(pair[1].delta or 0.0) - target_delta),
+                            pair[1].spread_pct,
+                            -pair[0].open_interest,
+                        )
+                    )
+                    return with_delta[0]
+            return passing[0]
+
+        logger.warning("No candidate %s contracts passed bid-ask/delta/staleness thresholds.", contract_type.value)
         return None
 
     async def _fetch_order_snapshot(

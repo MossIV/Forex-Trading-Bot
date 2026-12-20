@@ -949,6 +949,26 @@ class TradingBot:
         else:
             logger.error("EXIT order failed for %s (%s): %s", position.symbol, res.status, res.reason)
 
+    async def _select_contract_with_clock(
+        self,
+        side_type: OptionSideType,
+        spot_price: float,
+        session_date: date,
+        now_et: datetime,
+    ) -> Any:
+        try:
+            params = inspect.signature(self.executor.select_contract).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "now_et" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return await self.executor.select_contract(
+                side_type,
+                spot_price,
+                session_date,
+                now_et=now_et,
+            )
+        return await self.executor.select_contract(side_type, spot_price, session_date)
+
     async def _handle_entry(self, side_type: OptionSideType, bar: BarData, reason: str) -> None:
         # Check entry cutoff & risk gates against the live evaluation clock, not bar start time.
         pre_now = to_et(self._clock())
@@ -969,10 +989,11 @@ class TradingBot:
             )
             if self._can_query_dry_run_market_data():
                 try:
-                    selection = await self.executor.select_contract(
+                    selection = await self._select_contract_with_clock(
                         side_type,
                         bar.close,
                         bar.session_date,
+                        pre_now,
                     )
                     if selection is not None:
                         candidate, quote = selection
@@ -1017,7 +1038,12 @@ class TradingBot:
             logger.info("[DRY-RUN] BUY_%s %s x%d @ %.2f | %s", side_type.value, sim_symbol, qty, est_price, reason)
             return
 
-        selection = await self.executor.select_contract(side_type, bar.close, bar.session_date)
+        selection = await self._select_contract_with_clock(
+            side_type,
+            bar.close,
+            bar.session_date,
+            pre_now,
+        )
         if selection is None:
             logger.info("No liquid %s contract found at spot %.2f; skipping entry.", side_type.value, bar.close)
             return
