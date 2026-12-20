@@ -2908,3 +2908,91 @@ async def test_position_monitor_triggers_daily_loss_exit_and_respects_rate_budge
     await bot.position_monitor_tick()
     assert exits == [(sym, True)]
     assert rm.open_positions == {}
+
+
+@pytest.mark.asyncio
+async def test_live_iex_warning_logged_on_startup_and_regime_env_config(bot_config, tmp_path, caplog, monkeypatch) -> None:
+    from trading_1m.config import DataFeedChoice, load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APCA_API_KEY_ID=k\n"
+        "APCA_API_SECRET_KEY=s\n"
+        "PAPER=false\n"
+        "ALLOW_LIVE_TRADING=true\n"
+        "DATA_FEED=IEX\n"
+        "RVOL_MODE=rolling\n"
+        "MAX_VWAP_CROSSES_30M=3\n"
+        "REQUIRE_HTF_TREND_ALIGNMENT=false\n"
+        "VWAP_STOP_ATR_BUFFER=0.75\n"
+        "MACRO_BLACKOUT_WINDOWS_ET=08:25-08:40,13:55-14:30\n",
+        encoding="utf-8",
+    )
+    for k in (
+        "PAPER",
+        "ALLOW_LIVE_TRADING",
+        "DATA_FEED",
+        "RVOL_MODE",
+        "MAX_VWAP_CROSSES_30M",
+        "REQUIRE_HTF_TREND_ALIGNMENT",
+        "VWAP_STOP_ATR_BUFFER",
+        "MACRO_BLACKOUT_WINDOWS_ET",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    cfg = load_config(env_file, require_credentials=True)
+    assert cfg.broker.paper is False
+    assert cfg.broker.data_feed == DataFeedChoice.IEX
+    assert cfg.strategy.rvol_mode == "rolling"
+    assert cfg.strategy.max_vwap_crosses_30m == 3
+    assert cfg.strategy.require_htf_trend_alignment is False
+    assert cfg.strategy.vwap_stop_atr_buffer == pytest.approx(0.75)
+    assert len(cfg.strategy.macro_blackout_windows_et) == 2
+
+    bot_config.broker.paper = False
+    bot_config.broker.allow_live_trading = True
+    bot_config.broker.data_feed = DataFeedChoice.IEX
+    bot_config.risk.state_file = None
+
+    class _NoopExec:
+        has_broker_mutation = False
+
+        async def get_session_calendar(self, _d):
+            return None
+
+        async def flatten_all_positions(self):
+            return True, []
+
+        async def reconcile_unresolved_orders(self, **_kw):
+            return []
+
+        async def _call_with_retry(self, _name, fn, *a, **kw):
+            return fn(*a, **kw)
+
+        async def drain_inflight_tasks(self):
+            return []
+
+        def pop_completed_unacknowledged_mutations(self):
+            return []
+
+        async def cancel_and_confirm_all_open_orders_detailed(self):
+            return True, [], {}, {}
+
+        trading_client = SimpleNamespace(get_all_positions=lambda: [])
+
+    class _NoopStream:
+        history_degraded = False
+
+        async def run(self, _ev):
+            return None
+
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        executor=_NoopExec(),  # type: ignore[arg-type]
+        data_stream=_NoopStream(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 35),
+    )
+    with caplog.at_level("WARNING", logger="trading_1m"):
+        await bot.run(asyncio.Event())
+    assert any("DATA_FEED=IEX" in r.message and "DATA_FEED=SIP" in r.message for r in caplog.records)

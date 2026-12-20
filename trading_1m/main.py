@@ -24,7 +24,7 @@ from alpaca.trading.enums import OrderSide
 # Support running both as `python -m trading_1m.main` and `python main.py` inside trading_1m/.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from trading_1m.config import BotConfig, LoggingConfig, load_config
+    from trading_1m.config import BotConfig, DataFeedChoice, LoggingConfig, load_config
     from trading_1m.data_stream import MarketDataStream
     from trading_1m.indicators import SessionIndicatorEngine, build_tod_volume_profile
     from trading_1m.models import (
@@ -45,7 +45,7 @@ if __package__ in (None, ""):
     from trading_1m.risk_manager import RiskManager, build_state_context
     from trading_1m.strategy import BaseStrategy, VwapReclaimRejectionStrategy
 else:
-    from .config import BotConfig, LoggingConfig, load_config
+    from .config import BotConfig, DataFeedChoice, LoggingConfig, load_config
     from .data_stream import MarketDataStream
     from .indicators import SessionIndicatorEngine, build_tod_volume_profile
     from .models import (
@@ -1446,6 +1446,10 @@ class TradingBot:
                 self.config.broker.exclusive_target_control,
                 self.config.session.flatten_time.strftime("%H:%M"),
             )
+            if not self.config.broker.paper and self.config.broker.data_feed == DataFeedChoice.IEX:
+                logger.warning(
+                    "LIVE trading enabled (PAPER=false) with DATA_FEED=IEX; consider DATA_FEED=SIP for consolidated volume and accurate RVOL."
+                )
 
             now_et = to_et(self._clock())
             self._sync_session_state(now_et.date())

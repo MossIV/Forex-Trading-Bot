@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from datetime import date, datetime
+from datetime import date, datetime, time
+import json
+import logging
+from pathlib import Path
 
 from .config import StrategyConfig
 from .models import (
@@ -16,6 +19,39 @@ from .models import (
 )
 
 _PNL_BOUNDARY_EPS = 1e-9
+logger = logging.getLogger(__name__)
+
+
+def _parse_hhmm(raw: str) -> time:
+    parts = raw.strip().split(":")
+    return time(int(parts[0]), int(parts[1]), int(parts[2]) if len(parts) == 3 else 0)
+
+
+def _load_macro_calendar(path: str | None) -> dict[date, list[tuple[time, time]]]:
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        logger.warning("Configured macro calendar file does not exist: %s", p)
+        return {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        out: dict[date, list[tuple[time, time]]] = {}
+        if isinstance(raw, dict):
+            for date_str, entries in raw.items():
+                d = date.fromisoformat(str(date_str))
+                wins: list[tuple[time, time]] = []
+                for item in entries or []:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        wins.append((_parse_hhmm(str(item[0])), _parse_hhmm(str(item[1]))))
+                    elif isinstance(item, dict) and "start" in item and "end" in item:
+                        wins.append((_parse_hhmm(str(item["start"])), _parse_hhmm(str(item["end"]))))
+                if wins:
+                    out[d] = wins
+        return out
+    except Exception as exc:
+        logger.warning("Failed to parse macro calendar file %s: %s", p, exc)
+        return {}
 
 
 class BaseStrategy(ABC):
@@ -56,6 +92,19 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
         self._session_date: date | None = None
         self._prev_snapshot: IndicatorSnapshot | None = None
         self._current_snapshot: IndicatorSnapshot | None = None
+        self._macro_calendar: dict[date, list[tuple[time, time]]] = _load_macro_calendar(
+            self.config.macro_calendar_file
+        )
+
+    def _is_macro_blackout(self, ts_et: datetime) -> bool:
+        t = ts_et.timetz().replace(tzinfo=None)
+        for start_t, end_t in self.config.macro_blackout_windows_et:
+            if start_t <= t <= end_t:
+                return True
+        for start_t, end_t in self._macro_calendar.get(ts_et.date(), ()):
+            if start_t <= t <= end_t:
+                return True
+        return False
 
     def on_session_reset(self, session_date: date) -> None:
         self._session_date = session_date
@@ -199,8 +248,11 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                 metadata=dict(risk_sig.metadata),
             )
 
+        atr_buffer = cfg.vwap_stop_atr_buffer * (snapshot.atr_1m or 0.0)
+        stop_buffer = max(cfg.stop_loss_band_sigma * snapshot.vwap_std, atr_buffer)
+
         if position.contract_type == OptionSideType.CALL:
-            invalidation_level = snapshot.vwap - cfg.stop_loss_band_sigma * snapshot.vwap_std
+            invalidation_level = snapshot.vwap - stop_buffer
             if bar.close < invalidation_level:
                 return Signal(
                     signal_type=SignalType.EXIT,
@@ -221,7 +273,7 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                     metadata={"exit_type": "band_target", "level": target_level},
                 )
         else:
-            invalidation_level = snapshot.vwap + cfg.stop_loss_band_sigma * snapshot.vwap_std
+            invalidation_level = snapshot.vwap + stop_buffer
             if bar.close > invalidation_level:
                 return Signal(
                     signal_type=SignalType.EXIT,
@@ -272,22 +324,40 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                 snapshot,
                 f"Warmup: bar {snapshot.bar_index} < {cfg.min_bars_since_open}",
             )
-        if snapshot.rvol is None or self._prev_snapshot is None:
+        effective_rvol = (
+            snapshot.tod_rvol
+            if (cfg.rvol_mode == "tod" and snapshot.tod_rvol is not None)
+            else snapshot.rvol
+        )
+        if effective_rvol is None or self._prev_snapshot is None:
             return self._hold(snapshot, "Insufficient RVOL or prior bar history")
 
-        if snapshot.rvol < cfg.rvol_threshold:
+        if effective_rvol < cfg.rvol_threshold:
             return self._hold(
                 snapshot,
-                f"RVOL below threshold ({snapshot.rvol:.2f} < {cfg.rvol_threshold:.2f})",
-                rvol=snapshot.rvol,
+                f"RVOL below threshold ({effective_rvol:.2f} < {cfg.rvol_threshold:.2f})",
+                rvol=effective_rvol,
+            )
+
+        if self._is_macro_blackout(bar.timestamp):
+            return self._hold(snapshot, "Macro blackout window active", rvol=effective_rvol)
+
+        if snapshot.vwap_cross_count_30m > cfg.max_vwap_crosses_30m:
+            return self._hold(
+                snapshot,
+                f"Chop filter: {snapshot.vwap_cross_count_30m} VWAP crosses > {cfg.max_vwap_crosses_30m}",
+                vwap_cross_count_30m=snapshot.vwap_cross_count_30m,
             )
 
         prev = self._prev_snapshot
         not_overextended_up = snapshot.vwap_std == 0.0 or bar.close <= snapshot.upper_2sigma
         not_overextended_down = snapshot.vwap_std == 0.0 or bar.close >= snapshot.lower_2sigma
+        htf_allows_long = (not cfg.require_htf_trend_alignment) or snapshot.ema_5m_trend >= 0
+        htf_allows_short = (not cfg.require_htf_trend_alignment) or snapshot.ema_5m_trend <= 0
 
         if (
             cfg.allow_reclaim_long
+            and htf_allows_long
             and (prev.bar.close <= prev.vwap or bar.low < snapshot.vwap)
             and bar.close > snapshot.vwap
             and bar.close > bar.open
@@ -299,13 +369,14 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                 symbol=bar.symbol,
                 reason=(
                     f"VWAP reclaim confirmed: close {bar.close:.2f} > VWAP {snapshot.vwap:.2f}, "
-                    f"RVOL={snapshot.rvol:.2f}"
+                    f"RVOL={effective_rvol:.2f}"
                 ),
-                metadata={"vwap": snapshot.vwap, "rvol": snapshot.rvol},
+                metadata={"vwap": snapshot.vwap, "rvol": effective_rvol},
             )
 
         if (
             cfg.allow_rejection_short
+            and htf_allows_short
             and (prev.bar.close >= prev.vwap or bar.high > snapshot.vwap)
             and bar.close < snapshot.vwap
             and bar.close < bar.open
@@ -317,14 +388,14 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                 symbol=bar.symbol,
                 reason=(
                     f"VWAP rejection confirmed: close {bar.close:.2f} < VWAP {snapshot.vwap:.2f}, "
-                    f"RVOL={snapshot.rvol:.2f}"
+                    f"RVOL={effective_rvol:.2f}"
                 ),
-                metadata={"vwap": snapshot.vwap, "rvol": snapshot.rvol},
+                metadata={"vwap": snapshot.vwap, "rvol": effective_rvol},
             )
 
         return self._hold(
             snapshot,
             "No VWAP reclaim/rejection setup on current bar",
-            rvol=snapshot.rvol,
+            rvol=effective_rvol,
             vwap=snapshot.vwap,
         )

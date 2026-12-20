@@ -147,6 +147,19 @@ class StrategyConfig(_FiniteBaseModel):
     breakeven_trigger_pct: float = Field(default=0.12, ge=0.0)
     trailing_stop_activation_pct: float = Field(default=0.18, ge=0.0)
     trailing_stop_distance_pct: float = Field(default=0.08, gt=0.0, lt=1.0)
+    rvol_mode: Literal["tod", "rolling"] = Field(default="tod")
+    max_vwap_crosses_30m: int = Field(default=4, ge=0)
+    require_htf_trend_alignment: bool = Field(default=True)
+    vwap_stop_atr_buffer: float = Field(default=0.5, ge=0.0)
+    macro_blackout_windows_et: tuple[tuple[time, time], ...] = Field(default=())
+    macro_calendar_file: str | None = Field(default=None)
+
+    @field_validator("rvol_mode", mode="before")
+    @classmethod
+    def _normalize_rvol_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
 
 class OptionsExecutionConfig(_FiniteBaseModel):
@@ -270,6 +283,25 @@ def _parse_time(raw: str) -> time:
     return time(hour, minute, second)
 
 
+def _parse_blackout_windows(raw: str | None) -> tuple[tuple[time, time], ...]:
+    if raw is None or not raw.strip():
+        return ()
+    windows: list[tuple[time, time]] = []
+    for item in raw.split(","):
+        chunk = item.strip()
+        if not chunk:
+            continue
+        if "-" not in chunk:
+            raise ValueError(f"Invalid blackout window {chunk!r}; expected HH:MM-HH:MM")
+        start_s, end_s = chunk.split("-", 1)
+        start_t = _parse_time(start_s)
+        end_t = _parse_time(end_s)
+        if end_t < start_t:
+            raise ValueError(f"Blackout window end {end_s!r} precedes start {start_s!r}")
+        windows.append((start_t, end_t))
+    return tuple(windows)
+
+
 def load_config(
     env_file: str | Path | None = None,
     *,
@@ -339,6 +371,17 @@ def load_config(
         rvol_min_periods=opt_int("RVOL_MIN_PERIODS", 20),
     )
 
+    base_dir = Path(env_file).resolve().parent if env_file is not None else _PACKAGE_DIR
+
+    def resolve_path(raw: str | None, default_rel: Path | None) -> str | None:
+        if raw is None:
+            return str(base_dir / default_rel) if default_rel is not None else None
+        stripped = raw.strip()
+        if stripped.lower() in {"", "none", "off"}:
+            return None
+        p = Path(stripped)
+        return str(p if p.is_absolute() else (base_dir / p))
+
     strategy = StrategyConfig(
         rvol_threshold=opt_float("RVOL_THRESHOLD", 1.5),
         min_bars_since_open=opt_int("MIN_BARS_SINCE_OPEN", 20),
@@ -352,6 +395,12 @@ def load_config(
         breakeven_trigger_pct=opt_float("BREAKEVEN_TRIGGER_PCT", 0.12),
         trailing_stop_activation_pct=opt_float("TRAILING_STOP_ACTIVATION_PCT", 0.18),
         trailing_stop_distance_pct=opt_float("TRAILING_STOP_DISTANCE_PCT", 0.08),
+        rvol_mode=opt_str("RVOL_MODE", "tod"),  # type: ignore[arg-type]
+        max_vwap_crosses_30m=opt_int("MAX_VWAP_CROSSES_30M", 4),
+        require_htf_trend_alignment=opt_bool("REQUIRE_HTF_TREND_ALIGNMENT", True),
+        vwap_stop_atr_buffer=opt_float("VWAP_STOP_ATR_BUFFER", 0.5),
+        macro_blackout_windows_et=_parse_blackout_windows(get_env("MACRO_BLACKOUT_WINDOWS_ET")),
+        macro_calendar_file=resolve_path(get_env("MACRO_CALENDAR_FILE"), None),
     )
 
     target_dte_raw = opt_int("TARGET_DTE", 0)
@@ -385,17 +434,6 @@ def load_config(
         if raw.strip().lower() in {"none", "off", "null"}:
             return None
         return float(raw)
-
-    base_dir = Path(env_file).resolve().parent if env_file is not None else _PACKAGE_DIR
-
-    def resolve_path(raw: str | None, default_rel: Path) -> str | None:
-        if raw is None:
-            return str(base_dir / default_rel)
-        stripped = raw.strip()
-        if stripped.lower() in {"", "none", "off"}:
-            return None
-        p = Path(stripped)
-        return str(p if p.is_absolute() else (base_dir / p))
 
     raw_state_file = get_env("RISK_STATE_FILE")
     state_file = resolve_path(raw_state_file, Path("state") / "risk_state.json")
