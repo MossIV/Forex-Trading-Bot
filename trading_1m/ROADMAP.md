@@ -204,6 +204,6 @@ flowchart LR
 | **Phase 1** | `M1.1`–`M1.4` | `>= 8` | 100% signal parity with `TradingBot.handle_bar`; 60d sweep `< 10s` | `[x] Done` (10 new tests; 87 total) |
 | **Phase 2** | `M2.1`–`M2.4` | `>= 8` | Stop-loss latency `<= 2.5s`; zero `15:30 ET` flatten interference | `[x] Done` (8 new tests; 95 total) |
 | **Phase 3** | `M3.1`–`M3.4` | `>= 10` | OOS Profit Factor `>= +20%` OR Max DD `<= -25%` vs. baseline | `[x] Done` (12 new tests; 107 total) |
-| **Phase 4** | `M4.1`–`M4.4` | `>= 10` | Dollar risk `±15%` of `risk_per_trade_usd`; 100% stale-quote rejection | `[ ] Pending` |
+| **Phase 4** | `M4.1`–`M4.4` | `>= 10` | Dollar risk `±15%` of `risk_per_trade_usd`; 100% stale-quote rejection | `[x] Done` (12 new tests; 119 total) |
 | **Phase 5** | `M5.1`–`M5.3` | `>= 8` | Zero execution blocking on journal/alert failure; live `health.json` | `[ ] Pending` |
 | **Phase 6** | `M6.1`–`M6.3` | `0` (parity) | All modules `<= ~700` lines; 100% existing tests pass unchanged | `[ ] Pending` |
