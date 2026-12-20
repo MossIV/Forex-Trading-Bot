@@ -1275,6 +1275,69 @@ class TradingBot:
             ):
                 await self.reconcile_broker_positions(now_et=ts_et)
 
+    async def position_monitor_tick(self, now_et: datetime | None = None) -> None:
+        """Poll option marks outside _bar_lock and enforce sub-minute risk exits."""
+        pre_ts = to_et(now_et or self._clock())
+        if (
+            self._flatten_abort_event.is_set()
+            or self.risk_manager.should_flatten(pre_ts)
+            or self.risk_manager.flattened_today
+        ):
+            return
+
+        open_symbols = list(self.risk_manager.open_positions.keys())
+        if not open_symbols:
+            return
+
+        fresh_marks = await self._fetch_position_marks(open_symbols)
+
+        async with self._bar_lock:
+            ts_et = to_et(now_et or self._clock())
+            if self.risk_manager.should_flatten(ts_et) or self._flatten_abort_event.is_set():
+                if self.risk_manager.should_flatten(ts_et):
+                    self._flatten_abort_event.set()
+                    await self.risk_manager.enforce_flatten_if_due(
+                        ts_et,
+                        self.executor,
+                        dry_run=self.dry_run,
+                    )
+                return
+            if self.risk_manager.flattened_today or not self.risk_manager.open_positions:
+                return
+
+            for sym, mid_px in fresh_marks.items():
+                pos = self.risk_manager.open_positions.get(sym)
+                if pos is not None:
+                    pos.update_mark(mid_px)
+
+            if self.risk_manager.check_daily_loss_breached():
+                for pos in list(self.risk_manager.open_positions.values()):
+                    await self._handle_exit(
+                        pos,
+                        ts_et,
+                        "Max daily loss limit breached (including unrealized PnL)",
+                        is_stop_out=True,
+                    )
+                return
+
+            for pos in list(self.risk_manager.open_positions.values()):
+                sig = self.strategy.evaluate_position_risk(pos, ts_et)
+                if sig is not None and sig.signal_type == SignalType.EXIT:
+                    is_stop_out = sig.metadata.get("exit_type") == "stop_loss"
+                    await self._handle_exit(pos, ts_et, sig.reason, is_stop_out)
+
+    async def _position_monitor_loop(self, shutdown_event: asyncio.Event) -> None:
+        interval = self.config.position_monitor_interval_seconds
+        while not shutdown_event.is_set():
+            try:
+                await self.position_monitor_tick()
+            except Exception as exc:
+                logger.exception("Position monitor tick failed: %s", exc)
+            try:
+                await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                continue
+
     async def _watchdog_loop(self, shutdown_event: asyncio.Event) -> None:
         interval = self.config.watchdog_interval_seconds
         while not shutdown_event.is_set():
@@ -1323,6 +1386,7 @@ class TradingBot:
         previous_sync_handlers: dict[signal.Signals, Any] = {}
         stream_task: asyncio.Task[None] | None = None
         watchdog_task: asyncio.Task[None] | None = None
+        monitor_task: asyncio.Task[None] | None = None
         stream_exc: BaseException | None = None
         trading_started = False
 
@@ -1375,6 +1439,7 @@ class TradingBot:
                 )
 
             watchdog_task = asyncio.create_task(self._watchdog_loop(event), name="risk-watchdog")
+            monitor_task = asyncio.create_task(self._position_monitor_loop(event), name="position-monitor")
 
             if hasattr(self.data_stream, "start_buffering"):
                 self.data_stream.start_buffering()
@@ -1449,7 +1514,7 @@ class TradingBot:
                 trading_started = True
 
             _, pending = await asyncio.wait(
-                {stream_task, watchdog_task},
+                {stream_task, watchdog_task, monitor_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
             event.set()
@@ -1462,18 +1527,18 @@ class TradingBot:
                 stream_exc = stream_task.exception()
         except asyncio.CancelledError:
             event.set()
-            for task in (stream_task, watchdog_task):
+            for task in (stream_task, watchdog_task, monitor_task):
                 if task is not None and not task.done():
                     task.cancel()
-            tasks_to_await = [t for t in (stream_task, watchdog_task) if t is not None]
+            tasks_to_await = [t for t in (stream_task, watchdog_task, monitor_task) if t is not None]
             if tasks_to_await:
                 await asyncio.gather(*tasks_to_await, return_exceptions=True)
         except BaseException:
             event.set()
-            for task in (stream_task, watchdog_task):
+            for task in (stream_task, watchdog_task, monitor_task):
                 if task is not None and not task.done():
                     task.cancel()
-            tasks_to_await = [t for t in (stream_task, watchdog_task) if t is not None]
+            tasks_to_await = [t for t in (stream_task, watchdog_task, monitor_task) if t is not None]
             if tasks_to_await:
                 await asyncio.gather(*tasks_to_await, return_exceptions=True)
             raise

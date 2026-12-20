@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
+
 from trading_1m.config import IndicatorConfig, SessionConfig, StrategyConfig
 from trading_1m.indicators import SessionIndicatorEngine
 from trading_1m.models import ManagedPosition, OptionSideType, SignalType
@@ -305,3 +307,76 @@ def test_evaluate_position_risk_breakeven_and_trailing_stops() -> None:
     assert sig_tr is not None
     assert sig_tr.signal_type == SignalType.EXIT
     assert sig_tr.metadata["exit_type"] == "trailing_stop"
+
+
+def test_position_risk_breakeven_and_trailing_disabled_when_zero() -> None:
+    entry_t = make_et_dt(2026, 5, 11, 10, 0)
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(
+            option_stop_loss_pct=0.15,
+            option_take_profit_pct=0.35,
+            breakeven_trigger_pct=0.0,
+            trailing_stop_activation_pct=0.0,
+            max_hold_minutes=30,
+        )
+    )
+    pos = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t,
+    )
+    pos.update_mark(2.50)  # +25%
+    pos.update_mark(2.00)  # back to 0%, neither BE nor trailing active
+    assert pos.trailing_stop_active is False
+    assert strategy.evaluate_position_risk(pos, entry_t + timedelta(minutes=1)) is None
+
+
+def test_position_risk_short_direction_hwm_and_trailing() -> None:
+    entry_t = make_et_dt(2026, 5, 11, 10, 0)
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(
+            option_stop_loss_pct=0.20,
+            option_take_profit_pct=0.40,
+            breakeven_trigger_pct=0.12,
+            trailing_stop_activation_pct=0.18,
+            trailing_stop_distance_pct=0.08,
+        )
+    )
+    pos = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t,
+        direction=-1,
+    )
+    pos.update_mark(1.60)  # +20% for short
+    assert pos.high_water_mark_price == pytest.approx(1.60)
+    assert strategy.evaluate_position_risk(pos, entry_t + timedelta(seconds=10)) is None
+    assert pos.trailing_stop_active is True
+    pos.update_mark(1.75)  # +9.375% adverse move from 1.60 HWM
+    sig = strategy.evaluate_position_risk(pos, entry_t + timedelta(seconds=20))
+    assert sig is not None
+    assert sig.metadata["exit_type"] == "trailing_stop"
+
+
+def test_position_risk_time_stop_without_current_price() -> None:
+    entry_t = make_et_dt(2026, 5, 11, 10, 0)
+    strategy = VwapReclaimRejectionStrategy(StrategyConfig(max_hold_minutes=10))
+    pos = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t,
+        current_price=None,
+    )
+    assert strategy.evaluate_position_risk(pos, entry_t + timedelta(minutes=9, seconds=59)) is None
+    sig = strategy.evaluate_position_risk(pos, entry_t + timedelta(minutes=10))
+    assert sig is not None
+    assert sig.metadata["exit_type"] == "time_stop"

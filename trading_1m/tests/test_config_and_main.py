@@ -2698,3 +2698,213 @@ def test_trailing_and_position_monitor_config_env_overrides(tmp_path, monkeypatc
     assert cfg.strategy.trailing_stop_activation_pct == pytest.approx(0.20)
     assert cfg.strategy.trailing_stop_distance_pct == pytest.approx(0.07)
     assert cfg.position_monitor_interval_seconds == pytest.approx(1.5)
+
+
+@pytest.mark.asyncio
+async def test_position_monitor_subminute_exit_and_flatten_preemption(bot_config) -> None:
+    from alpaca.trading.enums import OrderSide
+    from trading_1m.models import ExecutionResult, ManagedPosition, OptionQuote
+
+    bot_config.strategy.option_stop_loss_pct = 0.15
+    bot_config.strategy.trailing_stop_activation_pct = 0.18
+    bot_config.strategy.trailing_stop_distance_pct = 0.08
+    bot_config.position_monitor_interval_seconds = 2.0
+
+    # 1. Sub-minute batched quote polling triggers trailing stop & stop-loss without waiting for 1m bar
+    sym1 = "SPY260511C00500000"
+    sym2 = "SPY260511P00500000"
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym1,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym2,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.PUT,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+
+    quote_batches: list[list[str]] = []
+    exit_calls: list[tuple[str, bool]] = []
+    current_quotes = {
+        sym1: OptionQuote(symbol=sym1, bid_price=2.39, ask_price=2.41, bid_size=10, ask_size=10),
+        sym2: OptionQuote(symbol=sym2, bid_price=1.99, ask_price=2.01, bid_size=10, ask_size=10),
+    }
+
+    class _MonitorExecutor:
+        has_broker_mutation = False
+
+        async def get_latest_quotes(self, symbols):
+            quote_batches.append(list(symbols))
+            return {s: current_quotes[s] for s in symbols if s in current_quotes}
+
+        async def execute_limit_order(self, *, symbol, qty, side, urgent=False, is_stop_out=False, **kwargs):
+            exit_calls.append((symbol, is_stop_out))
+            return ExecutionResult(
+                success=True,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=qty,
+                filled_qty=qty,
+                avg_fill_price=current_quotes[symbol].bid_price,
+                order_id=f"ord-{symbol}",
+                status="filled",
+                attempts=1,
+                filled_at=make_et_dt(2026, 5, 11, 10, 0, 12),
+            )
+
+        async def get_session_calendar(self, _d):
+            return None
+
+        async def flatten_all_positions(self):
+            return True, []
+
+    cur_ts = [make_et_dt(2026, 5, 11, 10, 0, 5)]
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=_MonitorExecutor(),  # type: ignore[arg-type]
+        clock=lambda: cur_ts[0],
+    )
+    bot._schedule_checked_date = date(2026, 5, 11)
+
+    # Tick 1: sym1 hits +20% (activates trailing stop), sym2 flat -> 1 batched request, 0 exits
+    await bot.position_monitor_tick()
+    assert len(quote_batches) == 1
+    assert set(quote_batches[0]) == {sym1, sym2}
+    assert rm.open_positions[sym1].trailing_stop_active is True
+    assert exit_calls == []
+
+    # Tick 2 (12s later, intra-minute): sym1 drops to 2.18 (-9.2% from 2.40 HWM), sym2 drops to 1.65 (-17.5% <= -15% SL)
+    cur_ts[0] = make_et_dt(2026, 5, 11, 10, 0, 17)
+    current_quotes[sym1] = OptionQuote(symbol=sym1, bid_price=2.17, ask_price=2.19, bid_size=10, ask_size=10)
+    current_quotes[sym2] = OptionQuote(symbol=sym2, bid_price=1.64, ask_price=1.66, bid_size=10, ask_size=10)
+    await bot.position_monitor_tick()
+    assert len(quote_batches) == 2
+    assert set(exit_calls) == {(sym1, False), (sym2, True)}
+    assert rm.open_positions == {}
+
+    # Tick 3 when flat: 0 quote requests emitted
+    await bot.position_monitor_tick()
+    assert len(quote_batches) == 2
+
+    # 2. 15:30 ET flatten preempts in-flight monitor quote polling without blocking
+    rm_flat = RiskManager(bot_config.risk, bot_config.session)
+    rm_flat.reset_session(date(2026, 5, 11))
+    rm_flat.record_position_opened(
+        ManagedPosition(
+            symbol=sym1,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 15, 10),
+        )
+    )
+    poll_started = asyncio.Event()
+    flatten_called = asyncio.Event()
+
+    class _SlowQuoteFlattenExec:
+        has_broker_mutation = False
+
+        async def get_latest_quotes(self, symbols):
+            poll_started.set()
+            await asyncio.sleep(5.0)
+            return {}
+
+        async def get_session_calendar(self, _d):
+            return None
+
+        async def flatten_all_positions(self):
+            flatten_called.set()
+            return True, []
+
+    flat_clock = [make_et_dt(2026, 5, 11, 15, 29, 59)]
+    bot_flat = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_flat,
+        executor=_SlowQuoteFlattenExec(),  # type: ignore[arg-type]
+        clock=lambda: flat_clock[0],
+    )
+    bot_flat._schedule_checked_date = date(2026, 5, 11)
+
+    monitor_coro = asyncio.create_task(bot_flat.position_monitor_tick())
+    await asyncio.wait_for(poll_started.wait(), timeout=1.0)
+    flat_clock[0] = make_et_dt(2026, 5, 11, 15, 30, 0)
+    await asyncio.wait_for(bot_flat.watchdog_tick(), timeout=1.0)
+    await asyncio.wait_for(monitor_coro, timeout=1.0)
+    assert flatten_called.is_set()
+    assert rm_flat.flattened_today is True
+
+
+@pytest.mark.asyncio
+async def test_position_monitor_triggers_daily_loss_exit_and_respects_rate_budget(bot_config) -> None:
+    from trading_1m.models import ExecutionResult, ManagedPosition, OptionQuote
+
+    # Default interval 2.0s -> <= 30 req/min
+    assert 60.0 / bot_config.position_monitor_interval_seconds <= 30.0
+
+    bot_config.risk.max_daily_loss_usd = 100.0
+    bot_config.strategy.option_stop_loss_pct = 0.50
+    sym = "SPY260511C00500000"
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    exits: list[tuple[str, bool]] = []
+
+    class _DailyLossExec:
+        has_broker_mutation = False
+
+        async def get_latest_quotes(self, symbols):
+            # -0.60 * 2 * 100 = -$120 unrealized loss > $100 daily limit
+            return {sym: OptionQuote(symbol=sym, bid_price=1.39, ask_price=1.41, bid_size=10, ask_size=10)}
+
+        async def execute_limit_order(self, *, symbol, qty, side, is_stop_out=False, **kwargs):
+            exits.append((symbol, is_stop_out))
+            return ExecutionResult(
+                success=True,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=qty,
+                filled_qty=qty,
+                avg_fill_price=1.39,
+                order_id="ord-dl",
+                status="filled",
+                attempts=1,
+                filled_at=make_et_dt(2026, 5, 11, 10, 0, 4),
+            )
+
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=_DailyLossExec(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0, 4),
+    )
+    bot._schedule_checked_date = date(2026, 5, 11)
+    await bot.position_monitor_tick()
+    assert exits == [(sym, True)]
+    assert rm.open_positions == {}
