@@ -1780,3 +1780,30 @@ async def test_shared_mode_entry_requires_durable_intent_and_filled_intent_is_re
     )
     assert res_flip.status == "aborted_before_submit"
     assert tr_flip.submitted_orders == []
+
+
+def test_option_quote_greeks_fields_optional_and_preserved() -> None:
+    q_default = OptionQuote(symbol="SPY260511C00500000", bid_price=1.95, ask_price=2.05, bid_size=10, ask_size=10)
+    assert q_default.is_valid is True
+    assert q_default.delta is None
+    assert q_default.gamma is None
+    assert q_default.theta is None
+    assert q_default.implied_volatility is None
+
+    q_greeks = OptionQuote(
+        symbol="SPY260511C00500000",
+        bid_price=1.95,
+        ask_price=2.05,
+        bid_size=10,
+        ask_size=10,
+        timestamp=make_et_dt(2026, 5, 11, 10, 0),
+        delta=0.51,
+        gamma=0.08,
+        theta=-0.12,
+        implied_volatility=0.19,
+    )
+    assert q_greeks.is_valid is True
+    assert q_greeks.delta == pytest.approx(0.51)
+    assert q_greeks.gamma == pytest.approx(0.08)
+    assert q_greeks.theta == pytest.approx(-0.12)
+    assert q_greeks.implied_volatility == pytest.approx(0.19)

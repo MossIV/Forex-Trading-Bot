@@ -128,6 +128,10 @@ class OptionQuote:
     bid_size: int
     ask_size: int
     timestamp: datetime | None = None
+    delta: float | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    implied_volatility: float | None = None
 
     def __post_init__(self) -> None:
         if self.timestamp is not None:
