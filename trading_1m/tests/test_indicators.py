@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 import pytest
 
 from trading_1m.config import IndicatorConfig, SessionConfig
-from trading_1m.indicators import SessionIndicatorEngine
+from trading_1m.indicators import SessionIndicatorEngine, build_tod_volume_profile
 from trading_1m.models import BarData, ET_TZ
 
 from conftest import make_bar, make_et_dt, utc_dt
@@ -219,3 +219,28 @@ def test_post_market_bar_before_rth_baseline_returns_none() -> None:
     # Pre-market only (no RTH bars) followed by post-market -> must NOT emit pre-market VWAP as RTH baseline
     assert engine.update(make_bar(make_et_dt(2026, 5, 12, 9, 0), volume=500.0, vwap=490.0)) is not None
     assert engine.update(make_bar(make_et_dt(2026, 5, 12, 16, 5), volume=500.0, vwap=510.0)) is None
+
+
+def test_build_tod_volume_profile_median_and_window_limits() -> None:
+    bars: list[BarData] = []
+    # 25 trading days; days 0..4 have 999_999 volume (should be dropped by max_days=20),
+    # days 5..24 have volumes 100..290 -> median of [100, 110, ..., 290] at 09:30 is 195.0.
+    for d in range(25):
+        day = make_et_dt(2026, 4, 1, 9, 30) + timedelta(days=d)
+        vol_930 = 999_999.0 if d < 5 else float(100 + (d - 5) * 10)
+        bars.append(make_bar(day, volume=vol_930, vwap=500.0))
+        if d < 2:
+            # Only 2 days have 09:31 -> below min_days=3
+            bars.append(make_bar(day + timedelta(minutes=1), volume=500.0, vwap=500.0))
+
+    profile = build_tod_volume_profile(bars, min_days=3, max_days=20)
+    assert time(9, 30) in profile
+    assert profile[time(9, 30)] == pytest.approx(195.0)
+    assert time(9, 31) not in profile
+
+    engine = SessionIndicatorEngine()
+    engine.set_tod_volume_profile(profile)
+    assert engine.tod_volume_profile[time(9, 30)] == pytest.approx(195.0)
+    engine.reset()
+    # Session reset preserves multi-day TOD profile
+    assert time(9, 30) in engine.tod_volume_profile

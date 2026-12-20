@@ -26,7 +26,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from trading_1m.config import BotConfig, LoggingConfig, load_config
     from trading_1m.data_stream import MarketDataStream
-    from trading_1m.indicators import SessionIndicatorEngine
+    from trading_1m.indicators import SessionIndicatorEngine, build_tod_volume_profile
     from trading_1m.models import (
         ET_TZ,
         BarData,
@@ -47,7 +47,7 @@ if __package__ in (None, ""):
 else:
     from .config import BotConfig, LoggingConfig, load_config
     from .data_stream import MarketDataStream
-    from .indicators import SessionIndicatorEngine
+    from .indicators import SessionIndicatorEngine, build_tod_volume_profile
     from .models import (
         ET_TZ,
         BarData,
@@ -389,6 +389,40 @@ class TradingBot:
 
         logger.info("Seeded %d regular-session bars for %s into indicators.", seeded, ts_et.date())
         return seeded
+
+    async def load_tod_volume_profile(
+        self,
+        session_date: date,
+        *,
+        lookback_days: int = 30,
+        cache_dir: str | Path | None = None,
+    ) -> int:
+        """Load 20-day time-of-day median volume profile for ``session_date``."""
+        if self.stock_data_client is None:
+            return 0
+        start_date = session_date - timedelta(days=lookback_days)
+        end_date = session_date - timedelta(days=1)
+        if end_date < start_date:
+            return 0
+        try:
+            start_dt = datetime.combine(start_date, time(0, 0), tzinfo=ET_TZ)
+            end_dt = datetime.combine(end_date, time(23, 59, 59), tzinfo=ET_TZ)
+            raw_bars = await self._fetch_raw_session_bars(start_dt, end_dt)
+            if not raw_bars:
+                return 0
+            bars = [self.data_stream._to_bar_data(item) for item in raw_bars]
+            rth_bars = [
+                b
+                for b in bars
+                if b.session_date < session_date and self.indicators.is_in_session(b.timestamp)
+            ]
+            profile = build_tod_volume_profile(rth_bars, min_days=3, max_days=20)
+            self.indicators.set_tod_volume_profile(profile)
+            logger.info("Loaded TOD volume profile (%d minute buckets) for %s.", len(profile), session_date)
+            return len(profile)
+        except Exception as exc:
+            logger.warning("Failed to load TOD volume profile for %s (%s); using rolling RVOL fallback.", session_date, exc)
+            return 0
 
     def _infer_option_side(self, symbol: str) -> OptionSideType:
         match = _OCC_SIDE_RE.match(symbol.upper())
@@ -1510,6 +1544,14 @@ class TradingBot:
                 await self.data_stream.flush_buffered_bars(**flush_kwargs)
 
             if not event.is_set():
+                if (
+                    not self.dry_run
+                    and not self.indicators.tod_volume_profile
+                    and not self.risk_manager.should_flatten(to_et(self._clock()))
+                    and not self.risk_manager.flattened_today
+                    and self.config.risk.state_file is not None
+                ):
+                    await self.load_tod_volume_profile(to_et(self._clock()).date())
                 self._startup_ready = True
                 trading_started = True
 

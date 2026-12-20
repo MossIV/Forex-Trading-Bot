@@ -2,16 +2,52 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterable
+from datetime import date, datetime, time
 import logging
 import math
-from collections import deque
-from datetime import date, datetime
+import statistics
 from typing import Literal
 
 from .config import IndicatorConfig, SessionConfig
 from .models import BarData, IndicatorSnapshot, to_et
 
 logger = logging.getLogger(__name__)
+
+
+def build_tod_volume_profile(
+    bars: Iterable[BarData],
+    *,
+    min_days: int = 3,
+    max_days: int = 20,
+) -> dict[time, float]:
+    """Compute per-minute ET median volume across up to ``max_days`` recent sessions."""
+    by_day_time: dict[date, dict[time, float]] = {}
+    for bar in bars:
+        ts_et = to_et(bar.timestamp)
+        bucket = ts_et.timetz().replace(tzinfo=None, second=0, microsecond=0)
+        day_map = by_day_time.setdefault(ts_et.date(), {})
+        day_map[bucket] = float(bar.volume)
+
+    if not by_day_time:
+        return {}
+
+    selected_days = sorted(by_day_time.keys())[-max(1, max_days) :]
+    buckets: dict[time, list[float]] = {}
+    for d in selected_days:
+        for bucket, vol in by_day_time[d].items():
+            if vol >= 0.0:
+                buckets.setdefault(bucket, []).append(vol)
+
+    profile: dict[time, float] = {}
+    req_days = max(1, min_days)
+    for bucket, vols in buckets.items():
+        if len(vols) >= req_days:
+            med = float(statistics.median(vols))
+            if med > 0.0:
+                profile[bucket] = med
+    return profile
 
 
 class SessionIndicatorEngine:
@@ -45,6 +81,23 @@ class SessionIndicatorEngine:
         self._volume_history: deque[float] = deque(maxlen=self.indicator_config.rvol_window)
         self._seen_minutes: set[datetime] = set()
         self._last_minute: datetime | None = None
+        self._tod_volume_profile: dict[time, float] = {}
+
+    @property
+    def tod_volume_profile(self) -> dict[time, float]:
+        """Return copy of the active time-of-day median volume profile."""
+        return dict(self._tod_volume_profile)
+
+    def set_tod_volume_profile(self, profile: dict[time, float] | None) -> None:
+        """Attach or clear the per-minute ET median volume baseline."""
+        if not profile:
+            self._tod_volume_profile = {}
+            return
+        self._tod_volume_profile = {
+            k.replace(second=0, microsecond=0, tzinfo=None): float(v)
+            for k, v in profile.items()
+            if float(v) > 0.0
+        }
 
     @property
     def session_date(self) -> date | None:

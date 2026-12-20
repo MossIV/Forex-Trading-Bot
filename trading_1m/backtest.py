@@ -19,7 +19,7 @@ from alpaca.trading.enums import OrderSide
 
 from .backtest_data import BarCache, fetch_historical_bars, load_bars_from_csv
 from .config import BotConfig, load_config
-from .indicators import SessionIndicatorEngine
+from .indicators import SessionIndicatorEngine, build_tod_volume_profile
 from .models import (
     ET_TZ,
     BarData,
@@ -592,6 +592,11 @@ class BacktestEngine:
         equity_curve: list[tuple[datetime, float]] = []
         cumulative_realized = 0.0
         open_meta: dict[str, dict[str, Any]] = {}
+        prior_sessions: list[tuple[date, list[BarData]]] = []
+        current_session_bars: list[BarData] = []
+        active_session_date: date | None = sorted_bars[0].session_date if sorted_bars else None
+
+        bars_processed = 0
 
         def _close_position(
             pos: ManagedPosition,
@@ -638,6 +643,18 @@ class BacktestEngine:
 
         bars_processed = 0
         for bar in sorted_bars:
+            if active_session_date is not None and bar.session_date > active_session_date:
+                if current_session_bars:
+                    prior_sessions.append((active_session_date, current_session_bars))
+                    prior_sessions = prior_sessions[-20:]
+                    current_session_bars = []
+                flat_prior = [b for _, sess_bars in prior_sessions for b in sess_bars]
+                self.indicators.set_tod_volume_profile(
+                    build_tod_volume_profile(flat_prior, min_days=3, max_days=20)
+                )
+                active_session_date = bar.session_date
+            current_session_bars.append(bar)
+
             if (
                 self.risk_manager.session_date is None
                 or bar.session_date > self.risk_manager.session_date
