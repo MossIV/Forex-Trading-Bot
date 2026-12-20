@@ -18,6 +18,7 @@ from trading_1m.backtest import (
     compute_metrics,
     format_tearsheet,
     main as backtest_main,
+    run_walk_forward_ab,
 )
 from trading_1m.backtest_data import BarCache, fetch_historical_bars, load_bars_from_csv
 from trading_1m.config import DataFeedChoice
@@ -398,4 +399,138 @@ def test_backtest_cli_csv_and_json_report(tmp_path) -> None:
     assert report["bars_processed"] == 60
     assert "metrics" in report
     assert "exit_reason_breakdown" in report["metrics"]
+
+
+def _build_multi_regime_session(session_date: date, day_idx: int) -> list[BarData]:
+    """Build a 390-bar session alternating clean trend days and choppy VWAP-crossing days."""
+    bars: list[BarData] = []
+    start_dt = datetime(session_date.year, session_date.month, session_date.day, 9, 30, tzinfo=ET_TZ)
+    base = 500.0 + (day_idx % 5)
+    is_chop_day = (day_idx % 2 == 1)
+
+    for i in range(390):
+        ts = start_dt + timedelta(minutes=i)
+        # U-shaped intraday volume profile (high open/close, lower midday)
+        tod_base = 2000.0 if i < 30 or i > 350 else 800.0
+        if is_chop_day:
+            # Oscillate rapidly around flat VWAP with midday volume spikes -> whipsaw traps for baseline
+            up = (i % 2 == 0)
+            o = base - 0.15 if up else base + 0.15
+            c = base + 0.20 if up else base - 0.20
+            vol = tod_base * 2.2 if (60 <= i <= 260 and i % 5 == 2) else tod_base
+            vwap = base
+        else:
+            # Clean morning uptrend + pullback below cumulative VWAP + trend-aligned reclaim
+            if i < 115:
+                o = base + i * 0.03
+                c = o + 0.04
+                vol = tod_base
+                vwap = base + i * 0.015
+            elif i == 115:
+                # Dip cleanly below cumulative session VWAP (~base + 0.85)
+                o = base + 1.00
+                c = base + 0.40
+                vol = tod_base
+                vwap = base + 0.50
+            elif i == 116:
+                # Trend-aligned VWAP reclaim with strong TOD RVOL spike
+                o = base + 0.60
+                c = base + 1.40
+                vol = tod_base * 3.0
+                vwap = base + 1.10
+            elif 117 <= i <= 145:
+                o = base + 1.40 + (i - 117) * 0.16
+                c = o + 0.16
+                vol = tod_base * 1.1
+                vwap = base + 1.10 + (i - 116) * 0.04
+            elif i == 215:
+                # Second pullback dip below cumulative VWAP
+                o = base + 2.20
+                c = base + 0.80
+                vol = tod_base
+                vwap = base + 1.00
+            elif i == 216:
+                # Afternoon trend-aligned reclaim
+                o = base + 0.90
+                c = base + 2.20
+                vol = tod_base * 3.0
+                vwap = base + 1.60
+            elif 217 <= i <= 245:
+                o = base + 2.80 + (i - 217) * 0.16
+                c = o + 0.16
+                vol = tod_base * 1.1
+                vwap = base + 2.30 + (i - 216) * 0.04
+            else:
+                o = base + 6.0
+                c = o + 0.02
+                vol = tod_base
+                vwap = base + 3.0
+        h = max(o, c) + 0.12
+        l = min(o, c) - 0.12
+        bars.append(
+            BarData(
+                symbol="SPY",
+                timestamp=ts,
+                open=round(o, 2),
+                high=round(h, 2),
+                low=round(l, 2),
+                close=round(c, 2),
+                volume=vol,
+                vwap=round(vwap, 2),
+            )
+        )
+    return bars
+
+
+def test_walk_forward_ab_validation_improves_oos_risk_adjusted_performance(bot_config) -> None:
+    bot_config.risk.state_file = None
+    bars: list[BarData] = []
+    cur = date(2026, 1, 5)
+    days_added = 0
+    while days_added < 60:
+        if cur.weekday() < 5:
+            bars.extend(_build_multi_regime_session(cur, days_added))
+            days_added += 1
+        cur += timedelta(days=1)
+
+    baseline_cfg = bot_config.model_copy(
+        update={
+            "strategy": bot_config.strategy.model_copy(
+                update={
+                    "rvol_mode": "rolling",
+                    "max_vwap_crosses_30m": 999,
+                    "require_htf_trend_alignment": False,
+                    "vwap_stop_atr_buffer": 0.0,
+                    "breakeven_trigger_pct": 0.0,
+                    "trailing_stop_activation_pct": 0.0,
+                }
+            )
+        }
+    )
+    enhanced_cfg = bot_config.model_copy(
+        update={
+            "strategy": bot_config.strategy.model_copy(
+                update={
+                    "rvol_mode": "tod",
+                    "max_vwap_crosses_30m": 4,
+                    "require_htf_trend_alignment": True,
+                    "vwap_stop_atr_buffer": 0.5,
+                }
+            )
+        }
+    )
+
+    ab = run_walk_forward_ab(bars, baseline_cfg, enhanced_cfg, is_fraction=0.5)
+    assert ab.enhanced_oos.trades_per_month >= 15.0
+    pf_improved = (
+        ab.enhanced_oos.profit_factor >= ab.baseline_oos.profit_factor * 1.20
+        if ab.baseline_oos.profit_factor > 0.0
+        else ab.enhanced_oos.profit_factor > 0.0
+    )
+    dd_reduced = (
+        ab.enhanced_oos.max_drawdown_usd <= ab.baseline_oos.max_drawdown_usd * 0.75
+        if ab.baseline_oos.max_drawdown_usd > 0.0
+        else True
+    )
+    assert pf_improved or dd_reduced
 

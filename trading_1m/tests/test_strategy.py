@@ -628,3 +628,89 @@ def test_atr_vwap_stop_buffer_prevents_hair_trigger_invalidation() -> None:
     sig_exit = strat.evaluate(snap_exit, pos)
     assert sig_exit.signal_type == SignalType.EXIT
     assert sig_exit.metadata["exit_type"] == "stop_loss"
+
+
+def test_tod_rvol_falls_back_to_rolling_when_bucket_missing() -> None:
+    strat = VwapReclaimRejectionStrategy(
+        StrategyConfig(min_bars_since_open=2, rvol_threshold=1.5, rvol_mode="tod", require_htf_trend_alignment=False)
+    )
+    prev_b = make_bar(make_et_dt(2026, 5, 11, 10, 0), open_=500.0, close=499.5, volume=1000.0, vwap=500.0)
+    strat.seed_snapshot(
+        IndicatorSnapshot(
+            bar=prev_b,
+            session_date=prev_b.session_date,
+            bar_index=10,
+            vwap=500.0,
+            vwap_std=1.0,
+            upper_1sigma=501.0,
+            lower_1sigma=499.0,
+            upper_2sigma=502.0,
+            lower_2sigma=498.0,
+            rvol=1.0,
+            avg_volume=1000.0,
+            cum_volume=10_000.0,
+            tod_rvol=None,
+        )
+    )
+    cur_b = make_bar(make_et_dt(2026, 5, 11, 10, 1), open_=499.6, close=500.4, volume=2000.0, vwap=500.0)
+    sig = strat.evaluate(
+        IndicatorSnapshot(
+            bar=cur_b,
+            session_date=cur_b.session_date,
+            bar_index=11,
+            vwap=500.0,
+            vwap_std=1.0,
+            upper_1sigma=501.0,
+            lower_1sigma=499.0,
+            upper_2sigma=502.0,
+            lower_2sigma=498.0,
+            rvol=2.0,
+            avg_volume=1000.0,
+            cum_volume=12_000.0,
+            tod_rvol=None,  # Missing TOD bucket -> falls back to rolling rvol=2.0
+        ),
+        None,
+    )
+    assert sig.signal_type == SignalType.BUY_CALL
+
+
+def test_htf_trend_blocks_put_in_uptrend_and_allows_when_disabled() -> None:
+    prev_b = make_bar(make_et_dt(2026, 5, 11, 11, 0), open_=500.0, close=500.4, volume=1000.0, vwap=500.0)
+    cur_b = make_bar(make_et_dt(2026, 5, 11, 11, 1), open_=500.3, close=499.6, volume=2500.0, vwap=500.0)
+    prev_snap = IndicatorSnapshot(
+        bar=prev_b,
+        session_date=prev_b.session_date,
+        bar_index=30,
+        vwap=500.0,
+        vwap_std=1.0,
+        upper_1sigma=501.0,
+        lower_1sigma=499.0,
+        upper_2sigma=502.0,
+        lower_2sigma=498.0,
+        rvol=1.0,
+        avg_volume=1000.0,
+        cum_volume=30_000.0,
+        ema_5m_trend=1,
+    )
+    cur_snap = IndicatorSnapshot(
+        bar=cur_b,
+        session_date=cur_b.session_date,
+        bar_index=31,
+        vwap=500.0,
+        vwap_std=1.0,
+        upper_1sigma=501.0,
+        lower_1sigma=499.0,
+        upper_2sigma=502.0,
+        lower_2sigma=498.0,
+        rvol=2.5,
+        avg_volume=1000.0,
+        cum_volume=32_500.0,
+        ema_5m_trend=1,
+    )
+    strat_aligned = VwapReclaimRejectionStrategy(StrategyConfig(min_bars_since_open=2, require_htf_trend_alignment=True))
+    strat_aligned.seed_snapshot(prev_snap)
+    assert strat_aligned.evaluate(cur_snap, None).signal_type == SignalType.HOLD
+
+    strat_unfiltered = VwapReclaimRejectionStrategy(StrategyConfig(min_bars_since_open=2, require_htf_trend_alignment=False))
+    strat_unfiltered.seed_snapshot(prev_snap)
+    assert strat_unfiltered.evaluate(cur_snap, None).signal_type == SignalType.BUY_PUT

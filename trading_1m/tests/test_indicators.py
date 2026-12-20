@@ -304,3 +304,33 @@ def test_ema_5m_trend_bearish_and_session_reset_clears_extended_state() -> None:
     assert next_day.vwap_slope is None
     assert next_day.ema_5m_trend == 0
     assert next_day.vwap_cross_count_30m == 0
+
+
+def test_tod_volume_profile_empty_and_post_market_safety() -> None:
+    assert build_tod_volume_profile([]) == {}
+    engine = SessionIndicatorEngine(
+        IndicatorConfig(rvol_window=3, rvol_min_periods=1),
+        SessionConfig(include_extended_hours=True),
+    )
+    engine.set_tod_volume_profile({time(9, 30): 500.0})
+    s1 = engine.update(make_bar(make_et_dt(2026, 5, 11, 9, 30), open_=500.0, high=501.0, low=499.0, close=500.5, volume=1000.0, vwap=500.0))
+    assert s1 is not None and s1.tod_rvol == pytest.approx(2.0)
+    post = engine.update(make_bar(make_et_dt(2026, 5, 11, 16, 5), volume=1000.0, vwap=505.0))
+    assert post is not None and post.vwap == pytest.approx(500.0)
+
+
+def test_vwap_cross_count_30m_ignores_exact_vwap_touches_and_slides_window() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=3, rvol_min_periods=1), SessionConfig())
+    last_snap = None
+    # First 5 bars cross VWAP 4 times; next 30 bars stay strictly above VWAP -> cross count slides back to 0.
+    for i in range(35):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        if i < 5:
+            close = 500.5 if i % 2 == 0 else 499.5
+        elif i == 5:
+            close = 500.0  # exact touch does not add spurious flip
+        else:
+            close = 500.5
+        last_snap = engine.update(make_bar(ts, open_=500.0, high=501.0, low=499.0, close=close, volume=1000.0, vwap=500.0))
+    assert last_snap is not None
+    assert last_snap.vwap_cross_count_30m == 0

@@ -573,11 +573,16 @@ class BacktestEngine:
     def _effective_dte(self, ts_et: datetime) -> int:
         return self.config.options.target_dte
 
-    def run(self, bars: list[BarData]) -> BacktestResult:
+    def run(
+        self,
+        bars: list[BarData],
+        *,
+        initial_tod_profile: dict[time, float] | None = None,
+    ) -> BacktestResult:
         """Replay normalized 1m bars chronologically with zero look-ahead."""
         sorted_bars = sorted(bars, key=lambda b: b.timestamp)
         self.indicators.reset()
-        self.indicators.set_tod_volume_profile(None)
+        self.indicators.set_tod_volume_profile(initial_tod_profile)
         self.risk_manager = RiskManager(
             self.config.risk,
             self.config.session,
@@ -650,9 +655,10 @@ class BacktestEngine:
                     prior_sessions = prior_sessions[-20:]
                     current_session_bars = []
                 flat_prior = [b for _, sess_bars in prior_sessions for b in sess_bars]
-                self.indicators.set_tod_volume_profile(
-                    build_tod_volume_profile(flat_prior, min_days=3, max_days=20)
-                )
+                if len(prior_sessions) >= 3 or not initial_tod_profile:
+                    profile = build_tod_volume_profile(flat_prior, min_days=3, max_days=20)
+                    if profile:
+                        self.indicators.set_tod_volume_profile(profile)
                 active_session_date = bar.session_date
             current_session_bars.append(bar)
 
@@ -660,7 +666,7 @@ class BacktestEngine:
                 self.risk_manager.session_date is None
                 or bar.session_date > self.risk_manager.session_date
             ):
-                self.risk_manager.reset_session(bar.session_date)
+                self.risk_manager.reset_session(bar.session_date, clear_kill_switch=True)
                 self.strategy.on_session_reset(bar.session_date)
 
             if self.risk_manager.should_flatten(bar.timestamp):
@@ -777,12 +783,63 @@ class BacktestEngine:
         )
 
 
+@dataclass(frozen=True)
+class WalkForwardABResult:
+    """In-sample / out-of-sample A/B comparison between baseline and enhanced configs."""
+
+    is_dates: tuple[date, date]
+    oos_dates: tuple[date, date]
+    baseline_is: BacktestMetrics
+    baseline_oos: BacktestMetrics
+    enhanced_is: BacktestMetrics
+    enhanced_oos: BacktestMetrics
+
+
+def run_walk_forward_ab(
+    bars: list[BarData],
+    baseline_config: BotConfig,
+    enhanced_config: BotConfig,
+    *,
+    is_fraction: float = 0.5,
+) -> WalkForwardABResult:
+    """Split bars by session date into IS/OOS windows and compare baseline vs enhanced."""
+    sorted_bars = sorted(bars, key=lambda b: b.timestamp)
+    session_dates = sorted({b.session_date for b in sorted_bars})
+    if len(session_dates) < 2:
+        raise ValueError("Walk-forward A/B requires at least 2 distinct session dates.")
+
+    split_idx = max(1, min(len(session_dates) - 1, int(len(session_dates) * is_fraction)))
+    is_day_set = set(session_dates[:split_idx])
+    oos_day_set = set(session_dates[split_idx:])
+    is_bars = [b for b in sorted_bars if b.session_date in is_day_set]
+    oos_bars = [b for b in sorted_bars if b.session_date in oos_day_set]
+
+    is_tod_profile = build_tod_volume_profile(is_bars, min_days=3, max_days=20)
+    base_is = BacktestEngine(baseline_config).run(is_bars).metrics()
+    base_oos = BacktestEngine(baseline_config).run(oos_bars).metrics()
+    enh_is = BacktestEngine(enhanced_config).run(is_bars).metrics()
+    enh_oos = BacktestEngine(enhanced_config).run(
+        oos_bars,
+        initial_tod_profile=is_tod_profile or None,
+    ).metrics()
+
+    return WalkForwardABResult(
+        is_dates=(session_dates[0], session_dates[split_idx - 1]),
+        oos_dates=(session_dates[split_idx], session_dates[-1]),
+        baseline_is=base_is,
+        baseline_oos=base_oos,
+        enhanced_is=enh_is,
+        enhanced_oos=enh_oos,
+    )
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Deterministic replay backtester for trading_1m.")
     parser.add_argument("--start", type=str, required=True, help="Start date YYYY-MM-DD")
     parser.add_argument("--end", type=str, required=True, help="End date YYYY-MM-DD")
     parser.add_argument("--csv", type=str, default=None, help="Optional CSV file of 1m bars")
     parser.add_argument("--use-option-bars", action="store_true", help="Use Alpaca option bars when available")
+    parser.add_argument("--ab-compare", action="store_true", help="Run IS/OOS baseline vs enhanced A/B comparison")
     parser.add_argument("--json-out", type=str, default=None, help="Optional path for JSON report")
     parser.add_argument("--env-file", type=str, default=None, help="Optional .env config path")
     return parser
@@ -834,6 +891,43 @@ def main(argv: list[str] | None = None) -> int:
                 target_dte=config.options.target_dte,
             ),
         )
+
+    if args.ab_compare:
+        baseline_cfg = config.model_copy(
+            update={
+                "strategy": config.strategy.model_copy(
+                    update={
+                        "rvol_mode": "rolling",
+                        "max_vwap_crosses_30m": 999,
+                        "require_htf_trend_alignment": False,
+                        "vwap_stop_atr_buffer": 0.0,
+                    }
+                )
+            }
+        )
+        ab = run_walk_forward_ab(bars, baseline_cfg, config)
+        print("=== Baseline OOS ===")
+        print(format_tearsheet(ab.baseline_oos))
+        print("=== Enhanced OOS ===")
+        print(format_tearsheet(ab.enhanced_oos))
+        if args.json_out:
+            out_path = Path(args.json_out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "is_dates": [d.isoformat() for d in ab.is_dates],
+                        "oos_dates": [d.isoformat() for d in ab.oos_dates],
+                        "baseline_is": ab.baseline_is.to_dict(),
+                        "baseline_oos": ab.baseline_oos.to_dict(),
+                        "enhanced_is": ab.enhanced_is.to_dict(),
+                        "enhanced_oos": ab.enhanced_oos.to_dict(),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        return 0
 
     engine = BacktestEngine(config, pricing_model=pricing_model)
     result = engine.run(bars)
