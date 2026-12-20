@@ -253,3 +253,55 @@ def test_managed_position_high_water_mark_ratchets() -> None:
     assert pos.high_water_mark_price == pytest.approx(2.30)
     with pytest.raises(ValueError, match="finite and non-negative"):
         pos.update_mark(-0.5)
+
+
+def test_evaluate_position_risk_breakeven_and_trailing_stops() -> None:
+    entry_t = make_et_dt(2026, 5, 11, 10, 0)
+    strategy = VwapReclaimRejectionStrategy(
+        StrategyConfig(
+            option_stop_loss_pct=0.15,
+            option_take_profit_pct=0.35,
+            breakeven_trigger_pct=0.12,
+            trailing_stop_activation_pct=0.18,
+            trailing_stop_distance_pct=0.08,
+            max_hold_minutes=30,
+        )
+    )
+
+    # 1. Breakeven ratchet: hits +13% then returns to entry (0%)
+    pos_be = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t,
+    )
+    pos_be.update_mark(2.26)  # +13% >= 12%
+    assert strategy.evaluate_position_risk(pos_be, entry_t + timedelta(seconds=30)) is None
+    assert pos_be.trailing_stop_active is False
+    pos_be.update_mark(2.00)  # back to breakeven
+    sig_be = strategy.evaluate_position_risk(pos_be, entry_t + timedelta(seconds=45))
+    assert sig_be is not None
+    assert sig_be.signal_type == SignalType.EXIT
+    assert sig_be.metadata["exit_type"] == "breakeven_stop"
+
+    # 2. Trailing stop: hits +20% (activates trailing), pulls back 9% from HWM -> exits
+    pos_tr = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=entry_t,
+    )
+    pos_tr.update_mark(2.40)  # +20% >= 18%
+    assert strategy.evaluate_position_risk(pos_tr, entry_t + timedelta(seconds=20)) is None
+    assert pos_tr.trailing_stop_active is True
+    pos_tr.update_mark(2.25)  # -6.25% from HWM < 8% -> hold
+    assert strategy.evaluate_position_risk(pos_tr, entry_t + timedelta(seconds=30)) is None
+    pos_tr.update_mark(2.18)  # -9.17% from HWM >= 8% -> exit
+    sig_tr = strategy.evaluate_position_risk(pos_tr, entry_t + timedelta(seconds=35))
+    assert sig_tr is not None
+    assert sig_tr.signal_type == SignalType.EXIT
+    assert sig_tr.metadata["exit_type"] == "trailing_stop"

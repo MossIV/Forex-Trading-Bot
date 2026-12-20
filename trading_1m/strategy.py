@@ -39,6 +39,14 @@ class BaseStrategy(ABC):
     ) -> Signal:
         """Evaluate the latest indicator snapshot and active position."""
 
+    def evaluate_position_risk(
+        self,
+        position: ManagedPosition,
+        now_et: datetime,
+    ) -> Signal | None:
+        """Evaluate position-level risk exits (SL/TP/trailing/breakeven/time)."""
+        return None
+
 
 class VwapReclaimRejectionStrategy(BaseStrategy):
     """VWAP reclaim (BUY_CALL) and rejection (BUY_PUT) with RVOL confirmation."""
@@ -75,6 +83,101 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
             metadata=dict(meta),
         )
 
+    def evaluate_position_risk(
+        self,
+        position: ManagedPosition,
+        now_et: datetime,
+    ) -> Signal | None:
+        """Evaluate option SL, TP, trailing stop, breakeven ratchet, and max-hold time."""
+        cfg = self.config
+        eval_ts = to_et(now_et)
+        sym = position.underlying_symbol
+
+        if position.current_price is not None and position.basis_known and position.entry_price > 0.0:
+            pnl_pct = position.unrealized_pnl_pct
+            if pnl_pct <= -cfg.option_stop_loss_pct + _PNL_BOUNDARY_EPS:
+                return Signal(
+                    signal_type=SignalType.EXIT,
+                    timestamp=eval_ts,
+                    symbol=sym,
+                    reason=(
+                        f"Option stop-loss hit ({pnl_pct:.2%} <= -{cfg.option_stop_loss_pct:.2%})"
+                    ),
+                    metadata={"exit_type": "stop_loss", "pnl_pct": pnl_pct},
+                )
+            if pnl_pct >= cfg.option_take_profit_pct - _PNL_BOUNDARY_EPS:
+                return Signal(
+                    signal_type=SignalType.EXIT,
+                    timestamp=eval_ts,
+                    symbol=sym,
+                    reason=(
+                        f"Option take-profit hit ({pnl_pct:.2%} >= {cfg.option_take_profit_pct:.2%})"
+                    ),
+                    metadata={"exit_type": "take_profit", "pnl_pct": pnl_pct},
+                )
+
+            hwm = position.high_water_mark_price
+            hwm_pnl_pct = (
+                ((hwm - position.entry_price) / position.entry_price) * position.direction
+                if hwm is not None and hwm > 0.0
+                else pnl_pct
+            )
+
+            if cfg.trailing_stop_activation_pct > 0.0:
+                if hwm_pnl_pct >= cfg.trailing_stop_activation_pct - _PNL_BOUNDARY_EPS:
+                    position.trailing_stop_active = True
+                if position.trailing_stop_active and hwm is not None and hwm > 0.0:
+                    if position.direction > 0:
+                        drawdown_from_hwm = (hwm - position.mark_price) / hwm
+                    else:
+                        drawdown_from_hwm = (position.mark_price - hwm) / hwm
+                    if drawdown_from_hwm >= cfg.trailing_stop_distance_pct - _PNL_BOUNDARY_EPS:
+                        return Signal(
+                            signal_type=SignalType.EXIT,
+                            timestamp=eval_ts,
+                            symbol=sym,
+                            reason=(
+                                f"Trailing stop hit (drawdown {drawdown_from_hwm:.2%} >= "
+                                f"{cfg.trailing_stop_distance_pct:.2%} from HWM {hwm:.2f})"
+                            ),
+                            metadata={
+                                "exit_type": "trailing_stop",
+                                "pnl_pct": pnl_pct,
+                                "hwm_price": hwm,
+                                "drawdown_pct": drawdown_from_hwm,
+                            },
+                        )
+
+            if (
+                cfg.breakeven_trigger_pct > 0.0
+                and hwm_pnl_pct >= cfg.breakeven_trigger_pct - _PNL_BOUNDARY_EPS
+                and pnl_pct <= 0.0 + _PNL_BOUNDARY_EPS
+            ):
+                return Signal(
+                    signal_type=SignalType.EXIT,
+                    timestamp=eval_ts,
+                    symbol=sym,
+                    reason=(
+                        f"Breakeven stop hit (pnl {pnl_pct:.2%} <= 0.00% after HWM {hwm_pnl_pct:.2%})"
+                    ),
+                    metadata={
+                        "exit_type": "breakeven_stop",
+                        "pnl_pct": pnl_pct,
+                        "hwm_pnl_pct": hwm_pnl_pct,
+                    },
+                )
+
+        held_seconds = (eval_ts - position.entry_time).total_seconds()
+        if held_seconds >= cfg.max_hold_minutes * 60:
+            return Signal(
+                signal_type=SignalType.EXIT,
+                timestamp=eval_ts,
+                symbol=sym,
+                reason=f"Max hold time reached ({held_seconds / 60.0:.1f}m >= {cfg.max_hold_minutes}m)",
+                metadata={"exit_type": "time_stop", "held_minutes": held_seconds / 60.0},
+            )
+        return None
+
     def _evaluate_exit(
         self,
         snapshot: IndicatorSnapshot,
@@ -86,37 +189,14 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
         cfg = self.config
         eval_ts = to_et(now_et) if now_et is not None else bar.timestamp
 
-        if position.current_price is not None and position.basis_known:
-            pnl_pct = position.unrealized_pnl_pct
-            if pnl_pct <= -cfg.option_stop_loss_pct + _PNL_BOUNDARY_EPS:
-                return Signal(
-                    signal_type=SignalType.EXIT,
-                    timestamp=bar.timestamp,
-                    symbol=bar.symbol,
-                    reason=(
-                        f"Option stop-loss hit ({pnl_pct:.2%} <= -{cfg.option_stop_loss_pct:.2%})"
-                    ),
-                    metadata={"exit_type": "stop_loss", "pnl_pct": pnl_pct},
-                )
-            if pnl_pct >= cfg.option_take_profit_pct - _PNL_BOUNDARY_EPS:
-                return Signal(
-                    signal_type=SignalType.EXIT,
-                    timestamp=bar.timestamp,
-                    symbol=bar.symbol,
-                    reason=(
-                        f"Option take-profit hit ({pnl_pct:.2%} >= {cfg.option_take_profit_pct:.2%})"
-                    ),
-                    metadata={"exit_type": "take_profit", "pnl_pct": pnl_pct},
-                )
-
-        held_seconds = (eval_ts - position.entry_time).total_seconds()
-        if held_seconds >= cfg.max_hold_minutes * 60:
+        risk_sig = self.evaluate_position_risk(position, eval_ts)
+        if risk_sig is not None:
             return Signal(
-                signal_type=SignalType.EXIT,
+                signal_type=risk_sig.signal_type,
                 timestamp=bar.timestamp,
                 symbol=bar.symbol,
-                reason=f"Max hold time reached ({held_seconds / 60.0:.1f}m >= {cfg.max_hold_minutes}m)",
-                metadata={"exit_type": "time_stop", "held_minutes": held_seconds / 60.0},
+                reason=risk_sig.reason,
+                metadata=dict(risk_sig.metadata),
             )
 
         if position.contract_type == OptionSideType.CALL:

@@ -1160,7 +1160,7 @@ class TradingBot:
             for sym, mid_px in fresh_marks.items():
                 pos = self.risk_manager.open_positions.get(sym)
                 if pos is not None:
-                    pos.current_price = mid_px
+                    pos.update_mark(mid_px)
 
             # Evaluate daily-loss and strategy exits BEFORE any optional contract discovery.
             if self.risk_manager.open_positions and self.risk_manager.check_daily_loss_breached():
