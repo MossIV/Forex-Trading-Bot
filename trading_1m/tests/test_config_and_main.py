@@ -2671,3 +2671,30 @@ async def test_dry_run_falls_back_to_150_when_offline_or_unconfigured(bot_config
     assert len(bot_off.risk_manager.open_positions) == 1
     pos2 = next(iter(bot_off.risk_manager.open_positions.values()))
     assert pos2.entry_price == pytest.approx(1.50)
+
+
+def test_trailing_and_position_monitor_config_env_overrides(tmp_path, monkeypatch) -> None:
+    from trading_1m.config import load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APCA_API_KEY_ID=k\n"
+        "APCA_API_SECRET_KEY=s\n"
+        "BREAKEVEN_TRIGGER_PCT=0.10\n"
+        "TRAILING_STOP_ACTIVATION_PCT=0.20\n"
+        "TRAILING_STOP_DISTANCE_PCT=0.07\n"
+        "POSITION_MONITOR_INTERVAL_SECONDS=1.5\n",
+        encoding="utf-8",
+    )
+    for k in (
+        "BREAKEVEN_TRIGGER_PCT",
+        "TRAILING_STOP_ACTIVATION_PCT",
+        "TRAILING_STOP_DISTANCE_PCT",
+        "POSITION_MONITOR_INTERVAL_SECONDS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    cfg = load_config(env_file, require_credentials=True)
+    assert cfg.strategy.breakeven_trigger_pct == pytest.approx(0.10)
+    assert cfg.strategy.trailing_stop_activation_pct == pytest.approx(0.20)
+    assert cfg.strategy.trailing_stop_distance_pct == pytest.approx(0.07)
+    assert cfg.position_monitor_interval_seconds == pytest.approx(1.5)

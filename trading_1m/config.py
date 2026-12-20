@@ -144,6 +144,9 @@ class StrategyConfig(_FiniteBaseModel):
     max_hold_minutes: int = Field(default=30, ge=1)
     allow_reclaim_long: bool = Field(default=True)
     allow_rejection_short: bool = Field(default=True)
+    breakeven_trigger_pct: float = Field(default=0.12, ge=0.0)
+    trailing_stop_activation_pct: float = Field(default=0.18, ge=0.0)
+    trailing_stop_distance_pct: float = Field(default=0.08, gt=0.0, lt=1.0)
 
 
 class OptionsExecutionConfig(_FiniteBaseModel):
@@ -235,6 +238,7 @@ class BotConfig(_FiniteBaseModel):
     reconnect: ReconnectConfig = Field(default_factory=ReconnectConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     watchdog_interval_seconds: float = Field(default=5.0, gt=0.0)
+    position_monitor_interval_seconds: float = Field(default=2.0, gt=0.0)
 
     @model_validator(mode="after")
     def _validate_session_rvol(self) -> BotConfig:
@@ -345,6 +349,9 @@ def load_config(
         max_hold_minutes=opt_int("MAX_HOLD_MINUTES", 30),
         allow_reclaim_long=opt_bool("ALLOW_RECLAIM_LONG", True),
         allow_rejection_short=opt_bool("ALLOW_REJECTION_SHORT", True),
+        breakeven_trigger_pct=opt_float("BREAKEVEN_TRIGGER_PCT", 0.12),
+        trailing_stop_activation_pct=opt_float("TRAILING_STOP_ACTIVATION_PCT", 0.18),
+        trailing_stop_distance_pct=opt_float("TRAILING_STOP_DISTANCE_PCT", 0.08),
     )
 
     target_dte_raw = opt_int("TARGET_DTE", 0)
@@ -425,4 +432,5 @@ def load_config(
         reconnect=reconnect,
         logging=logging_cfg,
         watchdog_interval_seconds=opt_float("WATCHDOG_INTERVAL_SECONDS", 5.0),
+        position_monitor_interval_seconds=opt_float("POSITION_MONITOR_INTERVAL_SECONDS", 2.0),
     )
