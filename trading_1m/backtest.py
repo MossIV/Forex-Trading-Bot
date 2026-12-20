@@ -751,7 +751,11 @@ class BacktestEngine:
                         self.config.options.slippage_offset,
                         tick_size=self.config.options.option_tick_size,
                     )
-                    allowed, qty, _ = self.risk_manager.check_entry_allowed(bar.timestamp, limit_price)
+                    allowed, qty, _ = self.risk_manager.check_entry_allowed(
+                        bar.timestamp,
+                        limit_price,
+                        stop_loss_pct=self.config.strategy.option_stop_loss_pct,
+                    )
                     if allowed and qty > 0:
                         pos = ManagedPosition(
                             symbol=sym,

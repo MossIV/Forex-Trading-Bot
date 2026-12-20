@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import time as time_module
 from contextlib import contextmanager
@@ -1121,12 +1122,31 @@ class RiskManager:
         logger.error("Mandatory flatten incomplete or unresolved orders remain. Will retry.")
         return False
 
-    def compute_contract_qty(self, option_limit_price: float) -> int:
-        """Compute integer contract count fitting inside max_position_size_usd."""
-        if option_limit_price <= 0.0:
+    def compute_contract_qty(
+        self,
+        option_limit_price: float,
+        *,
+        stop_loss_pct: float | None = None,
+    ) -> int:
+        """Compute integer contract count via notional cap or risk-to-stop sizing."""
+        if option_limit_price <= 0.0 or not math.isfinite(option_limit_price):
             return 0
         contract_cost_usd = option_limit_price * 100.0
-        return int(self.risk_config.max_position_size_usd // contract_cost_usd)
+        notional_cap = int(self.risk_config.max_position_size_usd // contract_cost_usd)
+        if (
+            self.risk_config.sizing_mode != "risk_to_stop"
+            or stop_loss_pct is None
+            or stop_loss_pct <= 0.0
+        ):
+            return notional_cap
+
+        risk_per_contract = contract_cost_usd * stop_loss_pct
+        if risk_per_contract <= 0.0:
+            return notional_cap
+        risk_qty = int(self.risk_config.risk_per_trade_usd // risk_per_contract)
+        remaining_loss_usd = max(0.0, self.risk_config.max_daily_loss_usd + self.daily_pnl_usd)
+        headroom_qty = int(remaining_loss_usd // risk_per_contract)
+        return max(0, min(risk_qty, notional_cap, headroom_qty))
 
     def can_submit_entry(self, now_et: datetime) -> bool:
         """Side-effect-free pre-submit gate checking kill switch, flatten, and entry cutoff."""
@@ -1151,6 +1171,8 @@ class RiskManager:
         self,
         now_et: datetime,
         option_limit_price: float,
+        *,
+        stop_loss_pct: float | None = None,
     ) -> tuple[bool, int, str]:
         """Validate all pre-trade risk checks and return (allowed, qty, reason)."""
         ts_et = to_et(now_et)
@@ -1202,8 +1224,22 @@ class RiskManager:
             )
             return False, 0, f"Max daily loss limit breached (${self.daily_pnl_usd:.2f})."
 
-        qty = self.compute_contract_qty(option_limit_price)
+        qty = self.compute_contract_qty(option_limit_price, stop_loss_pct=stop_loss_pct)
         if qty < 1:
+            if (
+                self.risk_config.sizing_mode == "risk_to_stop"
+                and stop_loss_pct is not None
+                and stop_loss_pct > 0.0
+            ):
+                risk_per_contract = option_limit_price * 100.0 * stop_loss_pct
+                return (
+                    False,
+                    0,
+                    (
+                        f"Risk per contract ${risk_per_contract:.2f} or cost ${option_limit_price * 100.0:.2f} "
+                        f"exceeds risk budget/headroom or max_position_size_usd."
+                    ),
+                )
             return (
                 False,
                 0,

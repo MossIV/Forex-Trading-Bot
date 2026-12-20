@@ -1962,3 +1962,64 @@ async def test_select_contract_rejects_delta_outside_min_max_band(bot_config) ->
         option_data_client=_OutOfBandSnapClient(),
     )
     assert await executor.select_contract(OptionSideType.CALL, 500.0, session_day, now_et=now) is None
+
+
+@pytest.mark.asyncio
+async def test_get_option_snapshots_parses_greeks_and_handles_missing_greeks(bot_config) -> None:
+    now = make_et_dt(2026, 5, 11, 10, 30)
+
+    class _PartialSnapClient:
+        def get_option_snapshot(self, _req):
+            return {
+                "SPY260511C00500000": SimpleNamespace(
+                    latest_quote=SimpleNamespace(
+                        bid_price=2.00,
+                        ask_price=2.04,
+                        bid_size=10,
+                        ask_size=10,
+                        timestamp=now,
+                    ),
+                    greeks=None,
+                    implied_volatility=float("nan"),
+                )
+            }
+
+    ex = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient([]),
+        option_data_client=_PartialSnapClient(),
+    )
+    snaps = await ex.get_option_snapshots(["SPY260511C00500000"])
+    q = snaps["SPY260511C00500000"]
+    assert q.is_valid is True
+    assert q.delta is None
+    assert q.implied_volatility is None
+
+
+@pytest.mark.asyncio
+async def test_select_contract_respects_disabled_1dte_rollover(bot_config) -> None:
+    bot_config.options.roll_to_1dte_after_et = None
+    session_day = date(2026, 5, 11)
+    next_day = date(2026, 5, 12)
+    contracts = [
+        _make_contract("SPY260511C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=session_day, oi="2000"),
+        _make_contract("SPY260512C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=next_day, oi="2000"),
+    ]
+    quotes = {
+        "SPY260511C00500000": _make_quote(2.00, 2.04),
+        "SPY260512C00500000": _make_quote(3.10, 3.14),
+    }
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient(contracts),
+        option_data_client=_FakeOptionDataClient(quotes),
+    )
+    res = await executor.select_contract(
+        OptionSideType.CALL,
+        500.0,
+        session_day,
+        now_et=make_et_dt(2026, 5, 11, 14, 15),
+    )
+    assert res is not None
+    assert res[0].dte == 0
+    assert res[0].symbol == "SPY260511C00500000"

@@ -65,6 +65,7 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
     bot_config.strategy.min_bars_since_open = 5
     bot_config.strategy.rvol_threshold = 1.5
     bot_config.strategy.option_take_profit_pct = 0.25
+    bot_config.risk.sizing_mode = "notional"
 
     contracts = [
         SimpleNamespace(

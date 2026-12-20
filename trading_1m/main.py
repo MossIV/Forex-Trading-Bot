@@ -1019,6 +1019,7 @@ class TradingBot:
             allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(
                 to_et(self._clock()),
                 est_price,
+                stop_loss_pct=self.config.strategy.option_stop_loss_pct,
             )
             if not allowed:
                 logger.info("[DRY-RUN] Entry blocked (%s): %s", side_type.value, risk_reason)
@@ -1056,7 +1057,11 @@ class TradingBot:
             tick_size=self.config.options.option_tick_size,
         )
         post_now = to_et(self._clock())
-        allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(post_now, limit_price)
+        allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(
+            post_now,
+            limit_price,
+            stop_loss_pct=self.config.strategy.option_stop_loss_pct,
+        )
         if not allowed:
             logger.info("Entry blocked by RiskManager (%s): %s", candidate.symbol, risk_reason)
             return
