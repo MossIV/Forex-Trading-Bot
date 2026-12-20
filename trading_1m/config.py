@@ -182,11 +182,20 @@ class OptionsExecutionConfig(_FiniteBaseModel):
     strike_search_range_pct: float = Field(default=0.03, gt=0.0, le=0.25)
     quote_candidate_count: int = Field(default=5, ge=1, le=25)
     option_tick_size: float = Field(default=0.01, gt=0.0)
+    target_delta: float | None = Field(default=0.50, gt=0.0, lt=1.0)
+    min_delta: float = Field(default=0.35, gt=0.0, lt=1.0)
+    max_delta: float = Field(default=0.65, gt=0.0, lt=1.0)
+    max_quote_age_seconds: float = Field(default=10.0, gt=0.0)
+    roll_to_1dte_after_et: time | None = Field(default=time(13, 30))
 
     @model_validator(mode="after")
     def _validate_prices(self) -> OptionsExecutionConfig:
         if self.min_option_price >= self.max_option_price:
             raise ValueError("min_option_price must be strictly less than max_option_price.")
+        if self.min_delta > self.max_delta:
+            raise ValueError("min_delta must be <= max_delta.")
+        if self.target_delta is not None and not (self.min_delta <= self.target_delta <= self.max_delta):
+            raise ValueError("target_delta must lie within [min_delta, max_delta].")
         return self
 
 
@@ -201,6 +210,15 @@ class RiskConfig(_FiniteBaseModel):
     rate_limit_max_retries: int = Field(default=4, ge=0, le=10)
     rate_limit_base_backoff_seconds: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     state_file: str | None = Field(default=None)
+    sizing_mode: Literal["notional", "risk_to_stop"] = Field(default="risk_to_stop")
+    risk_per_trade_usd: float = Field(default=100.0, gt=0.0, allow_inf_nan=False)
+
+    @field_validator("sizing_mode", mode="before")
+    @classmethod
+    def _normalize_sizing_mode(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
 
 class ReconnectConfig(_FiniteBaseModel):
@@ -410,6 +428,22 @@ def load_config(
     if strike_sel not in ("ATM", "ITM_1"):
         raise ValueError(f"STRIKE_SELECTION must be ATM or ITM_1, got {strike_sel!r}.")
 
+    def opt_float_or_none(key: str, default: float | None) -> float | None:
+        raw = get_env(key)
+        if raw is None or raw == "":
+            return default
+        if raw.strip().lower() in {"none", "off", "null"}:
+            return None
+        return float(raw)
+
+    def opt_time_or_none(key: str, default: time | None) -> time | None:
+        raw = get_env(key)
+        if raw is None or raw == "":
+            return default
+        if raw.strip().lower() in {"none", "off", "null"}:
+            return None
+        return _parse_time(raw)
+
     options = OptionsExecutionConfig(
         target_dte=target_dte_raw,  # type: ignore[arg-type]
         fallback_to_next_dte=opt_bool("FALLBACK_TO_NEXT_DTE", True),
@@ -425,15 +459,12 @@ def load_config(
         poll_interval_seconds=opt_float("ORDER_POLL_INTERVAL_SECONDS", 1.0),
         http_timeout_seconds=opt_float("HTTP_TIMEOUT_SECONDS", 10.0),
         cancel_confirm_timeout_seconds=opt_float("CANCEL_CONFIRM_TIMEOUT_SECONDS", 5.0),
+        target_delta=opt_float_or_none("TARGET_DELTA", 0.50),
+        min_delta=opt_float("MIN_DELTA", 0.35),
+        max_delta=opt_float("MAX_DELTA", 0.65),
+        max_quote_age_seconds=opt_float("MAX_QUOTE_AGE_SECONDS", 10.0),
+        roll_to_1dte_after_et=opt_time_or_none("ROLL_TO_1DTE_AFTER_ET", time(13, 30)),
     )
-
-    def opt_float_or_none(key: str, default: float | None) -> float | None:
-        raw = get_env(key)
-        if raw is None or raw == "":
-            return default
-        if raw.strip().lower() in {"none", "off", "null"}:
-            return None
-        return float(raw)
 
     raw_state_file = get_env("RISK_STATE_FILE")
     state_file = resolve_path(raw_state_file, Path("state") / "risk_state.json")
@@ -444,6 +475,8 @@ def load_config(
         cooldown_after_stopout_seconds=opt_int("COOLDOWN_AFTER_STOPOUT_SECONDS", 300),
         max_consecutive_api_errors=opt_int("MAX_CONSECUTIVE_API_ERRORS", 5),
         state_file=state_file,
+        sizing_mode=opt_str("SIZING_MODE", "risk_to_stop"),  # type: ignore[arg-type]
+        risk_per_trade_usd=opt_float("RISK_PER_TRADE_USD", 100.0),
     )
 
     reconnect = ReconnectConfig(

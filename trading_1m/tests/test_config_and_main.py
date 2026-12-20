@@ -2996,3 +2996,44 @@ async def test_live_iex_warning_logged_on_startup_and_regime_env_config(bot_conf
     with caplog.at_level("WARNING", logger="trading_1m"):
         await bot.run(asyncio.Event())
     assert any("DATA_FEED=IEX" in r.message and "DATA_FEED=SIP" in r.message for r in caplog.records)
+
+
+def test_delta_staleness_and_risk_sizing_config_env_overrides(tmp_path, monkeypatch) -> None:
+    from datetime import time
+    from trading_1m.config import OptionsExecutionConfig, load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APCA_API_KEY_ID=k\n"
+        "APCA_API_SECRET_KEY=s\n"
+        "TARGET_DELTA=0.45\n"
+        "MIN_DELTA=0.30\n"
+        "MAX_DELTA=0.60\n"
+        "MAX_QUOTE_AGE_SECONDS=6.5\n"
+        "ROLL_TO_1DTE_AFTER_ET=14:00\n"
+        "SIZING_MODE=notional\n"
+        "RISK_PER_TRADE_USD=150.0\n",
+        encoding="utf-8",
+    )
+    for k in (
+        "TARGET_DELTA",
+        "MIN_DELTA",
+        "MAX_DELTA",
+        "MAX_QUOTE_AGE_SECONDS",
+        "ROLL_TO_1DTE_AFTER_ET",
+        "SIZING_MODE",
+        "RISK_PER_TRADE_USD",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    cfg = load_config(env_file, require_credentials=True)
+    assert cfg.options.target_delta == pytest.approx(0.45)
+    assert cfg.options.min_delta == pytest.approx(0.30)
+    assert cfg.options.max_delta == pytest.approx(0.60)
+    assert cfg.options.max_quote_age_seconds == pytest.approx(6.5)
+    assert cfg.options.roll_to_1dte_after_et == time(14, 0)
+    assert cfg.risk.sizing_mode == "notional"
+    assert cfg.risk.risk_per_trade_usd == pytest.approx(150.0)
+
+    with pytest.raises(ValueError, match="target_delta"):
+        OptionsExecutionConfig(target_delta=0.80, min_delta=0.35, max_delta=0.65)
