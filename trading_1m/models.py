@@ -84,6 +84,11 @@ class IndicatorSnapshot:
     rvol: float | None
     avg_volume: float | None
     cum_volume: float
+    tod_rvol: float | None = None
+    atr_1m: float | None = None
+    vwap_slope: float | None = None
+    ema_5m_trend: int = 0
+    vwap_cross_count_30m: int = 0
 
 
 @dataclass(frozen=True)

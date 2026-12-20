@@ -244,3 +244,63 @@ def test_build_tod_volume_profile_median_and_window_limits() -> None:
     engine.reset()
     # Session reset preserves multi-day TOD profile
     assert time(9, 30) in engine.tod_volume_profile
+
+
+def test_extended_snapshot_tod_rvol_atr_slope_cross_count_and_ema_trend() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=5, rvol_min_periods=2), SessionConfig())
+    engine.set_tod_volume_profile({time(9, 30): 1000.0, time(9, 31): 500.0})
+
+    # Feed 15 oscillating bars for ATR(14), slope(10), and VWAP cross count
+    snaps = []
+    for i in range(15):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        close = 500.5 if i % 2 == 0 else 499.5
+        s = engine.update(
+            make_bar(ts, open_=500.0, high=501.0, low=499.0, close=close, volume=2000.0 if i == 0 else 1000.0, vwap=500.0)
+        )
+        assert s is not None
+        snaps.append(s)
+
+    assert snaps[0].tod_rvol == pytest.approx(2.0)
+    assert snaps[1].tod_rvol == pytest.approx(2.0)
+    assert snaps[2].tod_rvol is None  # missing bucket falls back to None
+    assert snaps[12].atr_1m is None
+    assert snaps[13].atr_1m == pytest.approx(2.0)  # bar 14 (0-indexed 13)
+    assert snaps[14].atr_1m == pytest.approx(2.0)
+    assert snaps[9].vwap_slope is None
+    assert snaps[10].vwap_slope == pytest.approx(0.0)
+    assert snaps[14].vwap_cross_count_30m == 14
+
+    # Feed rising bars across 25 5-minute intervals -> ema_5m_trend == +1
+    trend_engine = SessionIndicatorEngine()
+    last_snap = None
+    for i in range(125):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        px = 500.0 + i * 0.2
+        last_snap = trend_engine.update(
+            make_bar(ts, open_=px - 0.1, high=px + 0.1, low=px - 0.2, close=px, volume=1000.0, vwap=px)
+        )
+    assert last_snap is not None
+    assert last_snap.ema_5m_trend == 1
+    assert last_snap.vwap_slope is not None and last_snap.vwap_slope > 0.0
+
+
+def test_ema_5m_trend_bearish_and_session_reset_clears_extended_state() -> None:
+    engine = SessionIndicatorEngine()
+    last_snap = None
+    for i in range(125):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        px = 520.0 - i * 0.2
+        last_snap = engine.update(
+            make_bar(ts, open_=px + 0.1, high=px + 0.2, low=px - 0.1, close=px, volume=1000.0, vwap=px)
+        )
+    assert last_snap is not None
+    assert last_snap.ema_5m_trend == -1
+
+    # Next day resets ATR, slope, cross count, and 5m EMA trend
+    next_day = engine.update(make_bar(make_et_dt(2026, 5, 12, 9, 30), volume=1000.0, vwap=500.0))
+    assert next_day is not None
+    assert next_day.atr_1m is None
+    assert next_day.vwap_slope is None
+    assert next_day.ema_5m_trend == 0
+    assert next_day.vwap_cross_count_30m == 0

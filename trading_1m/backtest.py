@@ -577,6 +577,7 @@ class BacktestEngine:
         """Replay normalized 1m bars chronologically with zero look-ahead."""
         sorted_bars = sorted(bars, key=lambda b: b.timestamp)
         self.indicators.reset()
+        self.indicators.set_tod_volume_profile(None)
         self.risk_manager = RiskManager(
             self.config.risk,
             self.config.session,
