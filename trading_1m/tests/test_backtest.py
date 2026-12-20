@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+import json
 import time as time_mod
 from types import SimpleNamespace
 
@@ -10,9 +11,13 @@ import pytest
 
 from trading_1m.backtest import (
     BacktestEngine,
+    BacktestTrade,
     BlackScholesProxyPricingModel,
     HistoricalOptionBarPricingModel,
     bs_price_and_greeks,
+    compute_metrics,
+    format_tearsheet,
+    main as backtest_main,
 )
 from trading_1m.backtest_data import BarCache, fetch_historical_bars, load_bars_from_csv
 from trading_1m.config import DataFeedChoice
@@ -302,4 +307,91 @@ def test_sixty_day_proxy_backtest_completes_under_10s(bot_config) -> None:
     elapsed = time_mod.perf_counter() - t0
     assert res.bars_processed == 60 * 390
     assert elapsed < 10.0, f"60-day backtest took {elapsed:.2f}s (expected < 10s)"
+
+
+def test_compute_metrics_and_tearsheet() -> None:
+    d1 = date(2026, 1, 5)
+    d2 = date(2026, 1, 6)
+    trades = [
+        BacktestTrade(
+            session_date=d1,
+            symbol="SPY260105C00500000",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_time=make_et_dt(2026, 1, 5, 10, 5),
+            exit_time=make_et_dt(2026, 1, 5, 10, 20),
+            entry_price=2.00,
+            exit_price=2.50,
+            realized_pnl_usd=100.0,
+            exit_reason="take_profit",
+            mfe_pct=0.30,
+            mae_pct=-0.05,
+        ),
+        BacktestTrade(
+            session_date=d2,
+            symbol="SPY260106P00500000",
+            contract_type=OptionSideType.PUT,
+            qty=2,
+            entry_time=make_et_dt(2026, 1, 6, 11, 15),
+            exit_time=make_et_dt(2026, 1, 6, 11, 25),
+            entry_price=2.00,
+            exit_price=1.70,
+            realized_pnl_usd=-60.0,
+            exit_reason="stop_loss",
+            mfe_pct=0.04,
+            mae_pct=-0.16,
+        ),
+    ]
+    equity_curve = [
+        (make_et_dt(2026, 1, 5, 10, 20), 10_100.0),
+        (make_et_dt(2026, 1, 6, 11, 20), 10_020.0),
+        (make_et_dt(2026, 1, 6, 11, 25), 10_040.0),
+    ]
+    m = compute_metrics(trades, equity_curve, initial_equity_usd=10_000.0)
+    assert m.total_trades == 2
+    assert m.win_rate == pytest.approx(0.5)
+    assert m.net_pnl_usd == pytest.approx(40.0)
+    assert m.profit_factor == pytest.approx(100.0 / 60.0)
+    assert m.max_drawdown_usd == pytest.approx(80.0)
+    assert m.avg_win_usd == pytest.approx(100.0)
+    assert m.avg_loss_usd == pytest.approx(-60.0)
+    assert m.exit_reason_breakdown["take_profit"] == 1
+    assert m.exit_reason_breakdown["stop_loss"] == 1
+    assert m.pnl_by_hour_et[10] == pytest.approx(100.0)
+    assert m.pnl_by_hour_et[11] == pytest.approx(-60.0)
+
+    sheet = format_tearsheet(m)
+    assert "Profit Factor" in sheet
+    assert "PnL by Hour (ET)" in sheet
+    payload = m.to_dict()
+    assert payload["total_trades"] == 2
+    assert payload["pnl_by_hour_et"]["10"] == 100.0
+
+
+def test_backtest_cli_csv_and_json_report(tmp_path) -> None:
+    bars = _build_synthetic_session(date(2026, 1, 5), num_bars=60)
+    csv_path = tmp_path / "spy.csv"
+    lines = ["timestamp,open,high,low,close,volume,vwap"]
+    for b in bars:
+        lines.append(f"{b.timestamp.isoformat()},{b.open},{b.high},{b.low},{b.close},{b.volume},{b.vwap}")
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    json_out = tmp_path / "report.json"
+    rc = backtest_main(
+        [
+            "--start",
+            "2026-01-05",
+            "--end",
+            "2026-01-05",
+            "--csv",
+            str(csv_path),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert report["bars_processed"] == 60
+    assert "metrics" in report
+    assert "exit_reason_breakdown" in report["metrics"]
 
