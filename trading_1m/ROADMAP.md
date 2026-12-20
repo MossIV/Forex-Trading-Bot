@@ -201,7 +201,7 @@ flowchart LR
 
 | Phase | Milestones | Target New Tests | Primary Exit Gate | Status |
 |---|---|---|---|---|
-| **Phase 1** | `M1.1`–`M1.4` | `>= 8` | 100% signal parity with `TradingBot.handle_bar`; 60d sweep `< 10s` | `[ ] Pending` |
+| **Phase 1** | `M1.1`–`M1.4` | `>= 8` | 100% signal parity with `TradingBot.handle_bar`; 60d sweep `< 10s` | `[x] Done` (10 new tests; 87 total) |
 | **Phase 2** | `M2.1`–`M2.4` | `>= 8` | Stop-loss latency `<= 2.5s`; zero `15:30 ET` flatten interference | `[ ] Pending` |
 | **Phase 3** | `M3.1`–`M3.4` | `>= 10` | OOS Profit Factor `>= +20%` OR Max DD `<= -25%` vs. baseline | `[ ] Pending` |
 | **Phase 4** | `M4.1`–`M4.4` | `>= 10` | Dollar risk `±15%` of `risk_per_trade_usd`; 100% stale-quote rejection | `[ ] Pending` |

@@ -266,11 +266,14 @@ class TradingBot:
             end=end_dt,
             feed=self.config.broker.data_feed.to_alpaca_feed(),
         )
-        resp = await self.executor._call_with_retry(
-            "get_stock_bars",
-            self.stock_data_client.get_stock_bars,
-            req,
-        )
+        if self.executor is not None:
+            resp = await self.executor._call_with_retry(
+                "get_stock_bars",
+                self.stock_data_client.get_stock_bars,
+                req,
+            )
+        else:
+            resp = await asyncio.to_thread(self.stock_data_client.get_stock_bars, req)
         data_map = getattr(resp, "data", None)
         if isinstance(data_map, dict):
             return data_map.get(self.config.broker.symbol)
