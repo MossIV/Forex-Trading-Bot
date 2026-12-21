@@ -130,7 +130,8 @@ class BotRuntimeMixin:
         ):
             return
 
-        open_symbols = list(self.risk_manager.open_positions.keys())
+        requested_positions = dict(self.risk_manager.open_positions)
+        open_symbols = list(requested_positions.keys())
         if not open_symbols:
             return
 
@@ -152,7 +153,7 @@ class BotRuntimeMixin:
 
             for sym, mid_px in fresh_marks.items():
                 pos = self.risk_manager.open_positions.get(sym)
-                if pos is not None:
+                if pos is not None and pos is requested_positions.get(sym):
                     pos.update_mark(mid_px)
                     self._update_position_telemetry(pos)
 

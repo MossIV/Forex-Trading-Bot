@@ -190,6 +190,7 @@ class TradingBot(
             await self._ensure_session_schedule(bar.session_date)
 
         mark_symbols: list[str] = []
+        requested_positions: dict[str, Any] = {}
         snapshot = None
         async with self._bar_lock:
             self._sync_session_state(bar.session_date)
@@ -214,7 +215,8 @@ class TradingBot(
             if not has_open and self.risk_manager.kill_switch_active:
                 return
             if has_open and (not self.dry_run or self._can_query_dry_run_market_data()):
-                mark_symbols = list(self.risk_manager.open_positions.keys())
+                requested_positions = dict(self.risk_manager.open_positions)
+                mark_symbols = list(requested_positions.keys())
 
         # Refresh option marks outside _bar_lock so watchdog flatten is never blocked.
         fresh_marks: dict[str, float] = {}
@@ -242,7 +244,7 @@ class TradingBot(
 
             for sym, mid_px in fresh_marks.items():
                 pos = self.risk_manager.open_positions.get(sym)
-                if pos is not None:
+                if pos is not None and pos is requested_positions.get(sym):
                     pos.update_mark(mid_px)
                     self._update_position_telemetry(pos)
 
