@@ -714,3 +714,23 @@ def test_htf_trend_blocks_put_in_uptrend_and_allows_when_disabled() -> None:
     strat_unfiltered = VwapReclaimRejectionStrategy(StrategyConfig(min_bars_since_open=2, require_htf_trend_alignment=False))
     strat_unfiltered.seed_snapshot(prev_snap)
     assert strat_unfiltered.evaluate(cur_snap, None).signal_type == SignalType.BUY_PUT
+
+
+@pytest.mark.parametrize("invalid_mark", [-0.01, float("nan"), float("inf")])
+def test_managed_position_invalid_mark_preserves_current_and_high_water_prices(invalid_mark) -> None:
+    position = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.00,
+        entry_time=make_et_dt(2026, 5, 11, 10, 0),
+    )
+    position.update_mark(2.50)
+    position.update_mark(2.25)
+
+    with pytest.raises(ValueError, match="Mark price must be finite and non-negative"):
+        position.update_mark(invalid_mark)
+
+    assert position.current_price == 2.25
+    assert position.high_water_mark_price == 2.50

@@ -2023,3 +2023,52 @@ async def test_select_contract_respects_disabled_1dte_rollover(bot_config) -> No
     assert res is not None
     assert res[0].dte == 0
     assert res[0].symbol == "SPY260511C00500000"
+
+
+@pytest.mark.parametrize(
+    ("delta", "age", "accepted"),
+    [
+        (-0.35, timedelta(seconds=10), True),
+        (-0.65, timedelta(seconds=10), True),
+        (-0.349, timedelta(seconds=10), False),
+        (-0.651, timedelta(seconds=10), False),
+        (-0.50, timedelta(seconds=10, microseconds=1), False),
+    ],
+)
+async def test_select_contract_put_delta_and_quote_age_boundaries(
+    bot_config, delta, age, accepted
+) -> None:
+    now = make_et_dt(2026, 5, 11, 11, 0)
+    symbol = "SPY260511P00500000"
+    contract = _make_contract(symbol, ctype=ContractType.PUT, strike=500.0, exp_date=now.date())
+
+    class SnapshotClient:
+        def get_option_snapshot(self, _request):
+            return {
+                symbol: SimpleNamespace(
+                    latest_quote=SimpleNamespace(
+                        bid_price=2.0,
+                        ask_price=2.04,
+                        bid_size=10,
+                        ask_size=10,
+                        timestamp=now - age,
+                    ),
+                    greeks=SimpleNamespace(delta=delta),
+                )
+            }
+
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient([contract]),
+        option_data_client=SnapshotClient(),
+    )
+
+    selection = await executor.select_contract(OptionSideType.PUT, 500.0, now.date(), now_et=now)
+
+    if accepted:
+        assert selection is not None
+        candidate, quote = selection
+        assert candidate.symbol == symbol
+        assert quote.delta == delta
+    else:
+        assert selection is None

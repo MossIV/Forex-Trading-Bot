@@ -1076,3 +1076,31 @@ def test_check_entry_allowed_blocks_when_risk_to_stop_qty_is_zero() -> None:
     assert allowed is False
     assert qty == 0
     assert "risk budget" in reason
+
+
+@pytest.mark.parametrize(("mark", "expected_qty"), [(2.50, 1), (2.49, 0)], ids=["at-headroom", "below-headroom"])
+def test_risk_to_stop_sizing_counts_unrealized_losses(mark, expected_qty) -> None:
+    now = make_et_dt(2026, 5, 11, 10, 30)
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="risk_to_stop",
+            risk_per_trade_usd=100.0,
+            max_position_size_usd=1000.0,
+            max_daily_loss_usd=125.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(now.date())
+    position = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=3.50,
+        entry_time=now,
+    )
+    rm.record_position_opened(position)
+    position.update_mark(mark)
+
+    # The proposed contract risks $25. The open position leaves $25 or $24 of headroom.
+    assert rm.compute_contract_qty(2.00, stop_loss_pct=0.125) == expected_qty

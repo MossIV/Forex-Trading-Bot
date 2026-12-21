@@ -534,3 +534,84 @@ def test_walk_forward_ab_validation_improves_oos_risk_adjusted_performance(bot_c
     )
     assert pf_improved or dd_reduced
 
+
+
+def test_empty_weekday_cache_is_reused_without_alpaca(tmp_path) -> None:
+    holiday = date(2026, 1, 1)
+    client = _FakeStockClient({})
+    cache = BarCache(tmp_path)
+
+    assert fetch_historical_bars("SPY", holiday, holiday, stock_client=client, cache=cache) == []
+    assert len(client.calls) == 1
+    assert cache.load_day("SPY", holiday) == []
+    assert fetch_historical_bars("SPY", holiday, holiday, cache=cache) == []
+
+
+def test_historical_option_pricing_does_not_use_a_future_minute() -> None:
+    ts = make_et_dt(2026, 1, 5, 10, 0)
+    next_minute = ts + timedelta(minutes=1)
+    symbol = "SPY260105C00500000"
+    calls = []
+
+    class OptionClient:
+        def get_option_bars(self, request):
+            calls.append(request)
+            return {symbol: [{"timestamp": next_minute.astimezone(timezone.utc), "close": 8.0}]}
+
+    proxy = BlackScholesProxyPricingModel()
+    model = HistoricalOptionBarPricingModel(OptionClient(), fallback=proxy)
+
+    assert model.select_and_quote(OptionSideType.CALL, 500.0, ts, 0) == proxy.select_and_quote(
+        OptionSideType.CALL, 500.0, ts, 0
+    )
+    assert model.quote_symbol(symbol, 500.0, ts) == proxy.quote_symbol(symbol, 500.0, ts)
+
+    quote = model.quote_symbol(symbol, 500.0, next_minute)
+    assert quote is not None
+    assert quote.mid_price == pytest.approx(8.0)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("side", "expected_symbol", "strike"),
+    [
+        (OptionSideType.CALL, "SPY260112C00499000", 499.0),
+        (OptionSideType.PUT, "SPY260112P00501000", 501.0),
+    ],
+)
+def test_proxy_pricing_friday_rolls_to_monday(side, expected_symbol, strike) -> None:
+    friday = make_et_dt(2026, 1, 9, 15, 30)
+    model = BlackScholesProxyPricingModel(strike_selection="ITM_1")
+
+    symbol, quote, selected_strike, dte = model.select_and_quote(side, 500.0, friday, 1)
+
+    assert (symbol, selected_strike, dte) == (expected_symbol, strike, 3)
+    assert quote.is_valid
+    assert quote.ask_price > quote.bid_price
+    assert model.quote_symbol(symbol, 500.0, friday) == quote
+
+
+def test_wins_only_metrics_serialize_as_strict_json() -> None:
+    entry = make_et_dt(2026, 1, 5, 10, 0)
+    trade = BacktestTrade(
+        session_date=entry.date(),
+        symbol="SPY260105C00500000",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_time=entry,
+        exit_time=entry + timedelta(minutes=1),
+        entry_price=2.0,
+        exit_price=2.5,
+        realized_pnl_usd=50.0,
+        exit_reason="take_profit",
+        mfe_pct=0.25,
+        mae_pct=0.0,
+    )
+
+    metrics = compute_metrics([trade], [])
+
+    assert metrics.profit_factor == float("inf")
+    assert metrics.win_rate == 1.0
+    payload = json.loads(json.dumps(metrics.to_dict(), allow_nan=False))
+    assert payload["profit_factor"] is None
+    assert payload["net_pnl_usd"] == 50.0

@@ -334,3 +334,13 @@ def test_vwap_cross_count_30m_ignores_exact_vwap_touches_and_slides_window() -> 
         last_snap = engine.update(make_bar(ts, open_=500.0, high=501.0, low=499.0, close=close, volume=1000.0, vwap=500.0))
     assert last_snap is not None
     assert last_snap.vwap_cross_count_30m == 0
+
+
+def test_tod_volume_profile_groups_the_same_et_minute_across_dst() -> None:
+    bars = [
+        make_bar(utc_dt(2026, 3, 6, 14, 30), volume=100.0),  # 09:30 EST
+        make_bar(utc_dt(2026, 3, 9, 13, 30), volume=300.0),  # 09:30 EDT
+        make_bar(utc_dt(2026, 3, 9, 14, 30), volume=900.0),  # 10:30 EDT
+    ]
+
+    assert build_tod_volume_profile(bars, min_days=2) == {time(9, 30): 200.0}

@@ -3038,3 +3038,44 @@ def test_delta_staleness_and_risk_sizing_config_env_overrides(tmp_path, monkeypa
 
     with pytest.raises(ValueError, match="target_delta"):
         OptionsExecutionConfig(target_delta=0.80, min_delta=0.35, max_delta=0.65)
+
+
+async def test_position_monitor_rechecks_flatten_deadline_after_quote_fetch(bot_config, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    before = make_et_dt(2026, 5, 11, 15, 29, 59)
+    deadline = make_et_dt(2026, 5, 11, 15, 30)
+    current = before
+    symbol = "SPY260511C00500000"
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(before.date())
+    position = ManagedPosition(
+        symbol=symbol,
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.0,
+        entry_time=before,
+    )
+    rm.record_position_opened(position)
+    flatten = AsyncMock(return_value=(True, []))
+    executor = SimpleNamespace(flatten_all_positions=flatten)
+    bot = TradingBot(bot_config, risk_manager=rm, executor=executor, clock=lambda: current)
+
+    async def fetch_marks(symbols):
+        nonlocal current
+        assert symbols == [symbol]
+        assert not bot._bar_lock.locked()
+        current = deadline
+        return {symbol: 1.0}  # Would trigger an ordinary stop if applied.
+
+    ordinary_exit = AsyncMock()
+    monkeypatch.setattr(bot, "_fetch_position_marks", fetch_marks)
+    monkeypatch.setattr(bot, "_handle_exit", ordinary_exit)
+
+    await bot.position_monitor_tick()
+
+    flatten.assert_awaited_once()
+    ordinary_exit.assert_not_awaited()
+    assert rm.flattened_today
+    assert position.current_price is None

@@ -394,3 +394,40 @@ async def test_journal_failure_during_handle_bar_never_blocks_flatten(bot_config
     await bot.handle_bar(make_bar(make_et_dt(2026, 5, 11, 15, 30), close=500.0))
     assert rm.flattened_today is True
     assert rm.open_positions == {}
+
+
+async def test_alert_delivery_failure_does_not_drop_the_next_queued_alert() -> None:
+    attempted = []
+
+    def sender(_url, body, _timeout):
+        attempted.append(body["category"])
+        if body["category"] == "failed":
+            raise OSError("webhook unavailable")
+
+    alerts = AlertManager(AlertConfig(webhook_url="https://example.invalid/webhook"), sender=sender)
+
+    assert alerts.emit("failed", "ERROR", "first alert")
+    assert alerts.emit("recovered", "INFO", "second alert")
+    await alerts.stop()
+
+    assert attempted == ["failed", "recovered"]
+    assert alerts.dropped_count == 0
+
+
+def test_heartbeat_keeps_last_snapshot_if_atomic_replace_fails(tmp_path, monkeypatch) -> None:
+    from trading_1m import bot_runtime
+
+    path = tmp_path / "health.json"
+    assert bot_runtime.write_health_heartbeat(path, {"open_positions_count": 1})
+    previous = path.read_bytes()
+
+    def fail_replace(_source, _target):
+        raise OSError("simulated rename failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bot_runtime.os, "replace", fail_replace)
+        assert not bot_runtime.write_health_heartbeat(path, {"open_positions_count": 0})
+
+    assert path.read_bytes() == previous
+    assert bot_runtime.write_health_heartbeat(path, {"open_positions_count": 0})
+    assert path.read_bytes() != previous
