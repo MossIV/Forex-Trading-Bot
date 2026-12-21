@@ -269,6 +269,8 @@ class TradingBot(
 
             for pos in list(self.risk_manager.open_positions.values()):
                 sig = self.strategy.evaluate(snapshot, pos, now_et=now_et)
+                if hasattr(self.risk_manager, "sync_position_ratchet"):
+                    self.risk_manager.sync_position_ratchet(pos)
                 logger.debug(
                     "BAR %s pos=%s close=%.2f vwap=%.2f signal=%s (%s)",
                     bar.timestamp.strftime("%H:%M"),

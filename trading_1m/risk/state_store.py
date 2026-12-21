@@ -104,6 +104,7 @@ class StateStoreMixin:
             "unresolved_orders": self._unresolved_orders,
             "active_order_identities": self._active_order_identities,
             "position_entry_times": self._position_entry_times,
+            "position_ratchet_state": dict(sorted(self._position_ratchet_state.items())),
             "processed_reconciled_keys": self._processed_reconciled_keys,
             "processed_broker_order_ids": self._processed_broker_order_ids,
             "owned_position_symbols": sorted(self._owned_position_symbols),
@@ -243,6 +244,30 @@ class StateStoreMixin:
         except Exception as exc:
             logger.error("Failed to merge legacy position_entry_times: %s", exc)
 
+        try:
+            for sym, rec in dict(other.get("position_ratchet_state") or {}).items():
+                if not sym or not isinstance(rec, dict):
+                    continue
+                sym_u = str(sym).upper()
+                cur_rec = self._position_ratchet_state.get(sym_u) or {}
+                cur_hwm = cur_rec.get("high_water_mark_price")
+                oth_hwm_raw = rec.get("high_water_mark_price")
+                oth_hwm = float(oth_hwm_raw) if oth_hwm_raw is not None and float(oth_hwm_raw) > 0.0 else None
+                direction = self._owned_position_directions.get(sym_u, 1)
+                if cur_hwm is not None and oth_hwm is not None:
+                    merged_hwm = max(float(cur_hwm), oth_hwm) if direction >= 0 else min(float(cur_hwm), oth_hwm)
+                else:
+                    merged_hwm = cur_hwm if cur_hwm is not None else oth_hwm
+                merged_trailing = bool(cur_rec.get("trailing_stop_active", False)) or bool(
+                    rec.get("trailing_stop_active", False)
+                )
+                self._position_ratchet_state[sym_u] = {
+                    "high_water_mark_price": merged_hwm,
+                    "trailing_stop_active": merged_trailing,
+                }
+        except Exception as exc:
+            logger.error("Failed to merge legacy position_ratchet_state: %s", exc)
+
         if bool(other.get("accounting_incomplete", False)):
             self._accounting_incomplete = True
         if not bool(other.get("flattened_today", False)):
@@ -313,6 +338,17 @@ class StateStoreMixin:
             self._unresolved_orders = dict(raw.get("unresolved_orders") or {})
             self._active_order_identities = dict(raw.get("active_order_identities") or {})
             self._position_entry_times = dict(raw.get("position_entry_times") or {})
+            loaded_ratchets: dict[str, dict[str, Any]] = {}
+            for sym, rec in (raw.get("position_ratchet_state") or {}).items():
+                if not sym or not isinstance(rec, dict):
+                    continue
+                hwm_raw = rec.get("high_water_mark_price")
+                hwm_val = float(hwm_raw) if hwm_raw is not None and float(hwm_raw) > 0.0 else None
+                loaded_ratchets[str(sym).upper()] = {
+                    "high_water_mark_price": hwm_val,
+                    "trailing_stop_active": bool(rec.get("trailing_stop_active", False)),
+                }
+            self._position_ratchet_state = loaded_ratchets
             self._accounting_incomplete = bool(raw.get("accounting_incomplete", False))
             self._processed_reconciled_keys = [
                 str(k) for k in (raw.get("processed_reconciled_keys") or []) if k
@@ -363,6 +399,7 @@ class StateStoreMixin:
             "open_positions": dict(self._open_positions),
             "pos_qtys": {k: p.qty for k, p in self._open_positions.items()},
             "entry_times": dict(self._position_entry_times),
+            "ratchets": copy.deepcopy(self._position_ratchet_state),
             "owned_syms": set(self._owned_position_symbols),
             "owned_qtys": dict(self._owned_position_qtys),
             "owned_prices": dict(self._owned_position_entry_prices),
@@ -384,6 +421,7 @@ class StateStoreMixin:
             if k in self._open_positions:
                 self._open_positions[k].qty = q
         self._position_entry_times = snap["entry_times"]
+        self._position_ratchet_state = snap["ratchets"]
         self._owned_position_symbols = snap["owned_syms"]
         self._owned_position_qtys = snap["owned_qtys"]
         self._owned_position_entry_prices = snap["owned_prices"]

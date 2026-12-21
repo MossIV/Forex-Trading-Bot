@@ -169,6 +169,8 @@ class BotRuntimeMixin:
 
             for pos in list(self.risk_manager.open_positions.values()):
                 sig = self.strategy.evaluate_position_risk(pos, ts_et)
+                if hasattr(self.risk_manager, "sync_position_ratchet"):
+                    self.risk_manager.sync_position_ratchet(pos)
                 if sig is not None and sig.signal_type == SignalType.EXIT:
                     is_stop_out = sig.metadata.get("exit_type") == "stop_loss"
                     await self._handle_exit(pos, ts_et, sig.reason, is_stop_out)

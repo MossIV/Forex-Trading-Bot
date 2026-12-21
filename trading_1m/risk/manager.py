@@ -109,6 +109,7 @@ class RiskLimitsMixin:
         self._consecutive_api_errors = 0
         self._accounting_incomplete = False
         self._position_entry_times.clear()
+        self._position_ratchet_state.clear()
         if clear_kill_switch:
             self._kill_switch_active = False
             self._kill_switch_reason = None
@@ -352,6 +353,7 @@ class RiskLimitsMixin:
         ):
             self._open_positions.clear()
             self._position_entry_times.clear()
+            self._position_ratchet_state.clear()
             self._owned_position_symbols.clear()
             self._owned_position_qtys.clear()
             self._owned_position_entry_prices.clear()
@@ -503,6 +505,38 @@ class RiskLimitsMixin:
             return to_et(datetime.fromisoformat(raw))
         except Exception:
             return None
+
+    def get_persisted_ratchet_state(self, symbol: str) -> tuple[float | None, bool]:
+        """Return persisted (high_water_mark_price, trailing_stop_active) for symbol."""
+        rec = self._position_ratchet_state.get(symbol.upper())
+        if not isinstance(rec, dict):
+            return None, False
+        hwm_raw = rec.get("high_water_mark_price")
+        hwm = float(hwm_raw) if hwm_raw is not None and float(hwm_raw) > 0.0 else None
+        return hwm, bool(rec.get("trailing_stop_active", False))
+
+    def sync_position_ratchet(self, position: ManagedPosition) -> None:
+        """Persist position high-water mark and trailing activation when changed."""
+        if position.symbol not in self._open_positions:
+            return
+        sym_upper = position.symbol.upper()
+        payload = {
+            "high_water_mark_price": (
+                float(position.high_water_mark_price)
+                if position.high_water_mark_price is not None and position.high_water_mark_price > 0.0
+                else None
+            ),
+            "trailing_stop_active": bool(position.trailing_stop_active),
+        }
+        if self._position_ratchet_state.get(sym_upper) == payload:
+            return
+        self._position_ratchet_state[sym_upper] = payload
+        try:
+            self._save_state()
+        except Exception as exc:
+            if not self._persistence_degraded:
+                raise
+            logger.error("Persistence degraded while syncing ratchet for %s: %s", position.symbol, exc)
 
     def check_daily_loss_breached(self) -> bool:
         """Return True (and trip kill switch) if realized + unrealized PnL breaches limit."""

@@ -52,6 +52,17 @@ class LedgerMixin:
         entry_changed = self._position_entry_times.get(position.symbol) != iso_entry
         if entry_changed:
             self._position_entry_times[position.symbol] = iso_entry
+        ratchet_payload = {
+            "high_water_mark_price": (
+                float(position.high_water_mark_price)
+                if position.high_water_mark_price is not None and position.high_water_mark_price > 0.0
+                else None
+            ),
+            "trailing_stop_active": bool(position.trailing_stop_active),
+        }
+        ratchet_changed = self._position_ratchet_state.get(sym_upper) != ratchet_payload
+        if ratchet_changed:
+            self._position_ratchet_state[sym_upper] = ratchet_payload
         key_changed = False
         if clear_order_key is not None or broker_order_ids:
             already_tracked = (
@@ -65,7 +76,7 @@ class LedgerMixin:
             clear_intent_key is not None
             and self._active_order_identities.pop(clear_intent_key, None) is not None
         )
-        if entry_changed or key_changed or owned_changed or intent_removed:
+        if entry_changed or ratchet_changed or key_changed or owned_changed or intent_removed:
             self._save_state()
 
     def record_or_merge_position(
@@ -167,6 +178,7 @@ class LedgerMixin:
                     if filled_qty >= pos.qty:
                         self._open_positions.pop(symbol, None)
                         self._position_entry_times.pop(symbol, None)
+                        self._position_ratchet_state.pop(sym_upper, None)
                         self._owned_position_symbols.discard(sym_upper)
                         self._owned_position_qtys.pop(sym_upper, None)
                         self._owned_position_entry_prices.pop(sym_upper, None)
@@ -252,6 +264,7 @@ class LedgerMixin:
                     if filled_qty >= pos.qty:
                         self._open_positions.pop(symbol, None)
                         self._position_entry_times.pop(symbol, None)
+                        self._position_ratchet_state.pop(sym_upper, None)
                         self._owned_position_symbols.discard(sym_upper)
                         self._owned_position_qtys.pop(sym_upper, None)
                         self._owned_position_entry_prices.pop(sym_upper, None)
@@ -302,12 +315,14 @@ class LedgerMixin:
         changed = (
             pos is not None
             or (symbol in self._position_entry_times)
+            or (sym_upper in self._position_ratchet_state)
             or (sym_upper in self._owned_position_symbols)
             or (sym_upper in self._owned_position_qtys)
             or (sym_upper in self._owned_position_entry_prices)
             or (sym_upper in self._owned_position_directions)
         )
         self._position_entry_times.pop(symbol, None)
+        self._position_ratchet_state.pop(sym_upper, None)
         self._owned_position_symbols.discard(sym_upper)
         self._owned_position_qtys.pop(sym_upper, None)
         self._owned_position_entry_prices.pop(sym_upper, None)
@@ -397,6 +412,7 @@ class LedgerMixin:
             self._active_order_identities.pop(clear_intent_key, None)
         sym_upper = symbol.upper()
         self._position_entry_times.pop(symbol, None)
+        self._position_ratchet_state.pop(sym_upper, None)
         self._owned_position_symbols.discard(sym_upper)
         self._owned_position_qtys.pop(sym_upper, None)
         self._owned_position_entry_prices.pop(sym_upper, None)

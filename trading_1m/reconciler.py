@@ -322,6 +322,25 @@ class ReconcilerMixin:
                         continue
                     adopt_qty = min(abs(qty_raw), owned_qty) if not exclusive_control else abs(qty_raw)
                     restored_entry = self.risk_manager.get_persisted_entry_time(sym) or ts_et
+                    persisted_hwm, persisted_trailing = (
+                        self.risk_manager.get_persisted_ratchet_state(sym)
+                        if hasattr(self.risk_manager, "get_persisted_ratchet_state")
+                        else (None, False)
+                    )
+                    hwm_candidates = [
+                        p
+                        for p in (
+                            persisted_hwm,
+                            curr_px if curr_px > 0.0 else None,
+                            adopt_entry_px if adopt_basis_known and adopt_entry_px > 0.0 else None,
+                        )
+                        if p is not None
+                    ]
+                    restored_hwm = (
+                        (max(hwm_candidates) if direction > 0 else min(hwm_candidates))
+                        if hwm_candidates
+                        else None
+                    )
                     adopted_pos = ManagedPosition(
                         symbol=sym,
                         underlying_symbol=self.config.broker.symbol,
@@ -332,6 +351,8 @@ class ReconcilerMixin:
                         current_price=curr_px,
                         direction=direction,
                         basis_known=adopt_basis_known,
+                        high_water_mark_price=restored_hwm,
+                        trailing_stop_active=persisted_trailing,
                     )
                     try:
                         self.risk_manager.record_position_opened(
@@ -373,6 +394,8 @@ class ReconcilerMixin:
                                 tracked.basis_known = True
                     try:
                         tracked.update_mark(curr_px)
+                        if hasattr(self.risk_manager, "sync_position_ratchet"):
+                            self.risk_manager.sync_position_ratchet(tracked)
                     except ValueError:
                         pass
 

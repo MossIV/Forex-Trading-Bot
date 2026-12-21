@@ -55,6 +55,7 @@ class RiskManager(
         self._unresolved_orders: dict[str, dict[str, Any]] = {}
         self._active_order_identities: dict[str, dict[str, Any]] = {}
         self._position_entry_times: dict[str, str] = {}
+        self._position_ratchet_state: dict[str, dict[str, Any]] = {}
         self._processed_reconciled_keys: list[str] = []
         self._processed_broker_order_ids: list[str] = []
         self._owned_position_symbols: set[str] = set()
