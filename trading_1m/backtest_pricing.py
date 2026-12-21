@@ -157,14 +157,23 @@ class BlackScholesProxyPricingModel:
         return atm
 
     def _time_to_expiry_years(self, ts_et: datetime, expiration: date) -> float:
+        cur_date = ts_et.date()
         exp_dt = datetime.combine(expiration, time(16, 0), tzinfo=ET_TZ)
-        if expiration == ts_et.date():
+        if expiration < cur_date:
+            return 1e-6
+        if expiration == cur_date:
             remaining_sec = max(60.0, (exp_dt - ts_et).total_seconds())
             return remaining_sec / _TRADING_YEAR_SECONDS
-        days = max(1, (expiration - ts_et.date()).days)
-        eod_today = datetime.combine(ts_et.date(), time(16, 0), tzinfo=ET_TZ)
+        cal_days = (expiration - cur_date).days
+        trading_days = sum(
+            1
+            for offset in range(1, cal_days + 1)
+            if (cur_date + timedelta(days=offset)).weekday() < 5
+        )
+        trading_days = max(1, trading_days)
+        eod_today = datetime.combine(cur_date, time(16, 0), tzinfo=ET_TZ)
         rem_today = max(0.0, (eod_today - ts_et).total_seconds())
-        trading_secs = rem_today + (days * 6.5 * 3600.0)
+        trading_secs = rem_today + (trading_days * 6.5 * 3600.0)
         return max(1e-5, trading_secs / _TRADING_YEAR_SECONDS)
 
     def _make_quote(
