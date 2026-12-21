@@ -340,7 +340,6 @@ class BotRuntimeMixin:
                     and not self.indicators.tod_volume_profile
                     and not self.risk_manager.should_flatten(to_et(self._clock()))
                     and not self.risk_manager.flattened_today
-                    and self.config.risk.state_file is not None
                 ):
                     await self.load_tod_volume_profile(to_et(self._clock()).date())
                 self._startup_ready = True
