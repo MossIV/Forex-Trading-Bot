@@ -412,12 +412,22 @@ class TradeExecutionMixin:
                     )
                     return
 
+        exec_max_notional_usd = self.config.risk.max_position_size_usd
+        stop_loss_pct = self.config.strategy.option_stop_loss_pct
+        if self.config.risk.sizing_mode == "risk_to_stop" and stop_loss_pct > 0.0:
+            remaining_loss_usd = max(
+                0.0,
+                self.config.risk.max_daily_loss_usd + self.risk_manager.daily_pnl_usd,
+            )
+            risk_budget_usd = min(self.config.risk.risk_per_trade_usd, remaining_loss_usd)
+            exec_max_notional_usd = min(exec_max_notional_usd, risk_budget_usd / stop_loss_pct)
+
         res = await self.executor.execute_limit_order(
             symbol=candidate.symbol,
             qty=qty,
             side=OrderSide.BUY,
             initial_quote=quote,
-            max_notional_usd=self.config.risk.max_position_size_usd,
+            max_notional_usd=exec_max_notional_usd,
             should_abort=lambda: self.risk_manager.should_flatten(to_et(self._clock())),
             can_submit=lambda: self.risk_manager.can_submit_entry(to_et(self._clock())),
             abort_event=self._flatten_abort_event,
