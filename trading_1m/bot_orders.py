@@ -457,6 +457,9 @@ class TradeExecutionMixin:
 
             fill_price = res.avg_fill_price
             fill_time = res.filled_at or to_et(self._clock())
+            prev_pos = self.risk_manager.open_positions.get(candidate.symbol)
+            prev_qty = prev_pos.qty if (prev_pos is not None and prev_pos.direction == 1) else 0
+            prev_meta = self._entry_telemetry.get(candidate.symbol)
             self.risk_manager.record_or_merge_position(
                 ManagedPosition(
                     symbol=candidate.symbol,
@@ -471,17 +474,53 @@ class TradeExecutionMixin:
                 ),
                 clear_intent_key=res.client_order_id,
             )
-            self._entry_telemetry[candidate.symbol] = {
-                "expected_mid": quote.mid_price,
-                "fill_price": fill_price,
-                "delta": quote.delta,
-                "iv": quote.implied_volatility,
-                "dte": candidate.dte,
-                "rvol": self._last_entry_context.get("rvol"),
-                "vwap_dist_sigma": self._last_entry_context.get("vwap_dist_sigma"),
-                "mfe_pct": 0.0,
-                "mae_pct": 0.0,
-            }
+            if prev_qty > 0 and prev_meta is not None:
+                total_qty = prev_qty + res.filled_qty
+                merged_pos = self.risk_manager.open_positions.get(candidate.symbol)
+                merged_fill_px = (
+                    merged_pos.entry_price
+                    if merged_pos is not None and merged_pos.entry_price > 0.0
+                    else (
+                        prev_qty * float(prev_meta.get("fill_price", fill_price))
+                        + res.filled_qty * fill_price
+                    )
+                    / total_qty
+                )
+                prev_mid = prev_meta.get("expected_mid")
+                merged_mid = (
+                    (prev_qty * float(prev_mid) + res.filled_qty * quote.mid_price) / total_qty
+                    if prev_mid is not None
+                    else quote.mid_price
+                )
+                cur_pnl_pct = merged_pos.unrealized_pnl_pct if merged_pos is not None else 0.0
+                self._entry_telemetry[candidate.symbol] = {
+                    "qty": total_qty,
+                    "expected_mid": merged_mid,
+                    "fill_price": merged_fill_px,
+                    "delta": quote.delta if quote.delta is not None else prev_meta.get("delta"),
+                    "iv": quote.implied_volatility if quote.implied_volatility is not None else prev_meta.get("iv"),
+                    "dte": candidate.dte,
+                    "rvol": self._last_entry_context.get("rvol", prev_meta.get("rvol")),
+                    "vwap_dist_sigma": self._last_entry_context.get(
+                        "vwap_dist_sigma",
+                        prev_meta.get("vwap_dist_sigma"),
+                    ),
+                    "mfe_pct": max(float(prev_meta.get("mfe_pct", cur_pnl_pct)), cur_pnl_pct),
+                    "mae_pct": min(float(prev_meta.get("mae_pct", cur_pnl_pct)), cur_pnl_pct),
+                }
+            else:
+                self._entry_telemetry[candidate.symbol] = {
+                    "qty": res.filled_qty,
+                    "expected_mid": quote.mid_price,
+                    "fill_price": fill_price,
+                    "delta": quote.delta,
+                    "iv": quote.implied_volatility,
+                    "dte": candidate.dte,
+                    "rvol": self._last_entry_context.get("rvol"),
+                    "vwap_dist_sigma": self._last_entry_context.get("vwap_dist_sigma"),
+                    "mfe_pct": 0.0,
+                    "mae_pct": 0.0,
+                }
             self.alerts.emit(
                 "entry_fill",
                 "INFO",
