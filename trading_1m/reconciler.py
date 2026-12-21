@@ -371,7 +371,10 @@ class ReconcilerMixin:
                             if entry_px > 0.0:
                                 tracked.entry_price = entry_px
                                 tracked.basis_known = True
-                    tracked.current_price = curr_px
+                    try:
+                        tracked.update_mark(curr_px)
+                    except ValueError:
+                        pass
 
             for local_sym in list(self.risk_manager.open_positions.keys()):
                 if local_sym not in broker_symbols:
