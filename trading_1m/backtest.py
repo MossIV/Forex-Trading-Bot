@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 import json
@@ -345,6 +346,7 @@ def run_walk_forward_ab(
     enhanced_config: BotConfig,
     *,
     is_fraction: float = 0.5,
+    pricing_model_factory: Callable[[BotConfig], OptionPricingModel] | None = None,
 ) -> WalkForwardABResult:
     """Split bars by session date into IS/OOS windows and compare baseline vs enhanced."""
     sorted_bars = sorted(bars, key=lambda b: b.timestamp)
@@ -359,10 +361,13 @@ def run_walk_forward_ab(
     oos_bars = [b for b in sorted_bars if b.session_date in oos_day_set]
 
     is_tod_profile = build_tod_volume_profile(is_bars, min_days=3, max_days=20)
-    base_is = BacktestEngine(baseline_config).run(is_bars).metrics()
-    base_oos = BacktestEngine(baseline_config).run(oos_bars).metrics()
-    enh_is = BacktestEngine(enhanced_config).run(is_bars).metrics()
-    enh_oos = BacktestEngine(enhanced_config).run(
+    def _model_for(cfg: BotConfig) -> OptionPricingModel | None:
+        return pricing_model_factory(cfg) if pricing_model_factory is not None else None
+
+    base_is = BacktestEngine(baseline_config, pricing_model=_model_for(baseline_config)).run(is_bars).metrics()
+    base_oos = BacktestEngine(baseline_config, pricing_model=_model_for(baseline_config)).run(oos_bars).metrics()
+    enh_is = BacktestEngine(enhanced_config, pricing_model=_model_for(enhanced_config)).run(is_bars).metrics()
+    enh_oos = BacktestEngine(enhanced_config, pricing_model=_model_for(enhanced_config)).run(
         oos_bars,
         initial_tod_profile=is_tod_profile or None,
     ).metrics()
@@ -418,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             feed=config.broker.data_feed,
         )
 
-    pricing_model: OptionPricingModel | None = None
+    pricing_model_factory: Callable[[BotConfig], OptionPricingModel] | None = None
     if args.use_option_bars:
         api_key = config.broker.api_key_id.get_secret_value()
         secret_key = config.broker.api_secret_key.get_secret_value()
@@ -427,14 +432,18 @@ def main(argv: list[str] | None = None) -> int:
             if api_key and secret_key
             else None
         )
-        pricing_model = HistoricalOptionBarPricingModel(
-            opt_client,
-            BlackScholesProxyPricingModel(
-                underlying_symbol=config.broker.symbol,
-                strike_selection=config.options.strike_selection,
-                target_dte=config.options.target_dte,
-            ),
-        )
+
+        def _build_option_bar_model(cfg: BotConfig) -> OptionPricingModel:
+            return HistoricalOptionBarPricingModel(
+                opt_client,
+                BlackScholesProxyPricingModel(
+                    underlying_symbol=cfg.broker.symbol,
+                    strike_selection=cfg.options.strike_selection,
+                    target_dte=cfg.options.target_dte,
+                ),
+            )
+
+        pricing_model_factory = _build_option_bar_model
 
     if args.ab_compare:
         baseline_cfg = config.model_copy(
@@ -449,7 +458,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
             }
         )
-        ab = run_walk_forward_ab(bars, baseline_cfg, config)
+        ab = run_walk_forward_ab(
+            bars,
+            baseline_cfg,
+            config,
+            pricing_model_factory=pricing_model_factory,
+        )
         print("=== Baseline OOS ===")
         print(format_tearsheet(ab.baseline_oos))
         print("=== Enhanced OOS ===")
@@ -473,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    pricing_model = pricing_model_factory(config) if pricing_model_factory is not None else None
     engine = BacktestEngine(config, pricing_model=pricing_model)
     result = engine.run(bars)
     metrics = result.metrics()
