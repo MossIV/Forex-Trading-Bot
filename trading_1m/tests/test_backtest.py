@@ -530,7 +530,7 @@ def test_walk_forward_ab_validation_improves_oos_risk_adjusted_performance(bot_c
     dd_reduced = (
         ab.enhanced_oos.max_drawdown_usd <= ab.baseline_oos.max_drawdown_usd * 0.75
         if ab.baseline_oos.max_drawdown_usd > 0.0
-        else True
+        else ab.enhanced_oos.max_drawdown_usd <= 0.0
     )
     assert pf_improved or dd_reduced
 
