@@ -339,7 +339,8 @@ class VwapReclaimRejectionStrategy(BaseStrategy):
                 rvol=effective_rvol,
             )
 
-        if self._is_macro_blackout(bar.timestamp):
+        eval_ts = to_et(now_et) if now_et is not None else bar.timestamp
+        if self._is_macro_blackout(eval_ts):
             return self._hold(snapshot, "Macro blackout window active", rvol=effective_rvol)
 
         if snapshot.vwap_cross_count_30m > cfg.max_vwap_crosses_30m:
