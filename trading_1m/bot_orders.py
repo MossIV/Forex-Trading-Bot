@@ -275,12 +275,18 @@ class TradeExecutionMixin:
             )
             if self._can_query_dry_run_market_data():
                 try:
-                    selection = await self._select_contract_with_clock(
-                        side_type,
-                        bar.close,
-                        bar.session_date,
-                        pre_now,
+                    selection = await _await_or_abort(
+                        self._select_contract_with_clock(
+                            side_type,
+                            bar.close,
+                            bar.session_date,
+                            pre_now,
+                        ),
+                        self._flatten_abort_event,
                     )
+                except _AbortRequestedError:
+                    logger.info("[DRY-RUN] Contract selection aborted due to mandatory flatten.")
+                    return
                 except Exception as exc:
                     logger.debug(
                         "[DRY-RUN] Live contract selection unavailable (%s); falling back to $1.50.",
@@ -332,12 +338,19 @@ class TradeExecutionMixin:
             logger.info("[DRY-RUN] BUY_%s %s x%d @ %.2f | %s", side_type.value, sim_symbol, qty, est_price, reason)
             return
 
-        selection = await self._select_contract_with_clock(
-            side_type,
-            bar.close,
-            bar.session_date,
-            pre_now,
-        )
+        try:
+            selection = await _await_or_abort(
+                self._select_contract_with_clock(
+                    side_type,
+                    bar.close,
+                    bar.session_date,
+                    pre_now,
+                ),
+                self._flatten_abort_event,
+            )
+        except _AbortRequestedError:
+            logger.info("Contract selection aborted due to mandatory flatten.")
+            return
         if selection is None:
             logger.info("No liquid %s contract found at spot %.2f; skipping entry.", side_type.value, bar.close)
             return
