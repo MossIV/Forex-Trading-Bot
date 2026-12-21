@@ -281,26 +281,33 @@ class TradeExecutionMixin:
                         bar.session_date,
                         pre_now,
                     )
-                    if selection is not None:
-                        candidate, quote = selection
-                        sim_symbol = candidate.symbol
-                        est_price = compute_limit_price(
-                            quote,
-                            OrderSide.BUY,
-                            self.config.options.slippage_offset,
-                            tick_size=self.config.options.option_tick_size,
-                        )
-                        logger.info(
-                            "[DRY-RUN] Selected live contract %s | bid=%.2f ask=%.2f mid=%.2f",
-                            candidate.symbol,
-                            quote.bid_price,
-                            quote.ask_price,
-                            quote.mid_price,
-                        )
                 except Exception as exc:
                     logger.debug(
                         "[DRY-RUN] Live contract selection unavailable (%s); falling back to $1.50.",
                         exc,
+                    )
+                else:
+                    if selection is None:
+                        logger.info(
+                            "[DRY-RUN] No liquid %s contract passed filters at spot %.2f; skipping entry.",
+                            side_type.value,
+                            bar.close,
+                        )
+                        return
+                    candidate, quote = selection
+                    sim_symbol = candidate.symbol
+                    est_price = compute_limit_price(
+                        quote,
+                        OrderSide.BUY,
+                        self.config.options.slippage_offset,
+                        tick_size=self.config.options.option_tick_size,
+                    )
+                    logger.info(
+                        "[DRY-RUN] Selected live contract %s | bid=%.2f ask=%.2f mid=%.2f",
+                        candidate.symbol,
+                        quote.bid_price,
+                        quote.ask_price,
+                        quote.mid_price,
                     )
             allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(
                 to_et(self._clock()),
