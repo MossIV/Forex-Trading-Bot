@@ -314,12 +314,15 @@ class BacktestEngine:
             unrealized = sum(p.unrealized_pnl_usd for p in self.risk_manager.open_positions.values())
             equity_curve.append((bar.timestamp, self.initial_equity_usd + cumulative_realized + unrealized))
 
+        final_unrealized = sum(
+            p.unrealized_pnl_usd for p in self.risk_manager.open_positions.values()
+        )
         return BacktestResult(
             trades=trades,
             signals=signals,
             equity_curve=equity_curve,
             initial_equity_usd=self.initial_equity_usd,
-            final_equity_usd=self.initial_equity_usd + cumulative_realized,
+            final_equity_usd=self.initial_equity_usd + cumulative_realized + final_unrealized,
             bars_processed=bars_processed,
         )
 
