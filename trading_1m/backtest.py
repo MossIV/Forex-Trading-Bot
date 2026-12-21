@@ -78,7 +78,7 @@ class BacktestEngine:
         self.indicators = SessionIndicatorEngine(config.indicators, config.session)
         self.strategy = strategy or VwapReclaimRejectionStrategy(config.strategy)
         self.risk_manager = RiskManager(
-            config.risk,
+            config.risk.model_copy(update={"state_file": None}),
             config.session,
             state_file=None,
         )
@@ -111,7 +111,7 @@ class BacktestEngine:
         self.indicators.reset()
         self.indicators.set_tod_volume_profile(initial_tod_profile)
         self.risk_manager = RiskManager(
-            self.config.risk,
+            self.config.risk.model_copy(update={"state_file": None}),
             self.config.session,
             state_file=None,
         )
