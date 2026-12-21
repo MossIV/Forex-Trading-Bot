@@ -38,6 +38,44 @@ def write_health_heartbeat(path: str | Path | None, payload: dict[str, Any]) -> 
 class BotRuntimeMixin:
     """Manages watchdog ticks, sub-minute risk monitoring, telemetry heartbeats, and bot lifecycle."""
 
+    async def _enforce_flatten(self, ts_et: datetime) -> bool:
+        try:
+            params = inspect.signature(self.risk_manager.enforce_flatten_if_due).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs: dict[str, Any] = {"dry_run": self.dry_run}
+        if (
+            "on_exit_fill" in params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        ) and hasattr(self, "_on_flatten_exit_fill"):
+            kwargs["on_exit_fill"] = self._on_flatten_exit_fill
+        return await self.risk_manager.enforce_flatten_if_due(
+            ts_et,
+            self.executor,
+            **kwargs,
+        )
+
+    async def _persist_ratchet_snapshots(
+        self,
+        pending: list[tuple[str, dict[str, Any] | None, dict[str, Any], dict[str, Any]]],
+    ) -> None:
+        """Persist position ratchet snapshots off the event loop and outside _bar_lock."""
+        if not pending or not hasattr(self.risk_manager, "write_state_payload"):
+            return
+        persist_lock = getattr(self, "_ratchet_persist_lock", None)
+        _, _, _, latest_payload = pending[-1]
+        try:
+            if persist_lock is not None:
+                async with persist_lock:
+                    await asyncio.to_thread(self.risk_manager.write_state_payload, latest_payload)
+            else:
+                await asyncio.to_thread(self.risk_manager.write_state_payload, latest_payload)
+        except Exception as exc:
+            logger.error("Off-loop ratchet state persistence failed (will retry): %s", exc)
+            if hasattr(self.risk_manager, "rollback_ratchet_cache"):
+                for sym_u, prev_rec, failed_rec, _ in reversed(pending):
+                    self.risk_manager.rollback_ratchet_cache(sym_u, prev_rec, failed_rec)
+
     def _emit_watchdog_telemetry(self, ts_et: datetime) -> None:
         last_bar = self.indicators.last_minute
         write_health_heartbeat(
@@ -97,11 +135,7 @@ class BotRuntimeMixin:
             self._sync_session_state(ts_et.date())
             if self.risk_manager.should_flatten(ts_et):
                 self._flatten_abort_event.set()
-                completed = await self.risk_manager.enforce_flatten_if_due(
-                    ts_et,
-                    self.executor,
-                    dry_run=self.dry_run,
-                )
+                completed = await self._enforce_flatten(ts_et)
                 if completed:
                     self._emit_watchdog_telemetry(ts_et)
                     return
@@ -137,25 +171,26 @@ class BotRuntimeMixin:
 
         fresh_marks = await self._fetch_position_marks(open_symbols)
 
+        ratchet_snapshots: list[tuple[str, dict[str, Any] | None, dict[str, Any], dict[str, Any]]] = []
         async with self._bar_lock:
             ts_et = to_et(now_et or self._clock())
             if self.risk_manager.should_flatten(ts_et) or self._flatten_abort_event.is_set():
                 if self.risk_manager.should_flatten(ts_et):
                     self._flatten_abort_event.set()
-                    await self.risk_manager.enforce_flatten_if_due(
-                        ts_et,
-                        self.executor,
-                        dry_run=self.dry_run,
-                    )
+                    await self._enforce_flatten(ts_et)
                 return
             if self.risk_manager.flattened_today or not self.risk_manager.open_positions:
                 return
 
-            for sym, mid_px in fresh_marks.items():
+            for sym, mark_val in fresh_marks.items():
                 pos = self.risk_manager.open_positions.get(sym)
                 if pos is not None and pos is requested_positions.get(sym):
-                    pos.update_mark(mid_px)
-                    self._update_position_telemetry(pos)
+                    if isinstance(mark_val, tuple):
+                        mid_px, quote_ts = mark_val
+                    else:
+                        mid_px, quote_ts = mark_val, None
+                    if pos.update_mark(mid_px, quote_timestamp=quote_ts):
+                        self._update_position_telemetry(pos)
 
             if self.risk_manager.check_daily_loss_breached():
                 for pos in list(self.risk_manager.open_positions.values()):
@@ -170,10 +205,18 @@ class BotRuntimeMixin:
             for pos in list(self.risk_manager.open_positions.values()):
                 sig = self.strategy.evaluate_position_risk(pos, ts_et)
                 if hasattr(self.risk_manager, "sync_position_ratchet"):
-                    self.risk_manager.sync_position_ratchet(pos)
+                    try:
+                        pending_snap = self.risk_manager.sync_position_ratchet(pos, persist=False)
+                    except TypeError:
+                        pending_snap = self.risk_manager.sync_position_ratchet(pos)
+                    if pending_snap is not None:
+                        ratchet_snapshots.append(pending_snap)
                 if sig is not None and sig.signal_type == SignalType.EXIT:
                     is_stop_out = sig.metadata.get("exit_type") == "stop_loss"
                     await self._handle_exit(pos, ts_et, sig.reason, is_stop_out)
+
+        if ratchet_snapshots:
+            await self._persist_ratchet_snapshots(ratchet_snapshots)
 
     async def _position_monitor_loop(self, shutdown_event: asyncio.Event) -> None:
         interval = self.config.position_monitor_interval_seconds
@@ -253,11 +296,7 @@ class BotRuntimeMixin:
                         now_et=now_et,
                         trip_kill_switch_on_error=True,
                     )
-                await self.risk_manager.enforce_flatten_if_due(
-                    now_et,
-                    self.executor,
-                    dry_run=self.dry_run,
-                )
+                await self._enforce_flatten(now_et)
             elif not self.dry_run:
                 await self.reconcile_broker_positions(
                     now_et=now_et,

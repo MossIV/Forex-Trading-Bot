@@ -29,8 +29,8 @@ class TradeExecutionMixin:
             and self.config.broker.api_secret_key.get_secret_value().strip()
         )
 
-    async def _fetch_position_marks(self, symbols: list[str]) -> dict[str, float]:
-        """Fetch mark quotes outside _bar_lock, aborting immediately on flatten signal."""
+    async def _fetch_position_marks(self, symbols: list[str]) -> dict[str, tuple[float, datetime | None]]:
+        """Fetch timestamped mark quotes outside _bar_lock, aborting immediately on flatten signal."""
         if not symbols or (self.dry_run and not self._can_query_dry_run_market_data()):
             return {}
         try:
@@ -43,10 +43,10 @@ class TradeExecutionMixin:
         except Exception as exc:
             logger.debug("Failed to refresh mark quotes for %s: %s", symbols, exc)
             return {}
-        marks: dict[str, float] = {}
+        marks: dict[str, tuple[float, datetime | None]] = {}
         for sym, quote in quotes.items():
             if quote is not None and quote.is_valid:
-                marks[sym] = quote.mid_price
+                marks[sym] = (quote.mid_price, quote.timestamp)
         return marks
 
     def _update_position_telemetry(self, position: ManagedPosition) -> None:
@@ -56,6 +56,65 @@ class TradeExecutionMixin:
         pnl_pct = position.unrealized_pnl_pct
         meta["mfe_pct"] = max(float(meta.get("mfe_pct", pnl_pct)), pnl_pct)
         meta["mae_pct"] = min(float(meta.get("mae_pct", pnl_pct)), pnl_pct)
+
+    def _journal_exit_fill(
+        self,
+        *,
+        symbol: str,
+        underlying: str | None = None,
+        contract_type: OptionSideType | None = None,
+        qty: int,
+        entry_time: datetime | None,
+        exit_time: datetime,
+        entry_price: float | None,
+        exit_price: float | None,
+        realized_pnl_usd: float,
+        exit_reason: str,
+        pop_telemetry: bool = True,
+    ) -> None:
+        """Record an exit fill (regular, partial, flatten, or reconciled) into TradeJournal."""
+        meta = (
+            self._entry_telemetry.pop(symbol, {})
+            if pop_telemetry
+            else self._entry_telemetry.get(symbol, {})
+        )
+        side = contract_type or self._infer_option_side(symbol)
+        self.journal.record_trade(
+            symbol=symbol,
+            underlying=underlying or self.config.broker.symbol,
+            contract_type=side.value,
+            qty=qty,
+            entry_time_et=entry_time or exit_time,
+            exit_time_et=exit_time,
+            expected_mid=meta.get("expected_mid"),
+            fill_price=meta.get("fill_price", entry_price),
+            exit_price=exit_price,
+            realized_pnl_usd=realized_pnl_usd,
+            exit_reason=exit_reason,
+            mfe_pct=meta.get("mfe_pct"),
+            mae_pct=meta.get("mae_pct"),
+            delta=meta.get("delta"),
+            iv=meta.get("iv"),
+            dte=meta.get("dte"),
+            rvol=meta.get("rvol"),
+            vwap_dist_sigma=meta.get("vwap_dist_sigma"),
+        )
+
+    def _on_flatten_exit_fill(self, event: dict[str, Any]) -> None:
+        """Journal priced exit fills booked during mandatory flatten."""
+        self._journal_exit_fill(
+            symbol=str(event["symbol"]),
+            underlying=event.get("underlying"),
+            contract_type=event.get("contract_type"),
+            qty=int(event["qty"]),
+            entry_time=event.get("entry_time"),
+            exit_time=event["exit_time"],
+            entry_price=event.get("entry_price"),
+            exit_price=event.get("exit_price"),
+            realized_pnl_usd=float(event.get("realized_pnl_usd", 0.0)),
+            exit_reason=str(event.get("exit_reason") or "flatten"),
+            pop_telemetry=bool(event.get("is_full_close", True)),
+        )
 
     async def _handle_exit(
         self,
@@ -145,7 +204,6 @@ class TradeExecutionMixin:
             fill_price = res.avg_fill_price
             actual_exit_time = res.filled_at or exit_time
             if res.filled_qty >= position.qty:
-                meta = self._entry_telemetry.pop(position.symbol, {})
                 realized = self.risk_manager.record_position_closed(
                     position.symbol,
                     exit_price=fill_price,
@@ -153,25 +211,18 @@ class TradeExecutionMixin:
                     is_stop_out=is_stop_out,
                     clear_intent_key=res.client_order_id,
                 )
-                self.journal.record_trade(
+                self._journal_exit_fill(
                     symbol=position.symbol,
                     underlying=position.underlying_symbol,
-                    contract_type=position.contract_type.value,
+                    contract_type=position.contract_type,
                     qty=res.filled_qty,
-                    entry_time_et=position.entry_time,
-                    exit_time_et=actual_exit_time,
-                    expected_mid=meta.get("expected_mid"),
-                    fill_price=meta.get("fill_price", position.entry_price),
+                    entry_time=position.entry_time,
+                    exit_time=actual_exit_time,
+                    entry_price=position.entry_price,
                     exit_price=fill_price,
                     realized_pnl_usd=realized,
                     exit_reason=reason,
-                    mfe_pct=meta.get("mfe_pct"),
-                    mae_pct=meta.get("mae_pct"),
-                    delta=meta.get("delta"),
-                    iv=meta.get("iv"),
-                    dte=meta.get("dte"),
-                    rvol=meta.get("rvol"),
-                    vwap_dist_sigma=meta.get("vwap_dist_sigma"),
+                    pop_telemetry=True,
                 )
                 self.alerts.emit(
                     "exit_fill",
@@ -188,7 +239,6 @@ class TradeExecutionMixin:
                     reason,
                 )
             else:
-                meta = self._entry_telemetry.get(position.symbol, {})
                 realized = self.risk_manager.record_partial_exit(
                     position.symbol,
                     filled_qty=res.filled_qty,
@@ -197,25 +247,18 @@ class TradeExecutionMixin:
                     is_stop_out=is_stop_out,
                     clear_intent_key=res.client_order_id,
                 )
-                self.journal.record_trade(
+                self._journal_exit_fill(
                     symbol=position.symbol,
                     underlying=position.underlying_symbol,
-                    contract_type=position.contract_type.value,
+                    contract_type=position.contract_type,
                     qty=res.filled_qty,
-                    entry_time_et=position.entry_time,
-                    exit_time_et=actual_exit_time,
-                    expected_mid=meta.get("expected_mid"),
-                    fill_price=meta.get("fill_price", position.entry_price),
+                    entry_time=position.entry_time,
+                    exit_time=actual_exit_time,
+                    entry_price=position.entry_price,
                     exit_price=fill_price,
                     realized_pnl_usd=realized,
                     exit_reason=f"partial:{reason}",
-                    mfe_pct=meta.get("mfe_pct"),
-                    mae_pct=meta.get("mae_pct"),
-                    delta=meta.get("delta"),
-                    iv=meta.get("iv"),
-                    dte=meta.get("dte"),
-                    rvol=meta.get("rvol"),
-                    vwap_dist_sigma=meta.get("vwap_dist_sigma"),
+                    pop_telemetry=False,
                 )
                 self.alerts.emit(
                     "exit_fill",
@@ -417,6 +460,18 @@ class TradeExecutionMixin:
                         owned_qty,
                     )
                     return
+
+        if quote.timestamp is not None and self.config.options.max_quote_age_seconds > 0.0:
+            submit_now = to_et(self._clock())
+            quote_age = (submit_now - to_et(quote.timestamp)).total_seconds()
+            if quote_age > self.config.options.max_quote_age_seconds:
+                logger.warning(
+                    "Skipping entry for %s: selected quote aged %.2fs (> max_quote_age_seconds=%.2fs) before order submission.",
+                    candidate.symbol,
+                    quote_age,
+                    self.config.options.max_quote_age_seconds,
+                )
+                return
 
         exec_max_notional_usd = self.config.risk.max_position_size_usd
         stop_loss_pct = self.config.strategy.option_stop_loss_pct

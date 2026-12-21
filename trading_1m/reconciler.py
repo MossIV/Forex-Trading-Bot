@@ -142,18 +142,47 @@ class ReconcilerMixin:
                             else int(info.get("direction", tracked.direction if tracked else 1))
                         )
                         is_stop_out = bool(info.get("is_stop_out", False))
-                        self.risk_manager.record_fill_pnl(
+                        exit_dt = to_et(res.filled_at or ts_et)
+                        prior_qty = tracked.qty if tracked is not None else res.filled_qty
+                        pos_entry_time = (
+                            tracked.entry_time
+                            if tracked is not None
+                            else self.risk_manager.get_persisted_entry_time(res.symbol)
+                        )
+                        pos_underlying = tracked.underlying_symbol if tracked is not None else None
+                        pos_ctype = tracked.contract_type if tracked is not None else None
+                        processed_keys = getattr(self.risk_manager, "_processed_reconciled_keys", ())
+                        processed_bids = getattr(self.risk_manager, "_processed_broker_order_ids", ())
+                        already_processed = (
+                            primary_key in processed_keys
+                            or any(bid in processed_bids for bid in broker_ids)
+                        )
+                        realized = self.risk_manager.record_fill_pnl(
                             res.symbol,
                             filled_qty=res.filled_qty,
                             fill_price=res.avg_fill_price,
                             entry_price=float(basis_entry),
                             direction=direction,
-                            exit_time=res.filled_at or ts_et,
+                            exit_time=exit_dt,
                             is_stop_out=is_stop_out,
                             clear_order_key=primary_key,
                             broker_order_ids=broker_ids,
                             qty_already_applied=bool(info.get("qty_already_applied", False)),
                         )
+                        if not already_processed and hasattr(self, "_journal_exit_fill"):
+                            self._journal_exit_fill(
+                                symbol=res.symbol,
+                                underlying=pos_underlying,
+                                contract_type=pos_ctype,
+                                qty=res.filled_qty,
+                                entry_time=pos_entry_time,
+                                exit_time=exit_dt,
+                                entry_price=float(basis_entry),
+                                exit_price=res.avg_fill_price,
+                                realized_pnl_usd=realized,
+                                exit_reason="reconciled_stop_loss" if is_stop_out else "reconciled_exit",
+                                pop_telemetry=(tracked is None or res.filled_qty >= prior_qty),
+                            )
                     else:
                         exit_dt = to_et(res.filled_at or ts_et)
                         same_session = (
@@ -173,22 +202,41 @@ class ReconcilerMixin:
                             )
                         if not bool(info.get("qty_already_applied", False)):
                             if tracked is not None:
+                                prior_qty = tracked.qty
+                                pos_entry_time = tracked.entry_time
+                                pos_underlying = tracked.underlying_symbol
+                                pos_ctype = tracked.contract_type
+                                is_stop_out = bool(info.get("is_stop_out", False))
                                 if res.filled_qty >= tracked.qty:
-                                    self.risk_manager.record_position_closed(
+                                    realized = self.risk_manager.record_position_closed(
                                         res.symbol,
                                         exit_price=res.avg_fill_price,
                                         exit_time=exit_dt,
-                                        is_stop_out=bool(info.get("is_stop_out", False)),
+                                        is_stop_out=is_stop_out,
                                         broker_order_ids=broker_ids,
                                     )
                                 else:
-                                    self.risk_manager.record_partial_exit(
+                                    realized = self.risk_manager.record_partial_exit(
                                         res.symbol,
                                         filled_qty=res.filled_qty,
                                         exit_price=res.avg_fill_price,
                                         exit_time=exit_dt,
-                                        is_stop_out=bool(info.get("is_stop_out", False)),
+                                        is_stop_out=is_stop_out,
                                         broker_order_ids=broker_ids,
+                                    )
+                                if hasattr(self, "_journal_exit_fill"):
+                                    self._journal_exit_fill(
+                                        symbol=res.symbol,
+                                        underlying=pos_underlying,
+                                        contract_type=pos_ctype,
+                                        qty=res.filled_qty,
+                                        entry_time=pos_entry_time,
+                                        exit_time=exit_dt,
+                                        entry_price=None,
+                                        exit_price=res.avg_fill_price,
+                                        realized_pnl_usd=realized,
+                                        exit_reason="reconciled_stop_loss" if is_stop_out else "reconciled_exit",
+                                        pop_telemetry=(res.filled_qty >= prior_qty),
                                     )
                             else:
                                 self.risk_manager._decrement_owned_qty_for_untracked_exit(

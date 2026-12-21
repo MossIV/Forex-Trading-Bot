@@ -185,6 +185,7 @@ class ManagedPosition:
     basis_known: bool = True
     high_water_mark_price: float | None = None
     trailing_stop_active: bool = False
+    last_mark_timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
         self.entry_time = to_et(self.entry_time)
@@ -192,6 +193,8 @@ class ManagedPosition:
             raise ValueError(f"ManagedPosition direction must be 1 or -1, got {self.direction}")
         if self.signal_timestamp is not None:
             self.signal_timestamp = to_et(self.signal_timestamp)
+        if self.last_mark_timestamp is not None:
+            self.last_mark_timestamp = to_et(self.last_mark_timestamp)
         if self.high_water_mark_price is None:
             candidates = [
                 p
@@ -201,13 +204,23 @@ class ManagedPosition:
             if candidates:
                 self.high_water_mark_price = max(candidates) if self.direction > 0 else min(candidates)
 
-    def update_mark(self, price: float) -> None:
-        """Update current mark price and ratchet high-water mark price."""
+    def update_mark(
+        self,
+        price: float,
+        *,
+        quote_timestamp: datetime | None = None,
+    ) -> bool:
+        """Update current mark price and ratchet high-water mark price if not out-of-order."""
         if not math.isfinite(price) or price < 0.0:
             raise ValueError(f"Mark price must be finite and non-negative, got {price!r}")
+        if quote_timestamp is not None:
+            ts = to_et(quote_timestamp)
+            if self.last_mark_timestamp is not None and ts < self.last_mark_timestamp:
+                return False
+            self.last_mark_timestamp = ts
         self.current_price = price
         if price <= 0.0:
-            return
+            return True
         if self.high_water_mark_price is None:
             base = self.entry_price if (self.basis_known and self.entry_price > 0.0) else price
             self.high_water_mark_price = max(base, price) if self.direction > 0 else min(base, price)
@@ -215,6 +228,7 @@ class ManagedPosition:
             self.high_water_mark_price = max(self.high_water_mark_price, price)
         else:
             self.high_water_mark_price = min(self.high_water_mark_price, price)
+        return True
 
     def merge_fill(self, added_qty: int, fill_price: float, fill_time: datetime) -> None:
         """Merge an additional fill into the same contract using weighted-average cost basis."""

@@ -167,6 +167,7 @@ class TradingBot(
 
         self._bar_lock = asyncio.Lock()
         self._cache_lock = asyncio.Lock()
+        self._ratchet_persist_lock = asyncio.Lock()
         self._last_cached_date: date | None = None
         self._flatten_abort_event = asyncio.Event()
         self._schedule_checked_date: date | None = None
@@ -207,11 +208,7 @@ class TradingBot(
             # Enforce mandatory flatten BEFORE any optional contract discovery.
             flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
             if self.risk_manager.should_flatten(flatten_ts):
-                await self.risk_manager.enforce_flatten_if_due(
-                    flatten_ts,
-                    self.executor,
-                    dry_run=self.dry_run,
-                )
+                await self._enforce_flatten(flatten_ts)
                 self.indicators.update(bar)
                 return
 
@@ -236,25 +233,26 @@ class TradingBot(
             fresh_marks = await self._fetch_position_marks(mark_symbols)
 
         need_cache_warm = False
+        ratchet_snapshots: list[tuple[str, dict[str, Any] | None, dict[str, Any], dict[str, Any]]] = []
         async with self._bar_lock:
             now_et = to_et(self._clock())
             flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
             if self.risk_manager.should_flatten(flatten_ts) or self._flatten_abort_event.is_set():
                 if self.risk_manager.should_flatten(flatten_ts):
-                    await self.risk_manager.enforce_flatten_if_due(
-                        flatten_ts,
-                        self.executor,
-                        dry_run=self.dry_run,
-                    )
+                    await self._enforce_flatten(flatten_ts)
                 return
             if self.risk_manager.flattened_today:
                 return
 
-            for sym, mid_px in fresh_marks.items():
+            for sym, mark_val in fresh_marks.items():
                 pos = self.risk_manager.open_positions.get(sym)
                 if pos is not None and pos is requested_positions.get(sym):
-                    pos.update_mark(mid_px)
-                    self._update_position_telemetry(pos)
+                    if isinstance(mark_val, tuple):
+                        mid_px, quote_ts = mark_val
+                    else:
+                        mid_px, quote_ts = mark_val, None
+                    if pos.update_mark(mid_px, quote_timestamp=quote_ts):
+                        self._update_position_telemetry(pos)
 
             # Evaluate daily-loss and strategy exits BEFORE any optional contract discovery.
             if self.risk_manager.open_positions and self.risk_manager.check_daily_loss_breached():
@@ -270,7 +268,12 @@ class TradingBot(
             for pos in list(self.risk_manager.open_positions.values()):
                 sig = self.strategy.evaluate(snapshot, pos, now_et=now_et)
                 if hasattr(self.risk_manager, "sync_position_ratchet"):
-                    self.risk_manager.sync_position_ratchet(pos)
+                    try:
+                        pending_snap = self.risk_manager.sync_position_ratchet(pos, persist=False)
+                    except TypeError:
+                        pending_snap = self.risk_manager.sync_position_ratchet(pos)
+                    if pending_snap is not None:
+                        ratchet_snapshots.append(pending_snap)
                 logger.debug(
                     "BAR %s pos=%s close=%.2f vwap=%.2f signal=%s (%s)",
                     bar.timestamp.strftime("%H:%M"),
@@ -297,7 +300,9 @@ class TradingBot(
             ):
                 need_cache_warm = True
 
-        # Warm/refresh contract cache outside _bar_lock so watchdog flatten is never blocked.
+        # Persist ratchet changes and warm cache outside _bar_lock so flatten is never blocked.
+        if ratchet_snapshots:
+            await self._persist_ratchet_snapshots(ratchet_snapshots)
         if need_cache_warm:
             await self._ensure_contract_cache(bar)
 
@@ -305,11 +310,7 @@ class TradingBot(
             now_et = to_et(self._clock())
             flatten_ts = now_et if self.risk_manager.should_flatten(now_et) else bar.timestamp
             if self.risk_manager.should_flatten(flatten_ts):
-                await self.risk_manager.enforce_flatten_if_due(
-                    flatten_ts,
-                    self.executor,
-                    dry_run=self.dry_run,
-                )
+                await self._enforce_flatten(flatten_ts)
                 return
             if not self._startup_ready:
                 self.strategy.seed_snapshot(snapshot)

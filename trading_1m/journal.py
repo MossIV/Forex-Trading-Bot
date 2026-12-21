@@ -86,6 +86,7 @@ class TradeJournal:
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=max(1, int(max_queue_size)))
+        self._stop_event = threading.Event()
         self._writer_thread: threading.Thread | None = None
         self._closed: bool = False
         self._dropped_count: int = 0
@@ -135,27 +136,42 @@ class TradeJournal:
         return True
 
     def _writer_loop(self) -> None:
-        while True:
-            kind, payload = self._queue.get()
-            try:
-                if kind == _STOP_SENTINEL:
-                    if isinstance(payload, threading.Event):
-                        payload.set()
-                    return
-                if kind == _FLUSH_SENTINEL:
-                    if isinstance(payload, threading.Event):
-                        payload.set()
-                    continue
-                sql, params = payload
+        try:
+            while True:
                 try:
-                    with self._lock:
-                        if self._conn is not None:
-                            self._conn.execute(sql, params)
-                            self._conn.commit()
-                except Exception as exc:
-                    logger.error("TradeJournal.%s failed: %s", kind, exc)
-            finally:
-                self._queue.task_done()
+                    kind, payload = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop_event.is_set():
+                        break
+                    continue
+                try:
+                    if kind == _STOP_SENTINEL:
+                        if isinstance(payload, threading.Event):
+                            payload.set()
+                        break
+                    if kind == _FLUSH_SENTINEL:
+                        if isinstance(payload, threading.Event):
+                            payload.set()
+                        continue
+                    sql, params = payload
+                    try:
+                        with self._lock:
+                            if self._conn is not None:
+                                self._conn.execute(sql, params)
+                                self._conn.commit()
+                    except Exception as exc:
+                        logger.error("TradeJournal.%s failed: %s", kind, exc)
+                finally:
+                    self._queue.task_done()
+        finally:
+            with self._lock:
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except Exception as exc:
+                        logger.error("Failed to close TradeJournal: %s", exc)
+                    finally:
+                        self._conn = None
 
     def _enqueue(self, kind: str, sql: str, params: tuple[Any, ...]) -> bool:
         if not self._conn_healthy():
@@ -183,16 +199,19 @@ class TradeJournal:
         return done.wait(timeout=timeout)
 
     def close(self) -> None:
-        """Drain queued writes (bounded) and close the underlying SQLite connection safely."""
+        """Signal writer shutdown, wait boundedly for completion, and close SQLite safely."""
         self._closed = True
+        self._stop_event.set()
         thread = self._writer_thread
         if thread is not None and thread.is_alive():
-            stop_event = threading.Event()
             try:
-                self._queue.put((_STOP_SENTINEL, stop_event), timeout=0.5)
+                self._queue.put_nowait((_STOP_SENTINEL, None))
             except queue.Full:
                 pass
             thread.join(timeout=2.0)
+            if not thread.is_alive():
+                self._writer_thread = None
+            return
         self._writer_thread = None
         with self._lock:
             if self._conn is not None:

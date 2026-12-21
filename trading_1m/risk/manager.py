@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import copy
 import logging
 import math
 from datetime import date, datetime, time
@@ -109,7 +111,6 @@ class RiskLimitsMixin:
         self._consecutive_api_errors = 0
         self._accounting_incomplete = False
         self._position_entry_times.clear()
-        self._position_ratchet_state.clear()
         if clear_kill_switch:
             self._kill_switch_active = False
             self._kill_switch_reason = None
@@ -223,6 +224,7 @@ class RiskLimitsMixin:
         executor: FlattenableExecutor,
         *,
         dry_run: bool = False,
+        on_exit_fill: Callable[[dict[str, Any]], None] | None = None,
     ) -> bool:
         """Cancel open orders and close all positions once flatten cutoff arrives.
 
@@ -244,12 +246,34 @@ class RiskLimitsMixin:
             for symbol in list(self._open_positions.keys()):
                 pos = self._open_positions.get(symbol)
                 if pos is not None:
-                    self.record_position_closed(
+                    exit_px = pos.mark_price
+                    entry_time = pos.entry_time
+                    entry_px = pos.entry_price if pos.basis_known else None
+                    qty_closed = pos.qty
+                    underlying = pos.underlying_symbol
+                    ctype = pos.contract_type
+                    realized = self.record_position_closed(
                         symbol,
-                        exit_price=pos.mark_price,
+                        exit_price=exit_px,
                         exit_time=ts_et,
                         is_stop_out=False,
                     )
+                    if on_exit_fill is not None:
+                        on_exit_fill(
+                            {
+                                "symbol": symbol,
+                                "underlying": underlying,
+                                "contract_type": ctype,
+                                "qty": qty_closed,
+                                "entry_time": entry_time,
+                                "exit_time": ts_et,
+                                "entry_price": entry_px,
+                                "exit_price": exit_px,
+                                "realized_pnl_usd": realized,
+                                "exit_reason": "flatten",
+                                "is_full_close": True,
+                            }
+                        )
             self._flattened_today = True
             self._save_state()
             return True
@@ -307,29 +331,68 @@ class RiskLimitsMixin:
                 )
                 continue
             if pos is not None:
-                _try_persist(
+                prior_qty = pos.qty
+                pos_entry_time = pos.entry_time
+                pos_underlying = pos.underlying_symbol
+                pos_ctype = pos.contract_type
+                pos_entry_px = pos.entry_price if pos.basis_known else None
+                exit_ts = res.filled_at or ts_et
+                realized = _try_persist(
                     self.record_partial_exit,
                     res.symbol,
                     filled_qty=res.filled_qty,
                     exit_price=res.avg_fill_price,
-                    exit_time=res.filled_at or ts_et,
+                    exit_time=exit_ts,
                     is_stop_out=False,
                     broker_order_ids=broker_ids,
                     clear_intent_key=res.client_order_id,
                 )
+                if on_exit_fill is not None and realized is not None:
+                    is_full_close = res.filled_qty >= prior_qty
+                    on_exit_fill(
+                        {
+                            "symbol": res.symbol,
+                            "underlying": pos_underlying,
+                            "contract_type": pos_ctype,
+                            "qty": res.filled_qty,
+                            "entry_time": pos_entry_time,
+                            "exit_time": exit_ts,
+                            "entry_price": pos_entry_px,
+                            "exit_price": res.avg_fill_price,
+                            "realized_pnl_usd": realized,
+                            "exit_reason": "flatten" if is_full_close else "partial:flatten",
+                            "is_full_close": is_full_close,
+                        }
+                    )
             elif basis_entry is not None:
-                _try_persist(
+                exit_ts = res.filled_at or ts_et
+                persisted_entry_time = self.get_persisted_entry_time(res.symbol)
+                realized = _try_persist(
                     self.record_fill_pnl,
                     res.symbol,
                     filled_qty=res.filled_qty,
                     fill_price=res.avg_fill_price,
                     entry_price=basis_entry,
                     direction=direction,
-                    exit_time=res.filled_at or ts_et,
+                    exit_time=exit_ts,
                     is_stop_out=False,
                     broker_order_ids=broker_ids,
                     clear_intent_key=res.client_order_id,
                 )
+                if on_exit_fill is not None and realized is not None:
+                    on_exit_fill(
+                        {
+                            "symbol": res.symbol,
+                            "qty": res.filled_qty,
+                            "entry_time": persisted_entry_time or exit_ts,
+                            "exit_time": exit_ts,
+                            "entry_price": basis_entry,
+                            "exit_price": res.avg_fill_price,
+                            "realized_pnl_usd": realized,
+                            "exit_reason": "flatten",
+                            "is_full_close": True,
+                        }
+                    )
             else:
                 logger.warning(
                     "Flatten fill for untracked %s x%d @ %.2f lacked cost basis; recording completion without PnL.",
@@ -515,10 +578,29 @@ class RiskLimitsMixin:
         hwm = float(hwm_raw) if hwm_raw is not None and float(hwm_raw) > 0.0 else None
         return hwm, bool(rec.get("trailing_stop_active", False))
 
-    def sync_position_ratchet(self, position: ManagedPosition) -> None:
-        """Persist position high-water mark and trailing activation when changed."""
-        if position.symbol not in self._open_positions:
+    def rollback_ratchet_cache(
+        self,
+        sym_upper: str,
+        prev_payload: dict[str, Any] | None,
+        failed_payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Restore prior ratchet cache record after failed save so subsequent ticks retry."""
+        if failed_payload is not None and self._position_ratchet_state.get(sym_upper) != failed_payload:
             return
+        if prev_payload is None:
+            self._position_ratchet_state.pop(sym_upper, None)
+        else:
+            self._position_ratchet_state[sym_upper] = prev_payload
+
+    def sync_position_ratchet(
+        self,
+        position: ManagedPosition,
+        *,
+        persist: bool = True,
+    ) -> tuple[str, dict[str, Any] | None, dict[str, Any], dict[str, Any]] | None:
+        """Update cached HWM/trailing ratchet state; persist inline or return off-loop snapshot."""
+        if position.symbol not in self._open_positions:
+            return None
         sym_upper = position.symbol.upper()
         payload = {
             "high_water_mark_price": (
@@ -528,15 +610,22 @@ class RiskLimitsMixin:
             ),
             "trailing_stop_active": bool(position.trailing_stop_active),
         }
-        if self._position_ratchet_state.get(sym_upper) == payload:
-            return
+        prev_payload = copy.deepcopy(self._position_ratchet_state.get(sym_upper))
+        if prev_payload == payload:
+            return None
         self._position_ratchet_state[sym_upper] = payload
+        if not persist:
+            if self._state_path is None:
+                return None
+            return (sym_upper, prev_payload, payload, self.build_state_payload())
         try:
             self._save_state()
         except Exception as exc:
+            self.rollback_ratchet_cache(sym_upper, prev_payload, payload)
             if not self._persistence_degraded:
                 raise
             logger.error("Persistence degraded while syncing ratchet for %s: %s", position.symbol, exc)
+        return None
 
     def check_daily_loss_breached(self) -> bool:
         """Return True (and trip kill switch) if realized + unrealized PnL breaches limit."""

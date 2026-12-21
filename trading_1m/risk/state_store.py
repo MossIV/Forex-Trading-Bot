@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import time as time_module
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -88,70 +88,84 @@ class StateStoreMixin:
         self._kill_switch_active = True
         self._kill_switch_reason = reason
 
+    def build_state_payload(self) -> dict[str, Any]:
+        """Build a deep-copied, thread-safe snapshot payload of persisted risk state."""
+        return copy.deepcopy(
+            {
+                "state_context": self._state_context,
+                "session_date": self._session_date.isoformat() if self._session_date else None,
+                "realized_pnl_usd": self._realized_pnl_usd,
+                "cooldown_until": self._cooldown_until.isoformat() if self._cooldown_until else None,
+                "flattened_today": self._flattened_today,
+                "kill_switch_active": self._kill_switch_active,
+                "kill_switch_reason": self._kill_switch_reason,
+                "consecutive_api_errors": self._consecutive_api_errors,
+                "unresolved_orders": self._unresolved_orders,
+                "active_order_identities": self._active_order_identities,
+                "position_entry_times": self._position_entry_times,
+                "position_ratchet_state": dict(sorted(self._position_ratchet_state.items())),
+                "processed_reconciled_keys": self._processed_reconciled_keys,
+                "processed_broker_order_ids": self._processed_broker_order_ids,
+                "owned_position_symbols": sorted(self._owned_position_symbols),
+                "owned_position_qtys": dict(sorted(self._owned_position_qtys.items())),
+                "owned_position_entry_prices": dict(sorted(self._owned_position_entry_prices.items())),
+                "owned_position_directions": dict(sorted(self._owned_position_directions.items())),
+                "accounting_incomplete": self._accounting_incomplete,
+            }
+        )
+
+    def write_state_payload(self, payload: dict[str, Any]) -> None:
+        """Atomically persist a previously snapshotted state payload."""
+        if self._state_path is None:
+            return
+        persist_lock = getattr(self, "_persist_lock", None)
+        guard = persist_lock if persist_lock is not None else nullcontext()
+        with guard:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            with _state_file_lock(self._state_path):
+                if self._state_context is not None:
+                    contexts: dict[str, Any] = {}
+                    if self._state_path.exists():
+                        try:
+                            existing = json.loads(self._state_path.read_text(encoding="utf-8"))
+                        except Exception as exc:
+                            logger.error(
+                                "Aborting state save because existing state file %s could not be read: %s",
+                                self._state_path,
+                                exc,
+                            )
+                            raise
+                        if not isinstance(existing, dict):
+                            raise ValueError(
+                                f"Aborting state save because existing state file {self._state_path} is not a JSON object."
+                            )
+                        if isinstance(existing.get("contexts"), dict):
+                            contexts = dict(existing["contexts"])
+                        else:
+                            legacy_ctx = existing.get("state_context")
+                            if isinstance(legacy_ctx, str) and legacy_ctx:
+                                contexts[legacy_ctx] = existing
+                    contexts[self._state_context] = payload
+                    if self._mirror_legacy_key and self._mirror_legacy_key != self._state_context:
+                        contexts[self._mirror_legacy_key] = {
+                            **payload,
+                            "state_context": self._mirror_legacy_key,
+                            "mirrored_to": self._state_context,
+                        }
+                    file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
+                else:
+                    file_data = payload
+
+                tmp_path = self._state_path.with_name(
+                    f"{self._state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+                )
+                tmp_path.write_text(json.dumps(file_data, indent=2), encoding="utf-8")
+                os.replace(tmp_path, self._state_path)
+
     def _save_state(self) -> None:
         if self._state_path is None:
             return
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "state_context": self._state_context,
-            "session_date": self._session_date.isoformat() if self._session_date else None,
-            "realized_pnl_usd": self._realized_pnl_usd,
-            "cooldown_until": self._cooldown_until.isoformat() if self._cooldown_until else None,
-            "flattened_today": self._flattened_today,
-            "kill_switch_active": self._kill_switch_active,
-            "kill_switch_reason": self._kill_switch_reason,
-            "consecutive_api_errors": self._consecutive_api_errors,
-            "unresolved_orders": self._unresolved_orders,
-            "active_order_identities": self._active_order_identities,
-            "position_entry_times": self._position_entry_times,
-            "position_ratchet_state": dict(sorted(self._position_ratchet_state.items())),
-            "processed_reconciled_keys": self._processed_reconciled_keys,
-            "processed_broker_order_ids": self._processed_broker_order_ids,
-            "owned_position_symbols": sorted(self._owned_position_symbols),
-            "owned_position_qtys": dict(sorted(self._owned_position_qtys.items())),
-            "owned_position_entry_prices": dict(sorted(self._owned_position_entry_prices.items())),
-            "owned_position_directions": dict(sorted(self._owned_position_directions.items())),
-            "accounting_incomplete": self._accounting_incomplete,
-        }
-        with _state_file_lock(self._state_path):
-            if self._state_context is not None:
-                contexts: dict[str, Any] = {}
-                if self._state_path.exists():
-                    try:
-                        existing = json.loads(self._state_path.read_text(encoding="utf-8"))
-                    except Exception as exc:
-                        logger.error(
-                            "Aborting state save because existing state file %s could not be read: %s",
-                            self._state_path,
-                            exc,
-                        )
-                        raise
-                    if not isinstance(existing, dict):
-                        raise ValueError(
-                            f"Aborting state save because existing state file {self._state_path} is not a JSON object."
-                        )
-                    if isinstance(existing.get("contexts"), dict):
-                        contexts = dict(existing["contexts"])
-                    else:
-                        legacy_ctx = existing.get("state_context")
-                        if isinstance(legacy_ctx, str) and legacy_ctx:
-                            contexts[legacy_ctx] = existing
-                contexts[self._state_context] = payload
-                if self._mirror_legacy_key and self._mirror_legacy_key != self._state_context:
-                    contexts[self._mirror_legacy_key] = {
-                        **payload,
-                        "state_context": self._mirror_legacy_key,
-                        "mirrored_to": self._state_context,
-                    }
-                file_data: dict[str, Any] = {"version": 2, "contexts": contexts}
-            else:
-                file_data = payload
-
-            tmp_path = self._state_path.with_name(
-                f"{self._state_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
-            )
-            tmp_path.write_text(json.dumps(file_data, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self._state_path)
+        self.write_state_payload(self.build_state_payload())
 
     def _merge_conflicting_state(self, other: dict[str, Any]) -> None:
         """Fail closed on two persisted ledgers, quarantining disputed ownership while unioning safeguards."""

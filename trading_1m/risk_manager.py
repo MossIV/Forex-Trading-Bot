@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from pathlib import Path
+import threading
 from typing import Any
 
 from .config import RiskConfig, SessionConfig
@@ -43,6 +44,7 @@ class RiskManager(
         self._state_context: str | None = state_context
         self._legacy_state_context: str | None = legacy_state_context
         self._mirror_legacy_key: str | None = None
+        self._persist_lock = threading.Lock()
 
         self._session_date: date | None = None
         self._realized_pnl_usd: float = 0.0
