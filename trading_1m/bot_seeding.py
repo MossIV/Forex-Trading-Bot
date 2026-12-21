@@ -227,17 +227,21 @@ class SessionSeedingMixin:
         cache_dir: str | Path | None = None,
     ) -> int:
         """Load 20-day time-of-day median volume profile for ``session_date``."""
+        self._tod_profile_session_date = session_date
         if self.stock_data_client is None:
+            self.indicators.set_tod_volume_profile(None)
             return 0
         start_date = session_date - timedelta(days=lookback_days)
         end_date = session_date - timedelta(days=1)
         if end_date < start_date:
+            self.indicators.set_tod_volume_profile(None)
             return 0
         try:
             start_dt = datetime.combine(start_date, time(0, 0), tzinfo=ET_TZ)
             end_dt = datetime.combine(end_date, time(23, 59, 59), tzinfo=ET_TZ)
             raw_bars = await self._fetch_raw_session_bars(start_dt, end_dt)
             if not raw_bars:
+                self.indicators.set_tod_volume_profile(None)
                 return 0
             bars = [self.data_stream._to_bar_data(item) for item in raw_bars]
             rth_bars = [
@@ -246,9 +250,10 @@ class SessionSeedingMixin:
                 if b.session_date < session_date and self.indicators.is_in_session(b.timestamp)
             ]
             profile = build_tod_volume_profile(rth_bars, min_days=3, max_days=20)
-            self.indicators.set_tod_volume_profile(profile)
+            self.indicators.set_tod_volume_profile(profile or None)
             logger.info("Loaded TOD volume profile (%d minute buckets) for %s.", len(profile), session_date)
             return len(profile)
         except Exception as exc:
+            self.indicators.set_tod_volume_profile(None)
             logger.warning("Failed to load TOD volume profile for %s (%s); using rolling RVOL fallback.", session_date, exc)
             return 0

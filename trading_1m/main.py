@@ -172,6 +172,7 @@ class TradingBot(
         self._schedule_checked_date: date | None = None
         self._schedule_unverified_date: date | None = None
         self._schedule_cache: dict[date, tuple[time, time] | None] = {}
+        self._tod_profile_session_date: date | None = None
         self._last_seed_failed: bool = False
         self._startup_ready: bool = True
         self.journal = journal if journal is not None else TradeJournal(
@@ -188,6 +189,13 @@ class TradingBot(
         """Process one incoming 1m bar: flatten guard, indicators, risk exits, cache, entries."""
         if not self.dry_run and bar.session_date != self._schedule_checked_date:
             await self._ensure_session_schedule(bar.session_date)
+        if (
+            not self.dry_run
+            and self.stock_data_client is not None
+            and bar.session_date != self._tod_profile_session_date
+            and not self.risk_manager.should_flatten(bar.timestamp)
+        ):
+            await self.load_tod_volume_profile(bar.session_date)
 
         mark_symbols: list[str] = []
         requested_positions: dict[str, Any] = {}

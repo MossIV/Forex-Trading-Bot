@@ -335,13 +335,15 @@ class BotRuntimeMixin:
                 await self.data_stream.flush_buffered_bars(**flush_kwargs)
 
             if not event.is_set():
+                run_date = to_et(self._clock()).date()
                 if (
                     not self.dry_run
-                    and not self.indicators.tod_volume_profile
+                    and self.stock_data_client is not None
+                    and self._tod_profile_session_date != run_date
                     and not self.risk_manager.should_flatten(to_et(self._clock()))
                     and not self.risk_manager.flattened_today
                 ):
-                    await self.load_tod_volume_profile(to_et(self._clock()).date())
+                    await self.load_tod_volume_profile(run_date)
                 self._startup_ready = True
                 trading_started = True
 
