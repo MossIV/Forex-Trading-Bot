@@ -175,8 +175,17 @@ class BacktestEngine:
             )
 
         bars_processed = 0
+        last_bar: BarData | None = None
         for bar in sorted_bars:
             if active_session_date is not None and bar.session_date > active_session_date:
+                if self.risk_manager.open_positions:
+                    settle_ts = last_bar.timestamp if last_bar is not None else bar.timestamp
+                    settle_spot = last_bar.close if last_bar is not None else bar.close
+                    for pos in list(self.risk_manager.open_positions.values()):
+                        quote = self.pricing_model.quote_symbol(pos.symbol, settle_spot, settle_ts)
+                        exit_px = quote.bid_price if quote is not None else pos.mark_price
+                        _close_position(pos, exit_px, settle_ts, "session_end", False)
+                    equity_curve.append((settle_ts, self.initial_equity_usd + cumulative_realized))
                 if current_session_bars:
                     prior_sessions.append((active_session_date, current_session_bars))
                     prior_sessions = prior_sessions[-20:]
@@ -188,6 +197,7 @@ class BacktestEngine:
                         self.indicators.set_tod_volume_profile(profile)
                 active_session_date = bar.session_date
             current_session_bars.append(bar)
+            last_bar = bar
 
             if (
                 self.risk_manager.session_date is None
