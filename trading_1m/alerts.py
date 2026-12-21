@@ -75,11 +75,10 @@ class AlertManager:
         if self._worker_task is None:
             return
         queue = self._ensure_queue()
-        if not queue.empty():
-            try:
-                await asyncio.wait_for(queue.join(), timeout=drain_timeout)
-            except asyncio.TimeoutError:
-                pass
+        try:
+            await asyncio.wait_for(queue.join(), timeout=drain_timeout)
+        except asyncio.TimeoutError:
+            pass
         if not self._worker_task.done():
             self._worker_task.cancel()
             try:
