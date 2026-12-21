@@ -268,7 +268,9 @@ def fetch_historical_bars(
                 "and no StockHistoricalDataClient or Alpaca credentials provided."
             )
 
-        today_et = datetime.now(ET_TZ).date()
+        now_et = datetime.now(ET_TZ)
+        today_et = now_et.date()
+        session_closed = now_et.timetz().replace(tzinfo=None) >= time(16, 0)
         for span_start, span_end in _contiguous_ranges(missing_days):
             start_dt = datetime.combine(span_start, time(0, 0), tzinfo=ET_TZ)
             end_dt = datetime.combine(span_end, time(23, 59, 59), tzinfo=ET_TZ)
@@ -288,8 +290,8 @@ def fetch_historical_bars(
                 if span_start <= day <= span_end:
                     day_bars = sorted(grouped.get(day, []), key=lambda b: b.timestamp)
                     bars_by_day[day] = day_bars
-                    # Cache completed past days (including empty holidays) and non-empty today bars.
-                    if day < today_et or day_bars:
+                    # Cache only completed sessions (never freeze partial intraday sessions).
+                    if day < today_et or (day == today_et and session_closed and day_bars):
                         bar_cache.save_day(norm_symbol, day, day_bars, feed=feed)
 
     all_bars: dict[datetime, BarData] = {}
