@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta
 import logging
 import math
@@ -344,6 +345,7 @@ class SelectorMixin:
         session_date: date,
         *,
         now_et: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> tuple[OptionContractCandidate, OptionQuote] | None:
         """Select the most suitable liquid option contract and fetch its live snapshot/quote."""
         if not self.cache_covers_spot(session_date, spot_price):
@@ -378,13 +380,14 @@ class SelectorMixin:
 
         top_candidates = ranked[: opt_cfg.quote_candidate_count]
         quotes = await self.get_option_snapshots([c.symbol for c in top_candidates])
+        eval_now_et = to_et(clock()) if clock is not None else now_et
 
         passing: list[tuple[OptionContractCandidate, OptionQuote]] = []
         for candidate in top_candidates:
             quote = quotes.get(candidate.symbol)
             if quote is None:
                 continue
-            if self._quote_passes_liquidity(quote, now_et=now_et):
+            if self._quote_passes_liquidity(quote, now_et=eval_now_et):
                 passing.append((candidate, quote))
             else:
                 logger.debug(

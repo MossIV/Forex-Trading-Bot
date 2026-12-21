@@ -246,12 +246,18 @@ class TradeExecutionMixin:
             params = inspect.signature(self.executor.select_contract).parameters
         except (TypeError, ValueError):
             params = {}
-        if "now_et" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if "now_et" in params or has_var_kw:
+            kwargs["now_et"] = now_et
+        if "clock" in params or has_var_kw:
+            kwargs["clock"] = self._clock
+        if kwargs:
             return await self.executor.select_contract(
                 side_type,
                 spot_price,
                 session_date,
-                now_et=now_et,
+                **kwargs,
             )
         return await self.executor.select_contract(side_type, spot_price, session_date)
 
