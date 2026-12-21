@@ -983,3 +983,124 @@ def test_degraded_retention_atomic_intent_retirement_and_legacy_context_handoff(
     saved_both = json.loads(both_path.read_text(encoding="utf-8"))
     assert legacy in saved_both["contexts"]
     assert saved_both["contexts"][legacy]["realized_pnl_usd"] == "corrupt-pnl"
+
+
+def test_risk_to_stop_sizing_across_option_prices_within_15pct() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="risk_to_stop",
+            risk_per_trade_usd=150.0,
+            max_position_size_usd=1000.0,
+            max_daily_loss_usd=500.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(date(2026, 5, 11))
+    sl_pct = 0.15
+    for px in (0.50, 2.00, 5.00):
+        qty = rm.compute_contract_qty(px, stop_loss_pct=sl_pct)
+        dollar_risk = qty * px * 100.0 * sl_pct
+        assert qty >= 1
+        assert abs(dollar_risk - 150.0) <= 150.0 * 0.15
+
+
+def test_risk_to_stop_clamped_by_notional_cap() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="risk_to_stop",
+            risk_per_trade_usd=500.0,
+            max_position_size_usd=1000.0,
+            max_daily_loss_usd=2000.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(date(2026, 5, 11))
+    # Risk formula alone wants floor(500 / (2.50 * 0.15 * 100)) = 13, but $1000 notional caps at 4
+    assert rm.compute_contract_qty(2.50, stop_loss_pct=0.15) == 4
+
+
+def test_risk_to_stop_clamped_by_daily_loss_headroom() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="risk_to_stop",
+            risk_per_trade_usd=100.0,
+            max_position_size_usd=5000.0,
+            max_daily_loss_usd=300.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(date(2026, 5, 11))
+    # Lose $250 -> only $50 daily loss headroom remains. At $2.00 and 15% SL ($30 risk/contract) -> max 1 contract
+    rm.record_fill_pnl(
+        "SPY260511C00500000",
+        filled_qty=1,
+        fill_price=1.00,
+        entry_price=3.50,
+        direction=1,
+        exit_time=make_et_dt(2026, 5, 11, 10, 10),
+        is_stop_out=False,
+    )
+    assert rm.compute_contract_qty(2.00, stop_loss_pct=0.15) == 1
+
+
+def test_notional_sizing_mode_ignores_stop_loss_pct() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="notional",
+            risk_per_trade_usd=50.0,
+            max_position_size_usd=1000.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(date(2026, 5, 11))
+    assert rm.compute_contract_qty(2.00, stop_loss_pct=0.15) == 5
+
+
+def test_check_entry_allowed_blocks_when_risk_to_stop_qty_is_zero() -> None:
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="risk_to_stop",
+            risk_per_trade_usd=50.0,
+            max_position_size_usd=1000.0,
+            max_daily_loss_usd=300.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(date(2026, 5, 11))
+    # $5.00 * 0.15 * 100 = $75 > $50 risk budget -> qty=0 -> blocked
+    allowed, qty, reason = rm.check_entry_allowed(
+        make_et_dt(2026, 5, 11, 10, 30),
+        5.00,
+        stop_loss_pct=0.15,
+    )
+    assert allowed is False
+    assert qty == 0
+    assert "risk budget" in reason
+
+
+@pytest.mark.parametrize(("mark", "expected_qty"), [(2.50, 1), (2.49, 0)], ids=["at-headroom", "below-headroom"])
+def test_risk_to_stop_sizing_counts_unrealized_losses(mark, expected_qty) -> None:
+    now = make_et_dt(2026, 5, 11, 10, 30)
+    rm = RiskManager(
+        RiskConfig(
+            sizing_mode="risk_to_stop",
+            risk_per_trade_usd=100.0,
+            max_position_size_usd=1000.0,
+            max_daily_loss_usd=125.0,
+        ),
+        SessionConfig(),
+    )
+    rm.reset_session(now.date())
+    position = ManagedPosition(
+        symbol="SPY260511C00500000",
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=3.50,
+        entry_time=now,
+    )
+    rm.record_position_opened(position)
+    position.update_mark(mark)
+
+    # The proposed contract risks $25. The open position leaves $25 or $24 of headroom.
+    assert rm.compute_contract_qty(2.00, stop_loss_pct=0.125) == expected_qty

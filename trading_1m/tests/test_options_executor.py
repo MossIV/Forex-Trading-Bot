@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -1780,3 +1780,295 @@ async def test_shared_mode_entry_requires_durable_intent_and_filled_intent_is_re
     )
     assert res_flip.status == "aborted_before_submit"
     assert tr_flip.submitted_orders == []
+
+
+def test_option_quote_greeks_fields_optional_and_preserved() -> None:
+    q_default = OptionQuote(symbol="SPY260511C00500000", bid_price=1.95, ask_price=2.05, bid_size=10, ask_size=10)
+    assert q_default.is_valid is True
+    assert q_default.delta is None
+    assert q_default.gamma is None
+    assert q_default.theta is None
+    assert q_default.implied_volatility is None
+
+    q_greeks = OptionQuote(
+        symbol="SPY260511C00500000",
+        bid_price=1.95,
+        ask_price=2.05,
+        bid_size=10,
+        ask_size=10,
+        timestamp=make_et_dt(2026, 5, 11, 10, 0),
+        delta=0.51,
+        gamma=0.08,
+        theta=-0.12,
+        implied_volatility=0.19,
+    )
+    assert q_greeks.is_valid is True
+    assert q_greeks.delta == pytest.approx(0.51)
+    assert q_greeks.gamma == pytest.approx(0.08)
+    assert q_greeks.theta == pytest.approx(-0.12)
+    assert q_greeks.implied_volatility == pytest.approx(0.19)
+
+
+@pytest.mark.asyncio
+async def test_select_contract_delta_ranking_staleness_and_snapshot_fallback(bot_config) -> None:
+    session_day = date(2026, 5, 11)
+    next_day = date(2026, 5, 12)
+    now = make_et_dt(2026, 5, 11, 11, 0, 0)
+    contracts = [
+        _make_contract("SPY260511C00499000", ctype=ContractType.CALL, strike=499.0, exp_date=session_day, oi="2000"),
+        _make_contract("SPY260511C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=session_day, oi="2500"),
+        _make_contract("SPY260511C00501000", ctype=ContractType.CALL, strike=501.0, exp_date=session_day, oi="1800"),
+        _make_contract("SPY260512C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=next_day, oi="2000"),
+    ]
+
+    class _SnapshotClient:
+        def __init__(self, snaps, fail_snapshot: bool = False):
+            self.snaps = snaps
+            self.fail_snapshot = fail_snapshot
+            self.snapshot_calls = 0
+            self.quote_calls = 0
+
+        def get_option_snapshot(self, _req):
+            self.snapshot_calls += 1
+            if self.fail_snapshot:
+                raise RuntimeError("snapshot unavailable")
+            return self.snaps
+
+        def get_option_latest_quote(self, _req):
+            self.quote_calls += 1
+            return {
+                "SPY260511C00500000": SimpleNamespace(
+                    bid_price=2.00,
+                    ask_price=2.04,
+                    bid_size=10,
+                    ask_size=10,
+                    timestamp=now - timedelta(seconds=2),
+                )
+            }
+
+    def _snap(bid, ask, delta, age_sec):
+        return SimpleNamespace(
+            latest_quote=SimpleNamespace(
+                bid_price=bid,
+                ask_price=ask,
+                bid_size=10,
+                ask_size=10,
+                timestamp=now - timedelta(seconds=age_sec),
+            ),
+            greeks=SimpleNamespace(delta=delta, gamma=0.05, theta=-0.10),
+            implied_volatility=0.20,
+        )
+
+    # 1. Ranks by abs(|delta| - target_delta=0.50), rejecting delta outside [0.35, 0.65] and stale > 10s
+    trading = _FakeTradingClient(contracts)
+    snaps = {
+        "SPY260511C00499000": _snap(2.90, 2.94, 0.60, 2),   # |0.60 - 0.50| = 0.10
+        "SPY260511C00500000": _snap(2.10, 2.14, 0.51, 15),  # STALE (15s > 10s) -> must reject!
+        "SPY260511C00501000": _snap(1.45, 1.49, 0.48, 3),   # |0.48 - 0.50| = 0.02 -> WINNER
+    }
+    opt_client = _SnapshotClient(snaps)
+    executor = OptionsExecutor(bot_config, trading_client=trading, option_data_client=opt_client)
+    res = await executor.select_contract(OptionSideType.CALL, 500.0, session_day, now_et=now)
+    assert res is not None
+    cand, quote = res
+    assert cand.symbol == "SPY260511C00501000"
+    assert quote.delta == pytest.approx(0.48)
+    assert opt_client.snapshot_calls == 1
+
+    # 2. All quotes stale -> returns None (100% stale-quote rejection)
+    snaps_all_stale = {
+        "SPY260511C00499000": _snap(2.90, 2.94, 0.52, 11),
+        "SPY260511C00500000": _snap(2.10, 2.14, 0.50, 12),
+        "SPY260511C00501000": _snap(1.45, 1.49, 0.48, 25),
+    }
+    ex_stale = OptionsExecutor(bot_config, trading_client=trading, option_data_client=_SnapshotClient(snaps_all_stale))
+    assert await ex_stale.select_contract(OptionSideType.CALL, 500.0, session_day, now_et=now) is None
+
+    # 3. Snapshot API failure falls back gracefully to OptionLatestQuoteRequest
+    fallback_client = _SnapshotClient({}, fail_snapshot=True)
+    ex_fb = OptionsExecutor(bot_config, trading_client=trading, option_data_client=fallback_client)
+    res_fb = await ex_fb.select_contract(OptionSideType.CALL, 500.0, session_day, now_et=now)
+    assert res_fb is not None
+    assert res_fb[0].symbol == "SPY260511C00500000"
+    assert fallback_client.quote_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_select_contract_rolls_0dte_to_1dte_at_1330_et(bot_config) -> None:
+    session_day = date(2026, 5, 11)
+    next_day = date(2026, 5, 12)
+    contracts = [
+        _make_contract("SPY260511C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=session_day, oi="2000"),
+        _make_contract("SPY260512C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=next_day, oi="2000"),
+    ]
+    quotes = {
+        "SPY260511C00500000": _make_quote(2.00, 2.04),
+        "SPY260512C00500000": _make_quote(3.10, 3.14),
+    }
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient(contracts),
+        option_data_client=_FakeOptionDataClient(quotes),
+    )
+
+    before_roll = await executor.select_contract(
+        OptionSideType.CALL,
+        500.0,
+        session_day,
+        now_et=make_et_dt(2026, 5, 11, 13, 29, 59),
+    )
+    assert before_roll is not None
+    assert before_roll[0].dte == 0
+    assert before_roll[0].symbol == "SPY260511C00500000"
+
+    at_roll = await executor.select_contract(
+        OptionSideType.CALL,
+        500.0,
+        session_day,
+        now_et=make_et_dt(2026, 5, 11, 13, 30, 0),
+    )
+    assert at_roll is not None
+    assert at_roll[0].dte == 1
+    assert at_roll[0].symbol == "SPY260512C00500000"
+
+
+@pytest.mark.asyncio
+async def test_select_contract_rejects_delta_outside_min_max_band(bot_config) -> None:
+    session_day = date(2026, 5, 11)
+    now = make_et_dt(2026, 5, 11, 10, 30)
+    contracts = [
+        _make_contract("SPY260511C00495000", ctype=ContractType.CALL, strike=495.0, exp_date=session_day, oi="2000"),
+        _make_contract("SPY260511C00505000", ctype=ContractType.CALL, strike=505.0, exp_date=session_day, oi="2000"),
+    ]
+
+    class _OutOfBandSnapClient:
+        def get_option_snapshot(self, _req):
+            return {
+                "SPY260511C00495000": SimpleNamespace(
+                    latest_quote=SimpleNamespace(bid_price=5.10, ask_price=5.14, bid_size=10, ask_size=10, timestamp=now),
+                    greeks=SimpleNamespace(delta=0.80, gamma=0.02, theta=-0.10),
+                    implied_volatility=0.20,
+                ),
+                "SPY260511C00505000": SimpleNamespace(
+                    latest_quote=SimpleNamespace(bid_price=0.50, ask_price=0.52, bid_size=10, ask_size=10, timestamp=now),
+                    greeks=SimpleNamespace(delta=0.20, gamma=0.04, theta=-0.08),
+                    implied_volatility=0.20,
+                ),
+            }
+
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient(contracts),
+        option_data_client=_OutOfBandSnapClient(),
+    )
+    assert await executor.select_contract(OptionSideType.CALL, 500.0, session_day, now_et=now) is None
+
+
+@pytest.mark.asyncio
+async def test_get_option_snapshots_parses_greeks_and_handles_missing_greeks(bot_config) -> None:
+    now = make_et_dt(2026, 5, 11, 10, 30)
+
+    class _PartialSnapClient:
+        def get_option_snapshot(self, _req):
+            return {
+                "SPY260511C00500000": SimpleNamespace(
+                    latest_quote=SimpleNamespace(
+                        bid_price=2.00,
+                        ask_price=2.04,
+                        bid_size=10,
+                        ask_size=10,
+                        timestamp=now,
+                    ),
+                    greeks=None,
+                    implied_volatility=float("nan"),
+                )
+            }
+
+    ex = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient([]),
+        option_data_client=_PartialSnapClient(),
+    )
+    snaps = await ex.get_option_snapshots(["SPY260511C00500000"])
+    q = snaps["SPY260511C00500000"]
+    assert q.is_valid is True
+    assert q.delta is None
+    assert q.implied_volatility is None
+
+
+@pytest.mark.asyncio
+async def test_select_contract_respects_disabled_1dte_rollover(bot_config) -> None:
+    bot_config.options.roll_to_1dte_after_et = None
+    session_day = date(2026, 5, 11)
+    next_day = date(2026, 5, 12)
+    contracts = [
+        _make_contract("SPY260511C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=session_day, oi="2000"),
+        _make_contract("SPY260512C00500000", ctype=ContractType.CALL, strike=500.0, exp_date=next_day, oi="2000"),
+    ]
+    quotes = {
+        "SPY260511C00500000": _make_quote(2.00, 2.04),
+        "SPY260512C00500000": _make_quote(3.10, 3.14),
+    }
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient(contracts),
+        option_data_client=_FakeOptionDataClient(quotes),
+    )
+    res = await executor.select_contract(
+        OptionSideType.CALL,
+        500.0,
+        session_day,
+        now_et=make_et_dt(2026, 5, 11, 14, 15),
+    )
+    assert res is not None
+    assert res[0].dte == 0
+    assert res[0].symbol == "SPY260511C00500000"
+
+
+@pytest.mark.parametrize(
+    ("delta", "age", "accepted"),
+    [
+        (-0.35, timedelta(seconds=10), True),
+        (-0.65, timedelta(seconds=10), True),
+        (-0.349, timedelta(seconds=10), False),
+        (-0.651, timedelta(seconds=10), False),
+        (-0.50, timedelta(seconds=10, microseconds=1), False),
+    ],
+)
+async def test_select_contract_put_delta_and_quote_age_boundaries(
+    bot_config, delta, age, accepted
+) -> None:
+    now = make_et_dt(2026, 5, 11, 11, 0)
+    symbol = "SPY260511P00500000"
+    contract = _make_contract(symbol, ctype=ContractType.PUT, strike=500.0, exp_date=now.date())
+
+    class SnapshotClient:
+        def get_option_snapshot(self, _request):
+            return {
+                symbol: SimpleNamespace(
+                    latest_quote=SimpleNamespace(
+                        bid_price=2.0,
+                        ask_price=2.04,
+                        bid_size=10,
+                        ask_size=10,
+                        timestamp=now - age,
+                    ),
+                    greeks=SimpleNamespace(delta=delta),
+                )
+            }
+
+    executor = OptionsExecutor(
+        bot_config,
+        trading_client=_FakeTradingClient([contract]),
+        option_data_client=SnapshotClient(),
+    )
+
+    selection = await executor.select_contract(OptionSideType.PUT, 500.0, now.date(), now_et=now)
+
+    if accepted:
+        assert selection is not None
+        candidate, quote = selection
+        assert candidate.symbol == symbol
+        assert quote.delta == delta
+    else:
+        assert selection is None

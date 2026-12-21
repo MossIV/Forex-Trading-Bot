@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 import pytest
 
 from trading_1m.config import IndicatorConfig, SessionConfig
-from trading_1m.indicators import SessionIndicatorEngine
+from trading_1m.indicators import SessionIndicatorEngine, build_tod_volume_profile
 from trading_1m.models import BarData, ET_TZ
 
 from conftest import make_bar, make_et_dt, utc_dt
@@ -219,3 +219,128 @@ def test_post_market_bar_before_rth_baseline_returns_none() -> None:
     # Pre-market only (no RTH bars) followed by post-market -> must NOT emit pre-market VWAP as RTH baseline
     assert engine.update(make_bar(make_et_dt(2026, 5, 12, 9, 0), volume=500.0, vwap=490.0)) is not None
     assert engine.update(make_bar(make_et_dt(2026, 5, 12, 16, 5), volume=500.0, vwap=510.0)) is None
+
+
+def test_build_tod_volume_profile_median_and_window_limits() -> None:
+    bars: list[BarData] = []
+    # 25 trading days; days 0..4 have 999_999 volume (should be dropped by max_days=20),
+    # days 5..24 have volumes 100..290 -> median of [100, 110, ..., 290] at 09:30 is 195.0.
+    for d in range(25):
+        day = make_et_dt(2026, 4, 1, 9, 30) + timedelta(days=d)
+        vol_930 = 999_999.0 if d < 5 else float(100 + (d - 5) * 10)
+        bars.append(make_bar(day, volume=vol_930, vwap=500.0))
+        if d < 2:
+            # Only 2 days have 09:31 -> below min_days=3
+            bars.append(make_bar(day + timedelta(minutes=1), volume=500.0, vwap=500.0))
+
+    profile = build_tod_volume_profile(bars, min_days=3, max_days=20)
+    assert time(9, 30) in profile
+    assert profile[time(9, 30)] == pytest.approx(195.0)
+    assert time(9, 31) not in profile
+
+    engine = SessionIndicatorEngine()
+    engine.set_tod_volume_profile(profile)
+    assert engine.tod_volume_profile[time(9, 30)] == pytest.approx(195.0)
+    engine.reset()
+    # Session reset preserves multi-day TOD profile
+    assert time(9, 30) in engine.tod_volume_profile
+
+
+def test_extended_snapshot_tod_rvol_atr_slope_cross_count_and_ema_trend() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=5, rvol_min_periods=2), SessionConfig())
+    engine.set_tod_volume_profile({time(9, 30): 1000.0, time(9, 31): 500.0})
+
+    # Feed 15 oscillating bars for ATR(14), slope(10), and VWAP cross count
+    snaps = []
+    for i in range(15):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        close = 500.5 if i % 2 == 0 else 499.5
+        s = engine.update(
+            make_bar(ts, open_=500.0, high=501.0, low=499.0, close=close, volume=2000.0 if i == 0 else 1000.0, vwap=500.0)
+        )
+        assert s is not None
+        snaps.append(s)
+
+    assert snaps[0].tod_rvol == pytest.approx(2.0)
+    assert snaps[1].tod_rvol == pytest.approx(2.0)
+    assert snaps[2].tod_rvol is None  # missing bucket falls back to None
+    assert snaps[12].atr_1m is None
+    assert snaps[13].atr_1m == pytest.approx(2.0)  # bar 14 (0-indexed 13)
+    assert snaps[14].atr_1m == pytest.approx(2.0)
+    assert snaps[9].vwap_slope is None
+    assert snaps[10].vwap_slope == pytest.approx(0.0)
+    assert snaps[14].vwap_cross_count_30m == 14
+
+    # Feed rising bars across 25 5-minute intervals -> ema_5m_trend == +1
+    trend_engine = SessionIndicatorEngine()
+    last_snap = None
+    for i in range(125):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        px = 500.0 + i * 0.2
+        last_snap = trend_engine.update(
+            make_bar(ts, open_=px - 0.1, high=px + 0.1, low=px - 0.2, close=px, volume=1000.0, vwap=px)
+        )
+    assert last_snap is not None
+    assert last_snap.ema_5m_trend == 1
+    assert last_snap.vwap_slope is not None and last_snap.vwap_slope > 0.0
+
+
+def test_ema_5m_trend_bearish_and_session_reset_clears_extended_state() -> None:
+    engine = SessionIndicatorEngine()
+    last_snap = None
+    for i in range(125):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        px = 520.0 - i * 0.2
+        last_snap = engine.update(
+            make_bar(ts, open_=px + 0.1, high=px + 0.2, low=px - 0.1, close=px, volume=1000.0, vwap=px)
+        )
+    assert last_snap is not None
+    assert last_snap.ema_5m_trend == -1
+
+    # Next day resets ATR, slope, cross count, and 5m EMA trend
+    next_day = engine.update(make_bar(make_et_dt(2026, 5, 12, 9, 30), volume=1000.0, vwap=500.0))
+    assert next_day is not None
+    assert next_day.atr_1m is None
+    assert next_day.vwap_slope is None
+    assert next_day.ema_5m_trend == 0
+    assert next_day.vwap_cross_count_30m == 0
+
+
+def test_tod_volume_profile_empty_and_post_market_safety() -> None:
+    assert build_tod_volume_profile([]) == {}
+    engine = SessionIndicatorEngine(
+        IndicatorConfig(rvol_window=3, rvol_min_periods=1),
+        SessionConfig(include_extended_hours=True),
+    )
+    engine.set_tod_volume_profile({time(9, 30): 500.0})
+    s1 = engine.update(make_bar(make_et_dt(2026, 5, 11, 9, 30), open_=500.0, high=501.0, low=499.0, close=500.5, volume=1000.0, vwap=500.0))
+    assert s1 is not None and s1.tod_rvol == pytest.approx(2.0)
+    post = engine.update(make_bar(make_et_dt(2026, 5, 11, 16, 5), volume=1000.0, vwap=505.0))
+    assert post is not None and post.vwap == pytest.approx(500.0)
+
+
+def test_vwap_cross_count_30m_ignores_exact_vwap_touches_and_slides_window() -> None:
+    engine = SessionIndicatorEngine(IndicatorConfig(rvol_window=3, rvol_min_periods=1), SessionConfig())
+    last_snap = None
+    # First 5 bars cross VWAP 4 times; next 30 bars stay strictly above VWAP -> cross count slides back to 0.
+    for i in range(35):
+        ts = make_et_dt(2026, 5, 11, 9, 30) + timedelta(minutes=i)
+        if i < 5:
+            close = 500.5 if i % 2 == 0 else 499.5
+        elif i == 5:
+            close = 500.0  # exact touch does not add spurious flip
+        else:
+            close = 500.5
+        last_snap = engine.update(make_bar(ts, open_=500.0, high=501.0, low=499.0, close=close, volume=1000.0, vwap=500.0))
+    assert last_snap is not None
+    assert last_snap.vwap_cross_count_30m == 0
+
+
+def test_tod_volume_profile_groups_the_same_et_minute_across_dst() -> None:
+    bars = [
+        make_bar(utc_dt(2026, 3, 6, 14, 30), volume=100.0),  # 09:30 EST
+        make_bar(utc_dt(2026, 3, 9, 13, 30), volume=300.0),  # 09:30 EDT
+        make_bar(utc_dt(2026, 3, 9, 14, 30), volume=900.0),  # 10:30 EDT
+    ]
+
+    assert build_tod_volume_profile(bars, min_days=2) == {time(9, 30): 200.0}

@@ -65,6 +65,7 @@ async def test_trading_bot_end_to_end_entry_exit_and_watchdog_flatten(bot_config
     bot_config.strategy.min_bars_since_open = 5
     bot_config.strategy.rvol_threshold = 1.5
     bot_config.strategy.option_take_profit_pct = 0.25
+    bot_config.risk.sizing_mode = "notional"
 
     contracts = [
         SimpleNamespace(
@@ -2535,3 +2536,546 @@ async def test_pr_review_round_7_unknown_basis_reconcile_and_startup_replay_erro
     with pytest.raises(TypeError):
         await bot_err.run(asyncio.Event())
     assert flush_calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_uses_live_contract_selection_and_mtm(bot_config, caplog) -> None:
+    from trading_1m.models import OptionContractCandidate, OptionQuote
+
+    bot_config.indicators.rvol_min_periods = 2
+    bot_config.strategy.min_bars_since_open = 2
+    bot_config.strategy.rvol_threshold = 1.2
+    bot_config.options.slippage_offset = 0.01
+
+    live_sym = "SPY260511C00500000"
+    cand = OptionContractCandidate(
+        symbol=live_sym,
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        strike_price=500.0,
+        expiration_date=date(2026, 5, 11),
+        open_interest=2500,
+        dte=0,
+    )
+    entry_quote = OptionQuote(
+        symbol=live_sym,
+        bid_price=2.10,
+        ask_price=2.14,
+        bid_size=20,
+        ask_size=20,
+        timestamp=make_et_dt(2026, 5, 11, 9, 32),
+    )
+    mtm_quote = OptionQuote(
+        symbol=live_sym,
+        bid_price=2.38,
+        ask_price=2.42,
+        bid_size=20,
+        ask_size=20,
+        timestamp=make_et_dt(2026, 5, 11, 9, 33),
+    )
+
+    class _LiveReadOnlyExecutor:
+        def __init__(self) -> None:
+            self.select_calls = 0
+            self.quote_calls: list[list[str]] = []
+            self.has_broker_mutation = False
+
+        async def select_contract(self, contract_type, spot_price, session_date):
+            self.select_calls += 1
+            return cand, entry_quote
+
+        async def get_latest_quotes(self, symbols):
+            self.quote_calls.append(list(symbols))
+            return {live_sym: mtm_quote}
+
+    exec_mock = _LiveReadOnlyExecutor()
+    cur_ts = [make_et_dt(2026, 5, 11, 9, 30)]
+    bot = TradingBot(
+        bot_config,
+        dry_run=True,
+        executor=exec_mock,  # type: ignore[arg-type]
+        clock=lambda: cur_ts[0],
+    )
+    with caplog.at_level("INFO", logger="trading_1m"):
+        # Bar 1-2: warmup below VWAP
+        for i, c in enumerate([499.8, 499.6]):
+            ts = make_et_dt(2026, 5, 11, 9, 30 + i)
+            cur_ts[0] = ts
+            await bot.handle_bar(make_bar(ts, open_=500.0, high=500.1, low=499.5, close=c, volume=1000.0, vwap=500.0))
+
+        # Bar 3: VWAP reclaim with RVOL spike -> live contract selected
+        ts3 = make_et_dt(2026, 5, 11, 9, 32)
+        cur_ts[0] = ts3
+        await bot.handle_bar(make_bar(ts3, open_=499.7, high=500.3, low=499.6, close=500.2, volume=2000.0, vwap=500.0))
+
+        assert exec_mock.select_calls == 1
+        assert live_sym in bot.risk_manager.open_positions
+        pos = bot.risk_manager.open_positions[live_sym]
+        assert pos.entry_price == pytest.approx(2.13)
+        assert any(live_sym in rec.message and "mid=2.12" in rec.message for rec in caplog.records)
+
+        # Bar 4: open dry-run position marks to live quote mid (2.40)
+        ts4 = make_et_dt(2026, 5, 11, 9, 33)
+        cur_ts[0] = ts4
+        await bot.handle_bar(make_bar(ts4, open_=500.4, high=500.6, low=500.2, close=500.5, volume=1000.0, vwap=500.2))
+        assert exec_mock.quote_calls == [[live_sym]]
+        assert pos.current_price == pytest.approx(2.40)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_falls_back_to_150_when_offline_or_unconfigured(bot_config) -> None:
+    from pydantic import SecretStr
+
+    bot_config.indicators.rvol_min_periods = 2
+    bot_config.strategy.min_bars_since_open = 2
+    bot_config.strategy.rvol_threshold = 1.2
+
+    # Case 1: unconfigured credentials -> $1.50 fallback without calling executor
+    bot_config.broker.api_key_id = SecretStr("")
+    bot_config.broker.api_secret_key = SecretStr("")
+    cur_ts = [make_et_dt(2026, 5, 11, 9, 30)]
+    bot_unconf = TradingBot(bot_config, dry_run=True, clock=lambda: cur_ts[0])
+    for i, c in enumerate([499.8, 499.6]):
+        ts = make_et_dt(2026, 5, 11, 9, 30 + i)
+        cur_ts[0] = ts
+        await bot_unconf.handle_bar(make_bar(ts, open_=500.0, high=500.1, low=499.5, close=c, volume=1000.0, vwap=500.0))
+    ts3 = make_et_dt(2026, 5, 11, 9, 32)
+    cur_ts[0] = ts3
+    await bot_unconf.handle_bar(make_bar(ts3, open_=499.7, high=500.3, low=499.6, close=500.2, volume=2000.0, vwap=500.0))
+    assert len(bot_unconf.risk_manager.open_positions) == 1
+    pos1 = next(iter(bot_unconf.risk_manager.open_positions.values()))
+    assert pos1.entry_price == pytest.approx(1.50)
+
+    # Case 2: offline/failing select_contract -> $1.50 fallback
+    class _FailingExecutor:
+        has_broker_mutation = False
+
+        async def select_contract(self, contract_type, spot_price, session_date):
+            raise ConnectionError("offline")
+
+        async def get_latest_quotes(self, symbols):
+            raise ConnectionError("offline")
+
+    cur_ts2 = [make_et_dt(2026, 5, 11, 9, 30)]
+    bot_off = TradingBot(
+        bot_config,
+        dry_run=True,
+        executor=_FailingExecutor(),  # type: ignore[arg-type]
+        clock=lambda: cur_ts2[0],
+    )
+    for i, c in enumerate([499.8, 499.6]):
+        ts = make_et_dt(2026, 5, 11, 9, 30 + i)
+        cur_ts2[0] = ts
+        await bot_off.handle_bar(make_bar(ts, open_=500.0, high=500.1, low=499.5, close=c, volume=1000.0, vwap=500.0))
+    cur_ts2[0] = ts3
+    await bot_off.handle_bar(make_bar(ts3, open_=499.7, high=500.3, low=499.6, close=500.2, volume=2000.0, vwap=500.0))
+    assert len(bot_off.risk_manager.open_positions) == 1
+    pos2 = next(iter(bot_off.risk_manager.open_positions.values()))
+    assert pos2.entry_price == pytest.approx(1.50)
+
+
+def test_trailing_and_position_monitor_config_env_overrides(tmp_path, monkeypatch) -> None:
+    from trading_1m.config import load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APCA_API_KEY_ID=k\n"
+        "APCA_API_SECRET_KEY=s\n"
+        "BREAKEVEN_TRIGGER_PCT=0.10\n"
+        "TRAILING_STOP_ACTIVATION_PCT=0.20\n"
+        "TRAILING_STOP_DISTANCE_PCT=0.07\n"
+        "POSITION_MONITOR_INTERVAL_SECONDS=1.5\n",
+        encoding="utf-8",
+    )
+    for k in (
+        "BREAKEVEN_TRIGGER_PCT",
+        "TRAILING_STOP_ACTIVATION_PCT",
+        "TRAILING_STOP_DISTANCE_PCT",
+        "POSITION_MONITOR_INTERVAL_SECONDS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    cfg = load_config(env_file, require_credentials=True)
+    assert cfg.strategy.breakeven_trigger_pct == pytest.approx(0.10)
+    assert cfg.strategy.trailing_stop_activation_pct == pytest.approx(0.20)
+    assert cfg.strategy.trailing_stop_distance_pct == pytest.approx(0.07)
+    assert cfg.position_monitor_interval_seconds == pytest.approx(1.5)
+
+
+@pytest.mark.asyncio
+async def test_position_monitor_subminute_exit_and_flatten_preemption(bot_config) -> None:
+    from alpaca.trading.enums import OrderSide
+    from trading_1m.models import ExecutionResult, ManagedPosition, OptionQuote
+
+    bot_config.strategy.option_stop_loss_pct = 0.15
+    bot_config.strategy.trailing_stop_activation_pct = 0.18
+    bot_config.strategy.trailing_stop_distance_pct = 0.08
+    bot_config.position_monitor_interval_seconds = 2.0
+
+    # 1. Sub-minute batched quote polling triggers trailing stop & stop-loss without waiting for 1m bar
+    sym1 = "SPY260511C00500000"
+    sym2 = "SPY260511P00500000"
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym1,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym2,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.PUT,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+
+    quote_batches: list[list[str]] = []
+    exit_calls: list[tuple[str, bool]] = []
+    current_quotes = {
+        sym1: OptionQuote(symbol=sym1, bid_price=2.39, ask_price=2.41, bid_size=10, ask_size=10),
+        sym2: OptionQuote(symbol=sym2, bid_price=1.99, ask_price=2.01, bid_size=10, ask_size=10),
+    }
+
+    class _MonitorExecutor:
+        has_broker_mutation = False
+
+        async def get_latest_quotes(self, symbols):
+            quote_batches.append(list(symbols))
+            return {s: current_quotes[s] for s in symbols if s in current_quotes}
+
+        async def execute_limit_order(self, *, symbol, qty, side, urgent=False, is_stop_out=False, **kwargs):
+            exit_calls.append((symbol, is_stop_out))
+            return ExecutionResult(
+                success=True,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=qty,
+                filled_qty=qty,
+                avg_fill_price=current_quotes[symbol].bid_price,
+                order_id=f"ord-{symbol}",
+                status="filled",
+                attempts=1,
+                filled_at=make_et_dt(2026, 5, 11, 10, 0, 12),
+            )
+
+        async def get_session_calendar(self, _d):
+            return None
+
+        async def flatten_all_positions(self):
+            return True, []
+
+    cur_ts = [make_et_dt(2026, 5, 11, 10, 0, 5)]
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=_MonitorExecutor(),  # type: ignore[arg-type]
+        clock=lambda: cur_ts[0],
+    )
+    bot._schedule_checked_date = date(2026, 5, 11)
+
+    # Tick 1: sym1 hits +20% (activates trailing stop), sym2 flat -> 1 batched request, 0 exits
+    await bot.position_monitor_tick()
+    assert len(quote_batches) == 1
+    assert set(quote_batches[0]) == {sym1, sym2}
+    assert rm.open_positions[sym1].trailing_stop_active is True
+    assert exit_calls == []
+
+    # Tick 2 (12s later, intra-minute): sym1 drops to 2.18 (-9.2% from 2.40 HWM), sym2 drops to 1.65 (-17.5% <= -15% SL)
+    cur_ts[0] = make_et_dt(2026, 5, 11, 10, 0, 17)
+    current_quotes[sym1] = OptionQuote(symbol=sym1, bid_price=2.17, ask_price=2.19, bid_size=10, ask_size=10)
+    current_quotes[sym2] = OptionQuote(symbol=sym2, bid_price=1.64, ask_price=1.66, bid_size=10, ask_size=10)
+    await bot.position_monitor_tick()
+    assert len(quote_batches) == 2
+    assert set(exit_calls) == {(sym1, False), (sym2, True)}
+    assert rm.open_positions == {}
+
+    # Tick 3 when flat: 0 quote requests emitted
+    await bot.position_monitor_tick()
+    assert len(quote_batches) == 2
+
+    # 2. 15:30 ET flatten preempts in-flight monitor quote polling without blocking
+    rm_flat = RiskManager(bot_config.risk, bot_config.session)
+    rm_flat.reset_session(date(2026, 5, 11))
+    rm_flat.record_position_opened(
+        ManagedPosition(
+            symbol=sym1,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=1,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 15, 10),
+        )
+    )
+    poll_started = asyncio.Event()
+    flatten_called = asyncio.Event()
+
+    class _SlowQuoteFlattenExec:
+        has_broker_mutation = False
+
+        async def get_latest_quotes(self, symbols):
+            poll_started.set()
+            await asyncio.sleep(5.0)
+            return {}
+
+        async def get_session_calendar(self, _d):
+            return None
+
+        async def flatten_all_positions(self):
+            flatten_called.set()
+            return True, []
+
+    flat_clock = [make_et_dt(2026, 5, 11, 15, 29, 59)]
+    bot_flat = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm_flat,
+        executor=_SlowQuoteFlattenExec(),  # type: ignore[arg-type]
+        clock=lambda: flat_clock[0],
+    )
+    bot_flat._schedule_checked_date = date(2026, 5, 11)
+
+    monitor_coro = asyncio.create_task(bot_flat.position_monitor_tick())
+    await asyncio.wait_for(poll_started.wait(), timeout=1.0)
+    flat_clock[0] = make_et_dt(2026, 5, 11, 15, 30, 0)
+    await asyncio.wait_for(bot_flat.watchdog_tick(), timeout=1.0)
+    await asyncio.wait_for(monitor_coro, timeout=1.0)
+    assert flatten_called.is_set()
+    assert rm_flat.flattened_today is True
+
+
+@pytest.mark.asyncio
+async def test_position_monitor_triggers_daily_loss_exit_and_respects_rate_budget(bot_config) -> None:
+    from trading_1m.models import ExecutionResult, ManagedPosition, OptionQuote
+
+    # Default interval 2.0s -> <= 30 req/min
+    assert 60.0 / bot_config.position_monitor_interval_seconds <= 30.0
+
+    bot_config.risk.max_daily_loss_usd = 100.0
+    bot_config.strategy.option_stop_loss_pct = 0.50
+    sym = "SPY260511C00500000"
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(date(2026, 5, 11))
+    rm.record_position_opened(
+        ManagedPosition(
+            symbol=sym,
+            underlying_symbol="SPY",
+            contract_type=OptionSideType.CALL,
+            qty=2,
+            entry_price=2.00,
+            entry_time=make_et_dt(2026, 5, 11, 10, 0),
+        )
+    )
+    exits: list[tuple[str, bool]] = []
+
+    class _DailyLossExec:
+        has_broker_mutation = False
+
+        async def get_latest_quotes(self, symbols):
+            # -0.60 * 2 * 100 = -$120 unrealized loss > $100 daily limit
+            return {sym: OptionQuote(symbol=sym, bid_price=1.39, ask_price=1.41, bid_size=10, ask_size=10)}
+
+        async def execute_limit_order(self, *, symbol, qty, side, is_stop_out=False, **kwargs):
+            exits.append((symbol, is_stop_out))
+            return ExecutionResult(
+                success=True,
+                symbol=symbol,
+                side=side.value,
+                requested_qty=qty,
+                filled_qty=qty,
+                avg_fill_price=1.39,
+                order_id="ord-dl",
+                status="filled",
+                attempts=1,
+                filled_at=make_et_dt(2026, 5, 11, 10, 0, 4),
+            )
+
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        risk_manager=rm,
+        executor=_DailyLossExec(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 10, 0, 4),
+    )
+    bot._schedule_checked_date = date(2026, 5, 11)
+    await bot.position_monitor_tick()
+    assert exits == [(sym, True)]
+    assert rm.open_positions == {}
+
+
+@pytest.mark.asyncio
+async def test_live_iex_warning_logged_on_startup_and_regime_env_config(bot_config, tmp_path, caplog, monkeypatch) -> None:
+    from trading_1m.config import DataFeedChoice, load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APCA_API_KEY_ID=k\n"
+        "APCA_API_SECRET_KEY=s\n"
+        "PAPER=false\n"
+        "ALLOW_LIVE_TRADING=true\n"
+        "DATA_FEED=IEX\n"
+        "RVOL_MODE=rolling\n"
+        "MAX_VWAP_CROSSES_30M=3\n"
+        "REQUIRE_HTF_TREND_ALIGNMENT=false\n"
+        "VWAP_STOP_ATR_BUFFER=0.75\n"
+        "MACRO_BLACKOUT_WINDOWS_ET=08:25-08:40,13:55-14:30\n",
+        encoding="utf-8",
+    )
+    for k in (
+        "PAPER",
+        "ALLOW_LIVE_TRADING",
+        "DATA_FEED",
+        "RVOL_MODE",
+        "MAX_VWAP_CROSSES_30M",
+        "REQUIRE_HTF_TREND_ALIGNMENT",
+        "VWAP_STOP_ATR_BUFFER",
+        "MACRO_BLACKOUT_WINDOWS_ET",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    cfg = load_config(env_file, require_credentials=True)
+    assert cfg.broker.paper is False
+    assert cfg.broker.data_feed == DataFeedChoice.IEX
+    assert cfg.strategy.rvol_mode == "rolling"
+    assert cfg.strategy.max_vwap_crosses_30m == 3
+    assert cfg.strategy.require_htf_trend_alignment is False
+    assert cfg.strategy.vwap_stop_atr_buffer == pytest.approx(0.75)
+    assert len(cfg.strategy.macro_blackout_windows_et) == 2
+
+    bot_config.broker.paper = False
+    bot_config.broker.allow_live_trading = True
+    bot_config.broker.data_feed = DataFeedChoice.IEX
+    bot_config.risk.state_file = None
+
+    class _NoopExec:
+        has_broker_mutation = False
+
+        async def get_session_calendar(self, _d):
+            return None
+
+        async def flatten_all_positions(self):
+            return True, []
+
+        async def reconcile_unresolved_orders(self, **_kw):
+            return []
+
+        async def _call_with_retry(self, _name, fn, *a, **kw):
+            return fn(*a, **kw)
+
+        async def drain_inflight_tasks(self):
+            return []
+
+        def pop_completed_unacknowledged_mutations(self):
+            return []
+
+        async def cancel_and_confirm_all_open_orders_detailed(self):
+            return True, [], {}, {}
+
+        trading_client = SimpleNamespace(get_all_positions=lambda: [])
+
+    class _NoopStream:
+        history_degraded = False
+
+        async def run(self, _ev):
+            return None
+
+    bot = TradingBot(
+        bot_config,
+        dry_run=False,
+        executor=_NoopExec(),  # type: ignore[arg-type]
+        data_stream=_NoopStream(),  # type: ignore[arg-type]
+        clock=lambda: make_et_dt(2026, 5, 11, 15, 35),
+    )
+    with caplog.at_level("WARNING", logger="trading_1m"):
+        await bot.run(asyncio.Event())
+    assert any("DATA_FEED=IEX" in r.message and "DATA_FEED=SIP" in r.message for r in caplog.records)
+
+
+def test_delta_staleness_and_risk_sizing_config_env_overrides(tmp_path, monkeypatch) -> None:
+    from datetime import time
+    from trading_1m.config import OptionsExecutionConfig, load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "APCA_API_KEY_ID=k\n"
+        "APCA_API_SECRET_KEY=s\n"
+        "TARGET_DELTA=0.45\n"
+        "MIN_DELTA=0.30\n"
+        "MAX_DELTA=0.60\n"
+        "MAX_QUOTE_AGE_SECONDS=6.5\n"
+        "ROLL_TO_1DTE_AFTER_ET=14:00\n"
+        "SIZING_MODE=notional\n"
+        "RISK_PER_TRADE_USD=150.0\n",
+        encoding="utf-8",
+    )
+    for k in (
+        "TARGET_DELTA",
+        "MIN_DELTA",
+        "MAX_DELTA",
+        "MAX_QUOTE_AGE_SECONDS",
+        "ROLL_TO_1DTE_AFTER_ET",
+        "SIZING_MODE",
+        "RISK_PER_TRADE_USD",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    cfg = load_config(env_file, require_credentials=True)
+    assert cfg.options.target_delta == pytest.approx(0.45)
+    assert cfg.options.min_delta == pytest.approx(0.30)
+    assert cfg.options.max_delta == pytest.approx(0.60)
+    assert cfg.options.max_quote_age_seconds == pytest.approx(6.5)
+    assert cfg.options.roll_to_1dte_after_et == time(14, 0)
+    assert cfg.risk.sizing_mode == "notional"
+    assert cfg.risk.risk_per_trade_usd == pytest.approx(150.0)
+
+    with pytest.raises(ValueError, match="target_delta"):
+        OptionsExecutionConfig(target_delta=0.80, min_delta=0.35, max_delta=0.65)
+
+
+async def test_position_monitor_rechecks_flatten_deadline_after_quote_fetch(bot_config, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    before = make_et_dt(2026, 5, 11, 15, 29, 59)
+    deadline = make_et_dt(2026, 5, 11, 15, 30)
+    current = before
+    symbol = "SPY260511C00500000"
+    rm = RiskManager(bot_config.risk, bot_config.session)
+    rm.reset_session(before.date())
+    position = ManagedPosition(
+        symbol=symbol,
+        underlying_symbol="SPY",
+        contract_type=OptionSideType.CALL,
+        qty=1,
+        entry_price=2.0,
+        entry_time=before,
+    )
+    rm.record_position_opened(position)
+    flatten = AsyncMock(return_value=(True, []))
+    executor = SimpleNamespace(flatten_all_positions=flatten)
+    bot = TradingBot(bot_config, risk_manager=rm, executor=executor, clock=lambda: current)
+
+    async def fetch_marks(symbols):
+        nonlocal current
+        assert symbols == [symbol]
+        assert not bot._bar_lock.locked()
+        current = deadline
+        return {symbol: 1.0}  # Would trigger an ordinary stop if applied.
+
+    ordinary_exit = AsyncMock()
+    monkeypatch.setattr(bot, "_fetch_position_marks", fetch_marks)
+    monkeypatch.setattr(bot, "_handle_exit", ordinary_exit)
+
+    await bot.position_monitor_tick()
+
+    flatten.assert_awaited_once()
+    ordinary_exit.assert_not_awaited()
+    assert rm.flattened_today
+    assert position.current_price is None

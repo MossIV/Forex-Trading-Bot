@@ -84,6 +84,11 @@ class IndicatorSnapshot:
     rvol: float | None
     avg_volume: float | None
     cum_volume: float
+    tod_rvol: float | None = None
+    atr_1m: float | None = None
+    vwap_slope: float | None = None
+    ema_5m_trend: int = 0
+    vwap_cross_count_30m: int = 0
 
 
 @dataclass(frozen=True)
@@ -123,6 +128,10 @@ class OptionQuote:
     bid_size: int
     ask_size: int
     timestamp: datetime | None = None
+    delta: float | None = None
+    gamma: float | None = None
+    theta: float | None = None
+    implied_volatility: float | None = None
 
     def __post_init__(self) -> None:
         if self.timestamp is not None:
@@ -174,6 +183,9 @@ class ManagedPosition:
     direction: int = 1
     signal_timestamp: datetime | None = None
     basis_known: bool = True
+    high_water_mark_price: float | None = None
+    trailing_stop_active: bool = False
+    last_mark_timestamp: datetime | None = None
 
     def __post_init__(self) -> None:
         self.entry_time = to_et(self.entry_time)
@@ -181,6 +193,42 @@ class ManagedPosition:
             raise ValueError(f"ManagedPosition direction must be 1 or -1, got {self.direction}")
         if self.signal_timestamp is not None:
             self.signal_timestamp = to_et(self.signal_timestamp)
+        if self.last_mark_timestamp is not None:
+            self.last_mark_timestamp = to_et(self.last_mark_timestamp)
+        if self.high_water_mark_price is None:
+            candidates = [
+                p
+                for p in (self.current_price, self.entry_price if self.basis_known else None)
+                if p is not None and math.isfinite(p) and p > 0.0
+            ]
+            if candidates:
+                self.high_water_mark_price = max(candidates) if self.direction > 0 else min(candidates)
+
+    def update_mark(
+        self,
+        price: float,
+        *,
+        quote_timestamp: datetime | None = None,
+    ) -> bool:
+        """Update current mark price and ratchet high-water mark price if not out-of-order."""
+        if not math.isfinite(price) or price < 0.0:
+            raise ValueError(f"Mark price must be finite and non-negative, got {price!r}")
+        if quote_timestamp is not None:
+            ts = to_et(quote_timestamp)
+            if self.last_mark_timestamp is not None and ts < self.last_mark_timestamp:
+                return False
+            self.last_mark_timestamp = ts
+        self.current_price = price
+        if price <= 0.0:
+            return True
+        if self.high_water_mark_price is None:
+            base = self.entry_price if (self.basis_known and self.entry_price > 0.0) else price
+            self.high_water_mark_price = max(base, price) if self.direction > 0 else min(base, price)
+        elif self.direction > 0:
+            self.high_water_mark_price = max(self.high_water_mark_price, price)
+        else:
+            self.high_water_mark_price = min(self.high_water_mark_price, price)
+        return True
 
     def merge_fill(self, added_qty: int, fill_price: float, fill_time: datetime) -> None:
         """Merge an additional fill into the same contract using weighted-average cost basis."""
@@ -195,7 +243,7 @@ class ManagedPosition:
         norm_time = to_et(fill_time)
         if norm_time < self.entry_time:
             self.entry_time = norm_time
-        self.current_price = fill_price
+        self.update_mark(fill_price)
 
     @property
     def cost_basis_usd(self) -> float:
