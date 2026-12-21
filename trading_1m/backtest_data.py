@@ -85,22 +85,50 @@ def _bar_from_obj(raw: Any, default_symbol: str) -> BarData:
 
 
 class BarCache:
-    """Per-symbol, per-session-date JSONL cache for 1-minute bars."""
+    """Per-symbol, per-feed, per-session-date JSONL cache for 1-minute bars."""
 
     def __init__(self, cache_dir: str | Path | None = None) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _DEFAULT_CACHE_DIR
 
-    def path_for(self, symbol: str, session_date: date) -> Path:
-        """Return cache file path for ``symbol`` and ``session_date``."""
-        return self.cache_dir / symbol.strip().upper() / f"{session_date.isoformat()}.jsonl"
+    @staticmethod
+    def _normalize_feed(feed: DataFeedChoice | str | None) -> str:
+        if isinstance(feed, DataFeedChoice):
+            return feed.value.lower()
+        if feed is None:
+            return DataFeedChoice.IEX.value.lower()
+        text = str(feed).strip().lower()
+        return text or DataFeedChoice.IEX.value.lower()
 
-    def has_day(self, symbol: str, session_date: date) -> bool:
-        """Return True if a cache file exists for ``symbol`` on ``session_date``."""
-        return self.path_for(symbol, session_date).is_file()
+    def path_for(
+        self,
+        symbol: str,
+        session_date: date,
+        *,
+        feed: DataFeedChoice | str | None = DataFeedChoice.IEX,
+    ) -> Path:
+        """Return cache file path for ``symbol``, ``feed``, and ``session_date``."""
+        norm_feed = self._normalize_feed(feed)
+        return self.cache_dir / symbol.strip().upper() / norm_feed / f"{session_date.isoformat()}.jsonl"
 
-    def load_day(self, symbol: str, session_date: date) -> list[BarData] | None:
-        """Load cached bars for one session date, or None on cache miss."""
-        path = self.path_for(symbol, session_date)
+    def has_day(
+        self,
+        symbol: str,
+        session_date: date,
+        *,
+        feed: DataFeedChoice | str | None = DataFeedChoice.IEX,
+    ) -> bool:
+        """Return True if a cache file exists for ``symbol``, ``feed``, and ``session_date``."""
+        return self.path_for(symbol, session_date, feed=feed).is_file()
+
+    def load_day(
+        self,
+        symbol: str,
+        session_date: date,
+        *,
+        feed: DataFeedChoice | str | None = DataFeedChoice.IEX,
+    ) -> list[BarData] | None:
+        """Load cached bars for one session date and feed, or None on cache miss."""
+        path = self.path_for(symbol, session_date, feed=feed)
         if not path.is_file():
             return None
         bars: list[BarData] = []
@@ -115,9 +143,16 @@ class BarCache:
         bars.sort(key=lambda b: b.timestamp)
         return bars
 
-    def save_day(self, symbol: str, session_date: date, bars: list[BarData]) -> Path:
-        """Atomically persist bars for one session date as JSONL."""
-        path = self.path_for(symbol, session_date)
+    def save_day(
+        self,
+        symbol: str,
+        session_date: date,
+        bars: list[BarData],
+        *,
+        feed: DataFeedChoice | str | None = DataFeedChoice.IEX,
+    ) -> Path:
+        """Atomically persist bars for one session date and feed as JSONL."""
+        path = self.path_for(symbol, session_date, feed=feed)
         path.parent.mkdir(parents=True, exist_ok=True)
         dedup: dict[datetime, BarData] = {}
         for bar in sorted(bars, key=lambda b: b.timestamp):
@@ -217,7 +252,7 @@ def fetch_historical_bars(
     bars_by_day: dict[date, list[BarData]] = {}
     missing_days: list[date] = []
     for day in weekdays:
-        cached = bar_cache.load_day(norm_symbol, day)
+        cached = bar_cache.load_day(norm_symbol, day, feed=feed)
         if cached is not None:
             bars_by_day[day] = cached
         else:
@@ -255,7 +290,7 @@ def fetch_historical_bars(
                     bars_by_day[day] = day_bars
                     # Cache completed past days (including empty holidays) and non-empty today bars.
                     if day < today_et or day_bars:
-                        bar_cache.save_day(norm_symbol, day, day_bars)
+                        bar_cache.save_day(norm_symbol, day, day_bars, feed=feed)
 
     all_bars: dict[datetime, BarData] = {}
     for day in weekdays:
