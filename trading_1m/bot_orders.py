@@ -363,6 +363,19 @@ class TradeExecutionMixin:
             tick_size=self.config.options.option_tick_size,
         )
         post_now = to_et(self._clock())
+        roll_after = self.config.options.roll_to_1dte_after_et
+        if (
+            self.config.options.target_dte == 0
+            and roll_after is not None
+            and post_now.timetz().replace(tzinfo=None) >= roll_after
+            and getattr(candidate, "dte", 0) == 0
+        ):
+            logger.info(
+                "Entry skipped (%s): 0DTE contract crossed rollover cutoff %s ET during selection.",
+                candidate.symbol,
+                roll_after.strftime("%H:%M"),
+            )
+            return
         allowed, qty, risk_reason = self.risk_manager.check_entry_allowed(
             post_now,
             limit_price,
