@@ -54,24 +54,23 @@ class BotRuntimeMixin:
             },
         )
         if self.risk_manager.kill_switch_active and not self._kill_switch_alerted:
-            self._kill_switch_alerted = True
-            self.alerts.emit(
+            if self.alerts.emit(
                 "kill_switch",
                 "CRITICAL",
                 f"Kill switch activated: {self.risk_manager.kill_switch_reason}",
                 now_et=ts_et,
-            )
+            ):
+                self._kill_switch_alerted = True
         if getattr(self.risk_manager, "persistence_degraded", False) and not self._persistence_alerted:
-            self._persistence_alerted = True
-            self.alerts.emit(
+            if self.alerts.emit(
                 "persistence_degraded",
                 "ERROR",
                 "Risk state persistence degraded; inspect disk state.",
                 now_et=ts_et,
-            )
+            ):
+                self._persistence_alerted = True
         if ts_et.timetz().replace(tzinfo=None) >= time(15, 35) and self._daily_summary_sent_date != ts_et.date():
-            self._daily_summary_sent_date = ts_et.date()
-            self.alerts.emit(
+            if self.alerts.emit(
                 "daily_summary",
                 "INFO",
                 format_daily_summary(
@@ -81,7 +80,8 @@ class BotRuntimeMixin:
                     kill_switch_active=self.risk_manager.kill_switch_active,
                 ),
                 now_et=ts_et,
-            )
+            ):
+                self._daily_summary_sent_date = ts_et.date()
 
     async def watchdog_tick(self, now_et: datetime | None = None) -> None:
         """Single watchdog check giving mandatory flatten strict priority over reconciliation."""
