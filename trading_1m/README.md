@@ -85,23 +85,23 @@ cd trading_1m
 
 ## Paper Daemon & Systemd Deployment (Separate Paper Account)
 
-`trading_1m` includes a dedicated daemon launcher ([`start_paper_daemon.sh`](start_paper_daemon.sh)) and `systemd` unit ([`deploy/trading-1m.service`](deploy/trading-1m.service)) that read `trading_1m/.env` by default so its paper account, state, and logs stay completely isolated from the root bot.
+`trading_1m` includes a dedicated daemon launcher ([`start_daemon.sh`](start_daemon.sh)) and `systemd` unit ([`deploy/trading-1m.service`](deploy/trading-1m.service)) that read `trading_1m/.env` by default so its paper account, state, and logs stay completely isolated from the root bot.
 
 ```bash
 # 1. Configure dedicated paper credentials in trading_1m/.env
 cp trading_1m/.env.example trading_1m/.env
 
-# 2. Preflight check (verifies Python >= 3.11, alpaca-py, PAPER=true, and Alpaca paper account/clock)
-./trading_1m/start_paper_daemon.sh --check
+# 2. Preflight check (verifies Python >= 3.11, alpaca-py, tzdata, .env, and Alpaca account/clock)
+./trading_1m/start_daemon.sh --check
 
 # 3. Optional dry-run (streams live bars, logs signals, submits zero orders)
-./trading_1m/start_paper_daemon.sh --dry-run
+./trading_1m/start_daemon.sh --dry-run
 
-# 4. Start / monitor / stop 24/7 background paper daemon
-./trading_1m/start_paper_daemon.sh --start
-./trading_1m/start_paper_daemon.sh --status
-./trading_1m/start_paper_daemon.sh --logs
-./trading_1m/start_paper_daemon.sh --stop
+# 4. Start / monitor / stop 24/7 background daemon
+./trading_1m/start_daemon.sh --start
+./trading_1m/start_daemon.sh --status
+./trading_1m/start_daemon.sh --logs
+./trading_1m/start_daemon.sh --stop
 ```
 
 To run under `systemd` on Linux:
