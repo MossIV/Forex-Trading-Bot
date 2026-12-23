@@ -10,9 +10,11 @@ User=opc
 WorkingDirectory=/opt/forex-trading-bot
 Environment=PYTHONUNBUFFERED=1
 # Uses dedicated paper-account env at /opt/forex-trading-bot/trading_1m/.env (isolated from root bot `.env`).
+# Run `sudo restorecon -Rv /opt/forex-trading-bot` on SELinux hosts after install/edits.
 ExecStart=/opt/forex-trading-bot/.venv/bin/python -m trading_1m.main --env-file /opt/forex-trading-bot/trading_1m/.env
 Restart=always
-RestartSec=30
+RestartSec=15
+KillSignal=SIGINT
 TimeoutStopSec=30
 
 # Hardening (compatible with SELinux Enforcing on Oracle Linux 10)

@@ -3,14 +3,15 @@
 # Supports Linux (Ubuntu/Debian/Oracle Linux), macOS, and Windows Git Bash.
 #
 # Usage:
-#   ./trading_1m/start_daemon.sh              # Start background paper daemon (nohup + PID file)
-#   ./trading_1m/start_daemon.sh --check      # Preflight check (Python >= 3.11, deps, tzdata, trading_1m/.env, Alpaca clock/account)
+#   ./trading_1m/start_daemon.sh              # Start background daemon (nohup + PID file)
+#   ./trading_1m/start_daemon.sh --check      # Preflight check (Python >= 3.11, deps, tzdata, .env, Alpaca clock/account)
 #   ./trading_1m/start_daemon.sh --dry-run    # Run read-only dry-run mode in foreground (zero orders)
 #   ./trading_1m/start_daemon.sh --fg         # Run in foreground (tmux / screen / Docker / systemd)
-#   ./trading_1m/start_daemon.sh --status     # Check daemon PID, health.json heartbeat, and SQLite journal summary
+#   ./trading_1m/start_daemon.sh --status     # Check daemon PID, health.json, SQLite journal, RiskState, and live Alpaca status
 #   ./trading_1m/start_daemon.sh --logs       # Follow rotating log (trading_1m/logs/trading_1m.log)
 #   ./trading_1m/start_daemon.sh --stop       # Stop background daemon gracefully (SIGINT so open orders cancel & journal drains)
 #   ./trading_1m/start_daemon.sh --restart    # Graceful restart
+#   ./trading_1m/start_daemon.sh --env-file /path/to/.env --start
 #
 # Optional env overrides:
 #   PYTHON_BIN=/opt/forex-trading-bot/.venv/bin/python
@@ -23,12 +24,39 @@ ROOT_DIR="$(cd "$BOT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
 
 ENV_FILE="${ENV_FILE:-$BOT_DIR/.env}"
+ACTION="--start"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --env-file)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --env-file requires a path argument." >&2
+                exit 2
+            fi
+            ENV_FILE="$2"
+            shift 2
+            ;;
+        --env-file=*)
+            ENV_FILE="${1#*=}"
+            shift
+            ;;
+        --start|--check|--preflight|--fg|--foreground|--dry-run|--status|--logs|--stop|--restart|-h|--help)
+            ACTION="$1"
+            shift
+            ;;
+        *)
+            echo "Unknown option: $1 (use --help for usage)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 STATE_DIR="$BOT_DIR/state"
 LOG_DIR="$BOT_DIR/logs"
 PID_FILE="$STATE_DIR/trading_1m.pid"
 HEALTH_FILE="$STATE_DIR/health.json"
 JOURNAL_DB="$STATE_DIR/trades.db"
-LOG_FILE="$LOG_DIR/trading_1m.log"
+DEFAULT_LOG_FILE="$LOG_DIR/trading_1m.log"
 OUT_LOG="$LOG_DIR/daemon_stdout.log"
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
@@ -54,7 +82,10 @@ resolve_python() {
         "$ROOT_DIR/.venv/Scripts/python.exe"
         "$BOT_DIR/.venv/bin/python"
         "$BOT_DIR/.venv/Scripts/python.exe"
+        "/usr/bin/python3"
         "python3"
+        "python3.12"
+        "python3.11"
         "python"
     )
     local cand
@@ -72,11 +103,11 @@ resolve_python() {
 verify_runtime() {
     local py="$1"
     if ! "$py" -c '
-import pydantic, requests, alpaca.trading.client
+import dotenv, pydantic, requests, alpaca.trading.client
 from zoneinfo import ZoneInfo
 ZoneInfo("America/New_York")
 ' 2>/dev/null; then
-        echo "ERROR: Python dependency preflight failed (requires alpaca-py, pydantic, requests, tzdata)." >&2
+        echo "ERROR: Python dependency preflight failed (requires alpaca-py, pydantic, python-dotenv, requests, tzdata)." >&2
         echo "Install via: $py -m pip install -r trading_1m/requirements.txt" >&2
         exit 2
     fi
@@ -86,6 +117,24 @@ check_env() {
     if [[ ! -f "$ENV_FILE" ]]; then
         echo "ERROR: $ENV_FILE not found. Copy trading_1m/.env.example to trading_1m/.env and populate credentials." >&2
         exit 2
+    fi
+}
+
+resolve_log_file() {
+    local py="$1"
+    if [[ -f "$ENV_FILE" ]]; then
+        "$py" - "$ENV_FILE" "$DEFAULT_LOG_FILE" <<'PY'
+import sys
+from trading_1m.config import load_config
+
+try:
+    cfg = load_config(sys.argv[1], require_credentials=False)
+    print(cfg.logging.log_file or sys.argv[2])
+except Exception:
+    print(sys.argv[2])
+PY
+    else
+        echo "$DEFAULT_LOG_FILE"
     fi
 }
 
@@ -112,10 +161,10 @@ run_preflight() {
     echo "Host     : $(uname -s) $(uname -m)"
     echo "Python   : $py ($("$py" -V 2>&1))"
     verify_runtime "$py"
-    echo "Deps     : OK (alpaca-py, pydantic, requests, America/New_York tzdata)"
+    echo "Deps     : OK (alpaca-py, pydantic, python-dotenv, requests, America/New_York tzdata)"
     check_env
     echo "Env file : OK ($ENV_FILE)"
-    "$py" -c '
+    "$py" - "$ENV_FILE" <<'PY'
 import sys
 from alpaca.trading.client import TradingClient
 from trading_1m.config import load_config
@@ -129,12 +178,18 @@ tc = TradingClient(
 )
 clk = tc.get_clock()
 acct = tc.get_account()
+opt_level = getattr(acct, "options_approved_level", getattr(acct, "options_trading_level", "N/A"))
+bw_list = [f"{s.strftime('%H:%M')}-{e.strftime('%H:%M')}" for s, e in cfg.strategy.macro_blackout_windows_et]
+bw_str = ",".join(bw_list) if bw_list else "none"
 print(
     f"Alpaca   : OK (paper={cfg.broker.paper}, feed={cfg.broker.data_feed.value}, "
-    f"status={acct.status}, market_open={clk.is_open}, equity=${float(acct.equity):,.2f}, "
-    f"sizing={cfg.risk.sizing_mode}, risk_per_trade=${cfg.risk.risk_per_trade_usd:.2f})"
+    f"exclusive={cfg.broker.exclusive_target_control}, status={acct.status}, "
+    f"options_level={opt_level}, market_open={clk.is_open}, "
+    f"equity=${float(acct.equity):,.2f}, buying_power=${float(acct.buying_power):,.2f}, "
+    f"sizing={cfg.risk.sizing_mode}, risk_per_trade=${cfg.risk.risk_per_trade_usd:.2f}, "
+    f"blackout_windows={bw_str})"
 )
-' "$ENV_FILE"
+PY
     echo "Preflight: ALL CHECKS PASSED."
 }
 
@@ -173,11 +228,13 @@ start_daemon() {
     local py
     py="$(resolve_python)"
     verify_runtime "$py"
+    local log_file
+    log_file="$(resolve_log_file "$py")"
 
     local cmd=("$py" "-m" "trading_1m.main" "--env-file" "$ENV_FILE")
     if [[ "$dry_run" == "1" ]]; then
         cmd+=("--dry-run")
-        echo "Launching trading_1m in DRY-RUN foreground mode (zero orders)..."
+        echo "Launching trading_1m in DRY-RUN foreground mode (env=$ENV_FILE; zero orders)..."
         exec env PYTHONUNBUFFERED=1 "${cmd[@]}"
     fi
 
@@ -188,7 +245,7 @@ start_daemon() {
     fi
 
     if [[ "$foreground" == "1" ]]; then
-        echo "Launching trading_1m in foreground (Ctrl+C to stop)..."
+        echo "Launching trading_1m in foreground (env=$ENV_FILE, Ctrl+C to stop)..."
         exec env PYTHONUNBUFFERED=1 "${cmd[@]}"
     fi
 
@@ -202,21 +259,21 @@ start_daemon() {
     sleep 2
     if is_running; then
         echo "Started cleanly (PID $pid, Python: $py)."
-        echo "Log file : $LOG_FILE"
+        echo "Log file : $log_file"
         echo "Health   : $HEALTH_FILE"
         echo "Journal  : $JOURNAL_DB"
         echo "Watch    : ./trading_1m/start_daemon.sh --logs"
         echo "Status   : ./trading_1m/start_daemon.sh --status"
         echo "Stop     : ./trading_1m/start_daemon.sh --stop"
-        if [[ -f "$LOG_FILE" ]]; then
+        if [[ -f "$log_file" ]]; then
             echo "--- Initial log ---"
-            tail -n 5 "$LOG_FILE"
+            tail -n 5 "$log_file"
         fi
     else
         rm -f "$PID_FILE"
         echo "ERROR: Daemon exited immediately. Inspect logs below:" >&2
         [[ -s "$OUT_LOG" ]] && cat "$OUT_LOG" >&2
-        [[ -f "$LOG_FILE" ]] && tail -n 20 "$LOG_FILE" >&2
+        [[ -f "$log_file" ]] && tail -n 20 "$log_file" >&2
         exit 1
     fi
 }
@@ -229,12 +286,15 @@ show_status() {
     fi
     local py
     py="$(resolve_python)"
-    "$py" -c '
-import json, sqlite3, sys
+    "$py" - "$HEALTH_FILE" "$JOURNAL_DB" "$ENV_FILE" <<'PY'
+import json
+import sqlite3
+import sys
 from pathlib import Path
 
 health_path = Path(sys.argv[1])
 journal_path = Path(sys.argv[2])
+env_path = Path(sys.argv[3])
 
 if health_path.is_file():
     try:
@@ -272,12 +332,72 @@ if journal_path.is_file():
         print(f"Journal        : unreadable ({exc})")
 else:
     print("Journal        : no trades.db yet")
-' "$HEALTH_FILE" "$JOURNAL_DB"
+
+if env_path.is_file():
+    cfg = None
+    try:
+        from trading_1m.config import load_config
+        from trading_1m.risk_manager import RiskManager, build_state_context
+
+        cfg = load_config(str(env_path), require_credentials=True)
+        rm = RiskManager(
+            risk_config=cfg.risk,
+            session_config=cfg.session,
+            state_context=build_state_context(cfg.broker),
+        )
+        print(
+            f"RiskState      : session={rm.session_date} realized_pnl=${rm.realized_pnl_usd:,.2f} "
+            f"flattened={rm.flattened_today} kill_switch={rm.kill_switch_active} "
+            f"unresolved={len(rm.unresolved_orders)} active_intents={len(rm.active_order_identities)}"
+        )
+        if rm.kill_switch_reason:
+            print(f"KillReason     : {rm.kill_switch_reason}")
+    except Exception as exc:
+        print(f"RiskState      : unavailable ({exc})")
+
+    if cfg is not None:
+        try:
+            from alpaca.trading.client import TradingClient
+            from alpaca.trading.enums import QueryOrderStatus
+            from alpaca.trading.requests import GetOrdersRequest
+
+            client = TradingClient(
+                api_key=cfg.broker.api_key_id.get_secret_value(),
+                secret_key=cfg.broker.api_secret_key.get_secret_value(),
+                paper=cfg.broker.paper,
+            )
+            acct = client.get_account()
+            clk = client.get_clock()
+            positions = client.get_all_positions()
+            open_orders = client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+            target_sym = cfg.broker.symbol.upper()
+            opt_positions = [
+                p for p in positions
+                if str(getattr(p, "underlying_symbol", "") or "").upper() == target_sym
+                or str(getattr(p, "symbol", "")).upper().startswith(target_sym)
+            ]
+            print(
+                f"Account        : status={acct.status} equity=${float(acct.equity):,.2f} "
+                f"cash=${float(acct.cash):,.2f} market_open={clk.is_open} "
+                f"open_orders={len(open_orders)} target_positions={len(opt_positions)}"
+            )
+            for p in opt_positions:
+                print(
+                    f"  POS {p.symbol} qty={p.qty} avg_entry={p.avg_entry_price} "
+                    f"unrealized_pl={p.unrealized_pl}"
+                )
+            for o in open_orders:
+                print(
+                    f"  ORD {o.id} {o.symbol} {o.side} qty={o.qty} "
+                    f"limit={o.limit_price} status={o.status}"
+                )
+        except Exception as exc:
+            print(f"Account        : unavailable ({exc})")
+PY
 }
 
-ACTION="${1:---start}"
 case "$ACTION" in
-    --start|"")
+    --start)
         start_daemon 0 0
         ;;
     --check|--preflight)
@@ -300,17 +420,15 @@ case "$ACTION" in
         show_status
         ;;
     --logs)
-        if [[ ! -f "$LOG_FILE" ]]; then
-            echo "No log file yet at $LOG_FILE. Start the daemon first."
+        py="$(resolve_python)"
+        log_file="$(resolve_log_file "$py")"
+        if [[ ! -f "$log_file" ]]; then
+            echo "No log file yet at $log_file. Start the daemon first."
             exit 1
         fi
-        exec tail -n 40 -f "$LOG_FILE"
+        exec tail -n 40 -f "$log_file"
         ;;
     -h|--help)
         sed -n '2,20p' "$0"
-        ;;
-    *)
-        echo "Unknown option: $ACTION (use --help for usage)" >&2
-        exit 2
         ;;
 esac
