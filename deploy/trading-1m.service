@@ -1,0 +1,26 @@
+[Unit]
+Description=SPY 1-Minute VWAP/RVOL Options Trading Bot (trading_1m, Paper)
+After=network-online.target chronyd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Default OCI Oracle Linux user is `opc` (adjust for Ubuntu/Debian).
+User=opc
+WorkingDirectory=/opt/forex-trading-bot
+Environment=PYTHONUNBUFFERED=1
+# Install deps into /opt/forex-trading-bot/.venv and run `sudo restorecon -Rv /opt/forex-trading-bot` on SELinux hosts.
+ExecStart=/opt/forex-trading-bot/.venv/bin/python -m trading_1m.main --env-file /opt/forex-trading-bot/trading_1m/.env
+Restart=always
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Hardening (compatible with SELinux Enforcing on Oracle Linux 10)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/forex-trading-bot/trading_1m/state /opt/forex-trading-bot/trading_1m/logs
+
+[Install]
+WantedBy=multi-user.target
